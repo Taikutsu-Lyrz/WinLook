@@ -2,6 +2,14 @@
 
 WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. In **All settings → Pill displays**, choose which monitors show the pill.
 
+## Screenshots
+
+[![Expanded WinLook control center with playback, weather, quick actions, volume, brightness, and the focus timer](docs/screenshots/control-center.png)](docs/screenshots/control-center.png)
+
+| All settings | Compact pill |
+| --- | --- |
+| [![WinLook settings with panel layout, display selection, shortcut, quick actions, and plugins](docs/screenshots/all-settings.png)](docs/screenshots/all-settings.png) | [![WinLook’s collapsed pill at the top center of the Windows desktop](docs/screenshots/compact-pill.png)](docs/screenshots/compact-pill.png) |
+
 ## Install
 
 Run `WinLook_0.2_x64-setup.exe` from the [latest GitHub release](https://github.com/Taikutsu-Lyrz/WinLook/releases/latest). Setup uses the WebView2 Runtime already on your PC or downloads it from Microsoft if needed. The installer includes the LanDrop helper and Quick Share runtime. File conversion engines are available separately.
