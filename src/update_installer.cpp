@@ -103,9 +103,9 @@ std::shared_ptr<void> verifiedInstaller(const QString &path, const QByteArray &e
 }
 }
 
-UpdateInstaller::UpdateInstaller(QObject *parent, Status notify)
+UpdateInstaller::UpdateInstaller(QObject *parent, Status notify, Prepare beforeInstall)
     : QObject(parent), network(new QNetworkAccessManager(this)), status(std::move(notify)),
-      signer(QByteArray::fromHex(QByteArrayLiteral(WINLOOK_UPDATE_SIGNER_SHA256)))
+      prepare(std::move(beforeInstall)), signer(QByteArray::fromHex(QByteArrayLiteral(WINLOOK_UPDATE_SIGNER_SHA256)))
 {
 }
 
@@ -177,9 +177,17 @@ void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
                 status(QStringLiteral("Couldn’t verify the WinLook installer"), false);
                 return;
             }
-            status(QStringLiteral("Installing WinLook %1…").arg(version), true);
-            QTimer::singleShot(800, this, [this, download, lock] {
-                if (!QProcess::startDetached(download->file.fileName(), {}, download->directory.path())) {
+            prepare([this, download, lock, version](QString error) {
+                if (!error.isEmpty()) {
+                    busy = false;
+                    status(error, false);
+                    return;
+                }
+                status(QStringLiteral("Installing WinLook %1…").arg(version), true);
+                const QStringList arguments{QStringLiteral("/SILENT"), QStringLiteral("/SP-"),
+                    QStringLiteral("/NORESTART"), QStringLiteral("/NORESTARTAPPLICATIONS"),
+                    QStringLiteral("/WINLOOKUPDATE=1")};
+                if (!QProcess::startDetached(download->file.fileName(), arguments, download->directory.path())) {
                     busy = false;
                     status(QStringLiteral("Couldn’t open the WinLook installer"), false);
                     return;

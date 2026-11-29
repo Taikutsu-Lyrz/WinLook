@@ -7,6 +7,8 @@
 #include "plugin_catalog.h"
 #include "slider_drag_sound.h"
 #include "track_waveform.h"
+#include "release_updates.h"
+#include "update_installer.h"
 #include "windows_notifications.h"
 
 #include <QAbstractButton>
@@ -84,6 +86,43 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--verify-release-upgrade")) {
+        const auto version = app.arguments().value(2);
+        const auto target = app.arguments().value(3);
+        check(!version.isEmpty() && !target.isEmpty(), "supply the installed and expected GitHub release versions");
+        QCoreApplication::setApplicationVersion(version);
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("release-update.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Updates/Automatic"), false);
+        settings.setValue(QStringLiteral("Updates/CheckAtStartup"), false);
+        ReleaseUpdates updates(settings);
+        check(updates.configured(), "use the configured public release feed");
+        QEventLoop loop;
+        bool reachedInstallerHandoff = false;
+        QString finalStatus;
+        UpdateInstaller installer(&app, [&](const QString &message, bool inProgress) {
+            if (!inProgress) {
+                finalStatus = message;
+                loop.quit();
+            }
+        }, [&](auto done) {
+            reachedInstallerHandoff = true;
+            done(QStringLiteral("Stopped before launching setup"));
+        });
+        QObject::connect(&updates, &ReleaseUpdates::resultReady, &app,
+            [&](UpdateCheckResult result, const ReleaseUpdate &release, bool) {
+                check(result == UpdateCheckResult::Available && release.version == target, "find the published upgrade on GitHub");
+                check(!installer.canInstall(release, false) && installer.canInstall(release, true),
+                    "require explicit opt-in for the unsigned installer");
+                installer.install(release, true);
+            });
+        QTimer::singleShot(285000, &loop, &QEventLoop::quit);
+        updates.check(true);
+        loop.exec();
+        check(reachedInstallerHandoff, qPrintable(finalStatus.isEmpty() ? QStringLiteral("The upgrade verification timed out") : finalStatus));
+        std::puts("Verified GitHub update discovery, download and unsigned installer integrity without running setup.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--media-source-selection")) {
         QTemporaryDir directory;
         qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());

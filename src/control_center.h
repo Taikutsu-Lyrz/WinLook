@@ -4,6 +4,7 @@
 
 #include <QPoint>
 #include <QWidget>
+#include <functional>
 #include <memory>
 
 class QSettings;
@@ -54,6 +55,7 @@ public:
     int shortcutDropDirectionForTest() const;
 #endif
     void showStartupGreeting();
+    void prepareForUpdate(std::function<void(QString)> done);
     void showUpdateStatus(const QString &message, bool inProgress = false);
     void updateAlerts(const SystemStatus &sample);
 signals:

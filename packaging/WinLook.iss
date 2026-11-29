@@ -5,7 +5,7 @@
   #error WebView2Installer must point to the Microsoft WebView2 Evergreen Bootstrapper
 #endif
 #ifndef ReleaseVersion
-  #define ReleaseVersion "0.2"
+  #define ReleaseVersion "0.2.1"
 #endif
 
 [Setup]
@@ -36,6 +36,7 @@ Name: "{autoprograms}\WinLook"; Filename: "{app}\WinLook.exe"; WorkingDir: "{app
 Name: "{userstartup}\WinLook"; Filename: "{app}\WinLook.exe"; Parameters: "--sign-in"; WorkingDir: "{app}"; Check: ShouldInstallStartupShortcut; Flags: uninsneveruninstall
 
 [Run]
+Filename: "{app}\WinLook.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: IsWinLookUpdate
 Filename: "{app}\WinLook.exe"; Description: "Open WinLook"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -48,6 +49,11 @@ const
 
 var
   PreviousExecutable: String;
+
+function IsWinLookUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:WINLOOKUPDATE|0}') = '1';
+end;
 
 procedure InitializeWizard;
 var

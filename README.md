@@ -12,7 +12,7 @@ WinLook is a Windows control center that sits in a compact pill at the top of yo
 
 ## Install
 
-Run `WinLook_0.2_x64-setup.exe` from the [latest GitHub release](https://github.com/Taikutsu-Lyrz/WinLook/releases/latest). Setup uses the WebView2 Runtime already on your PC or downloads it from Microsoft if needed. The installer includes the LanDrop helper and Quick Share runtime. File conversion engines are available separately.
+Download the Windows x64 installer from the [latest GitHub release](https://github.com/Taikutsu-Lyrz/WinLook/releases/latest). Setup uses the WebView2 Runtime already on your PC or downloads it from Microsoft if needed. The installer includes the LanDrop helper and Quick Share runtime. File conversion engines are available separately.
 
 After setup, open **WinLook** from Start. Use the pill or the WinLook tray menu to open the control center. To launch it when you sign in, turn on **All settings → Window and sound → Run at startup**.
 
@@ -29,6 +29,12 @@ Press **Ctrl+Alt+Space** to reveal the compact pill. Click or hover to expand it
 | **Shortcut · Toggle** | Press the shortcut again to hide the compact pill. If you expand and collapse the panel, the compact pill hides after eight seconds. |
 
 The shortcut modes keep the panel visible while it is expanded. **Window and sound** also lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
+
+## Updates
+
+WinLook checks the public GitHub release feed at startup and can check daily. Both checks can be turned off in **All settings → Updates**. Use **Check for updates** there to check immediately.
+
+When an update is available, open **Updates → Download and install update…** in the WinLook tray menu. The updater checks the download against GitHub’s SHA-256 digest and reopens WinLook after setup. Unsigned builds require **Allow unsigned installers** to be enabled. If a LanDrop transfer is active, let it finish before installing.
 
 ## Windows notifications
 

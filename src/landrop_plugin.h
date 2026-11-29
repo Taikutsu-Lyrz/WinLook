@@ -18,6 +18,7 @@ public:
 
     void installFromFile(const QString &archive);
     void remove();
+    void stopRunning(std::function<void(bool wasReceiving, QString error)> done);
 
     std::function<void(const QString &status, int percent)> progress;
     std::function<void(const QString &error)> finished;
@@ -25,7 +26,6 @@ public:
 private:
     void extract(const QString &archive);
     void replaceInstalled(const QString &staged);
-    void stopRunning(std::function<void(bool wasReceiving, QString error)> done);
     void swapIn(const QString &root, const QString &staged, bool wasReceiving, int attempts);
     void restart(bool wasReceiving, int retries);
     void deleteWhenStopped(int attempts);

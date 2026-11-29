@@ -6,6 +6,6 @@ List File Converter with the ID `file-converter` and `provider: "imagemagick"`. 
 
 1. Verify the matching LanDrop source and include its archive on the release when it accompanies the Windows helper. Record the source link in [THIRD_PARTY.md](THIRD_PARTY.md).
 2. Build the installer from a clean checkout using [the build instructions](README.md#build-from-source). Verify setup and a file transfer on Windows.
-3. Tag the WinLook source revision and create a GitHub Release for that tag. Attach `WinLook_0.2_x64-setup.exe` and `WinLook_0.2_x64-setup.exe.sha256`. Include the [third-party notices](THIRD_PARTY.md) and links to the matching dependency sources in the release notes.
+3. Tag the WinLook source revision and create a GitHub Release for that tag. For a tag such as `v0.2.1`, build WinLook and Inno Setup with version `0.2.1` and attach `WinLook_0.2.1_x64-setup.exe` and its `.sha256` file. The updater uses GitHub’s asset digest and the filename must match the tag version. Include the [third-party notices](THIRD_PARTY.md) and links to the matching dependency sources in the release notes.
 
 Build release artifacts from the public source commit. Publish the optional `WinLookConverter.exe` as a separate asset so the base installer stays free of conversion engines.

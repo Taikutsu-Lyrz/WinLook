@@ -146,7 +146,7 @@ int main(int argc, char *argv[])
         island.showUpdateStatus(message, inProgress);
         if (!inProgress || !island.isVisible())
             tray.showMessage(QStringLiteral("WinLook updates"), message);
-    });
+    }, [&](auto done) { island.prepareForUpdate(std::move(done)); });
     auto *updateMenu = menu.addMenu(QStringLiteral("Updates"));
     auto *checkUpdates = updateMenu->addAction(QStringLiteral("Check for updates"), &updates, [&updates] { updates.check(true); });
     auto *automatic = updateMenu->addAction(QStringLiteral("Check automatically"));

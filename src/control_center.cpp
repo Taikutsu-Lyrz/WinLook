@@ -3156,8 +3156,15 @@ struct ControlCenter::State {
         QObject::connect(&transferUpdates, &QTimer::timeout, window, [this] { pollShareTransfers(); });
         transferProgressUpdates.setInterval(1200);
         QObject::connect(&transferProgressUpdates, &QTimer::timeout, window, [this] { pollActiveTransfers(); });
-        if (pluginEnabled(QStringLiteral("landrop")) && option(QStringLiteral("ResumeLanDropReceiving"), false).toBool())
-            QTimer::singleShot(0, window, [] { LanDropBridge::startBackground(); });
+        if (pluginEnabled(QStringLiteral("landrop"))) {
+            const auto resumeAfterUpdate = QStringLiteral("Updates/ResumeLanDropReceiving");
+            if (settings.value(resumeAfterUpdate, false).toBool()) {
+                settings.remove(resumeAfterUpdate);
+                QTimer::singleShot(0, window, [this] { setReceiving(true, false, 0); });
+            } else if (option(QStringLiteral("ResumeLanDropReceiving"), false).toBool()) {
+                QTimer::singleShot(0, window, [] { LanDropBridge::startBackground(); });
+            }
+        }
         lanDropPlugin.progress = [this](const QString &status, int percent) {
             pluginStatus = percent >= 0 ? QStringLiteral("%1 %2%").arg(status).arg(percent) : status;
             if (pluginStatusLabel) {
@@ -8859,6 +8866,21 @@ void ControlCenter::attachUpdateActions(QAction *automatic, QAction *startup, QA
     state->startupUpdateCheck = startup;
     state->unsignedUpdates = unsignedInstallers;
     state->checkUpdates = check;
+}
+
+void ControlCenter::prepareForUpdate(std::function<void(QString)> done)
+{
+    if (state->lanDropPlugin.busy()) {
+        done(QStringLiteral("Finish managing the LanDrop plugin before updating WinLook."));
+        return;
+    }
+    state->lanDropPlugin.stopRunning([this, done = std::move(done)](bool wasReceiving, QString error) {
+        if (wasReceiving && error.isEmpty()) {
+            state->settings.setValue(QStringLiteral("Updates/ResumeLanDropReceiving"), true);
+            state->settings.sync();
+        }
+        done(std::move(error));
+    });
 }
 
 void ControlCenter::showUpdateStatus(const QString &message, bool inProgress)
