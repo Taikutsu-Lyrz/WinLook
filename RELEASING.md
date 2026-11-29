@@ -1,0 +1,11 @@
+# Releasing WinLook
+
+Publish plugin ZIPs and `plugins.json` together on the latest release of [WinLook Plugins](https://github.com/Taikutsu-Lyrz/WinLook-Plugins). The manifest uses `schema: 1` and a `plugins` array. Each entry needs `id`, `name`, `description`, and `version`. Downloadable entries also need `asset` (the ZIP filename) and its hex `sha256`. List Desktop Lyrics with `bundled: true` so WinLook can show its details and restore the local component. WinLook verifies the size and SHA-256 of downloads. The LanDrop ZIP includes its executable, Visual C++ DLLs, Quick Share runtime, and a `plugin-version.txt` package version.
+
+List File Converter with the ID `file-converter` and `provider: "imagemagick"`. WinLook verifies the SHA-256 of the pinned Windows portable archive from [ImageMagick’s official releases](https://github.com/ImageMagick/ImageMagick/releases) before installing the command-line engine.
+
+1. Verify the matching LanDrop source and include its archive on the release when it accompanies the Windows helper. Record the source link in [THIRD_PARTY.md](THIRD_PARTY.md).
+2. Build the installer from a clean checkout using [the build instructions](README.md#build-from-source). Verify setup and a file transfer on Windows.
+3. Tag the WinLook source revision and create a GitHub Release for that tag. Attach `WinLook_0.2_x64-setup.exe` and `WinLook_0.2_x64-setup.exe.sha256`. Include the [third-party notices](THIRD_PARTY.md) and links to the matching dependency sources in the release notes.
+
+Build release artifacts from the public source commit. Publish the optional `WinLookConverter.exe` as a separate asset so the base installer stays free of conversion engines.

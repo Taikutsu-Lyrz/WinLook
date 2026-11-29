@@ -1,0 +1,2189 @@
+#include "browser_bridge.h"
+#include "control_center.h"
+#include "desktop_lyrics.h"
+#include "file_converter.h"
+#include "landrop_plugin.h"
+#include "motion.h"
+#include "plugin_catalog.h"
+#include "slider_drag_sound.h"
+#include "track_waveform.h"
+#include "windows_notifications.h"
+
+#include <QAbstractButton>
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QImage>
+#include <QPushButton>
+#include <QPointer>
+#include <QProcess>
+#include <QScreen>
+#include <QToolButton>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QDragLeaveEvent>
+#include <QEnterEvent>
+#include <QMimeData>
+#include <QPixmap>
+#include <QEventLoop>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QGraphicsOpacityEffect>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QLabel>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMouseEvent>
+#include <QScrollArea>
+#include <QSlider>
+#include <QLayout>
+#include <QMenu>
+#include <QNetworkReply>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QTcpSocket>
+#include <QTime>
+#include <QTimer>
+#include <QUrl>
+#include <algorithm>
+#include <windows.h>
+#include <wtsapi32.h>
+#include <lm.h>
+#include <cstdlib>
+#include <cstdio>
+
+static void check(bool passed, const char *reason)
+{
+    if (!passed) {
+        std::fprintf(stderr, "Check failed: %s\n", reason);
+        std::exit(1);
+    }
+}
+
+class ReceiptLocationCapture final : public QObject
+{
+    Q_OBJECT
+public:
+    QUrl requested;
+
+public slots:
+    void open(const QUrl &url) { requested = url; }
+};
+
+int main(int argc, char **argv)
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    QApplication app(argc, argv);
+    installDisplayLinkedAnimations();
+    app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--media-source-selection")) {
+        QTemporaryDir directory;
+        qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
+        QSettings settings(directory.filePath(QStringLiteral("sources.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        BrowserBridge browser(settings);
+        browser.setPluginEnabled(true);
+        ControlCenter pill(settings);
+        pill.attachBrowserBridge(&browser);
+        settings.setValue(QStringLiteral("DesktopLyrics/Online"), false);
+        DesktopLyrics lyrics(settings);
+        QMenu lyricsMenu;
+        lyrics.addMenu(lyricsMenu);
+        pill.attachDesktopLyrics(&lyrics);
+        Playback apple;
+        apple.identity = QStringLiteral("apple|1");
+        apple.source = QStringLiteral("Apple Music");
+        apple.sourceId = QStringLiteral("AppleInc.AppleMusicWin!App");
+        apple.title = QStringLiteral("Apple track");
+        apple.position = 1000;
+        auto chrome = apple;
+        chrome.identity = QStringLiteral("chrome|2");
+        chrome.source = QStringLiteral("Google Chrome");
+        chrome.sourceId = QStringLiteral("chrome.exe");
+        chrome.title = QStringLiteral("YouTube title");
+        chrome.position = 9000;
+        QJsonArray browserPeaks;
+        for (int i = 0; i < 240; ++i)
+            browserPeaks.append(i < 120 ? 30 : 230);
+        browser.snapshot({{QStringLiteral("tab"), QStringLiteral("8")},
+                          {QStringLiteral("id"), QStringLiteral("bGbA7drzv1U")},
+                          {QStringLiteral("title"), chrome.title},
+                          {QStringLiteral("songTitle"), QStringLiteral("YouTube track")},
+                          {QStringLiteral("artist"), QStringLiteral("YouTube artist")},
+                          {QStringLiteral("playing"), true},
+                          {QStringLiteral("positionMs"), 9000},
+                          {QStringLiteral("durationMs"), 213000},
+                          {QStringLiteral("waveform"), QJsonObject{{QStringLiteral("duration"), 213000},
+                                                                  {QStringLiteral("peaks"), browserPeaks}}},
+                          {QStringLiteral("provider"), QStringLiteral("YouTube")}});
+        pill.setPlayback(apple);
+        lyrics.setPlayback(apple);
+        lyrics.setEnabledForAllSongs(true);
+        pill.show();
+        pill.toggle();
+        QEventLoop loop;
+        QTimer::singleShot(450, &loop, &QEventLoop::quit);
+        loop.exec();
+        QObject::connect(&pill, &ControlCenter::sourcesRequested, &pill, [&] {
+            pill.showSources({{{}, QStringLiteral("Follow active player"), false},
+                              {apple.identity, apple.source, true}, {chrome.identity, QStringLiteral("YouTube"), false}});
+        });
+        Playback chosen;
+        QObject::connect(&pill, &ControlCenter::sourceSelected, &pill, [&](const QString &id) {
+            if (id == chrome.identity) {
+                pill.setPlayback(chrome);
+                chosen = browser.playbackForLyrics(chrome);
+            }
+        });
+        QAbstractButton *source = nullptr;
+        for (auto *item : pill.findChildren<QAbstractButton *>())
+            if (item->accessibleName() == QStringLiteral("Choose playback source") && item->isVisible())
+                source = item;
+        check(source, "show the playback source button in the pill");
+        check(source->text() == QStringLiteral("Apple Music"), "show just the player name on the source control");
+        const auto findVisible = [&pill](const QString &name) -> QAbstractButton * {
+            for (auto *button : pill.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->text() == name || button->accessibleName() == name))
+                    return button;
+            return nullptr;
+        };
+        auto *lyricsButton = findVisible(QStringLiteral("Lyrics controls"));
+        const auto *previous = findVisible(QStringLiteral("Previous track"));
+        const auto *next = findVisible(QStringLiteral("Next track"));
+        check(lyricsButton && previous && next && !findVisible(QStringLiteral("Shuffle")),
+              "show the lyrics and transport controls without shuffle");
+        const auto nextCenter = next->mapTo(&pill, next->rect().center());
+        const auto lyricsCenter = lyricsButton->mapTo(&pill, lyricsButton->rect().center());
+        check(lyricsCenter.x() > nextCenter.x() && qAbs(lyricsCenter.y() - nextCenter.y()) <= 1,
+              "place Lyrics immediately to the right of Next");
+        lyricsButton->click();
+        auto *muteSong = findVisible(QStringLiteral("Disable lyrics for this song"));
+        check(muteSong, "offer a per-song lyrics toggle");
+        muteSong->click();
+        check(lyrics.isCurrentSongDisabled() && lyrics.isEnabledForAllSongs(), "mute only the current song");
+        lyrics.setPlayback(chrome);
+        check(!lyrics.isCurrentSongDisabled(), "other songs keep lyrics enabled");
+        lyrics.setPlayback(apple);
+        check(lyrics.isCurrentSongDisabled(), "remember the per-song setting");
+        lyricsButton->click();
+        auto *muteAll = findVisible(QStringLiteral("Disable lyrics"));
+        check(muteAll, "offer a global lyrics toggle");
+        muteAll->click();
+        check(!lyrics.isEnabledForAllSongs(), "apply the global lyrics setting from the pill");
+        source->click();
+        QAbstractButton *youtube = nullptr;
+        for (auto *item : pill.findChildren<QAbstractButton *>())
+            if (item->text() == QStringLiteral("YouTube") && item->isVisible())
+                youtube = item;
+        check(youtube, "list the alternate browser player");
+        youtube->click();
+        check(chosen.identity == chrome.identity && chosen.position == 9000 &&
+              chosen.title == QStringLiteral("YouTube track") && chosen.artist == QStringLiteral("YouTube artist"),
+              "switch playback and lyrics to the selected player and timestamp");
+        check(browser.playbackForLyrics(apple).title == apple.title, "keep the browser metadata out of Apple Music lyrics");
+        const auto *timeline = pill.findChild<QWidget *>(QStringLiteral("PlaybackTimeline"));
+        check(timeline && timeline->toolTip() == QStringLiteral("Full-track audio waveform") &&
+              !findVisible(QStringLiteral("Load waveform")),
+              "use the matching YouTube waveform automatically when Windows has no duration");
+        std::puts("Pill source selection and selected-player lyrics routing passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--browser-waveform")) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("browser-waveform.ini")), QSettings::IniFormat);
+        BrowserBridge bridge(settings);
+        bridge.setPluginEnabled(true);
+        check(bridge.server.listen(QHostAddress::LocalHost, 0), "reserve an isolated test bridge port");
+        check(!bridge.pairingKey().isEmpty(), "pair the Chrome bridge");
+        QTcpSocket socket;
+        socket.connectToHost(QStringLiteral("127.0.0.1"), bridge.server.serverPort());
+        check(socket.waitForConnected(1000), "listen on the test bridge port");
+        QJsonArray samples;
+        for (int i = 0; i < 240; ++i)
+            samples.append(i < 120 ? 30 : 230);
+        QJsonObject snapshot{{QStringLiteral("tab"), QStringLiteral("7")},
+                             {QStringLiteral("id"), QStringLiteral("bGbA7drzv1U")},
+                             {QStringLiteral("title"), QStringLiteral("Source test")},
+                             {QStringLiteral("provider"), QStringLiteral("YouTube")},
+                             {QStringLiteral("playing"), true}};
+        snapshot.insert(QStringLiteral("waveform"), QJsonObject{
+            {QStringLiteral("duration"), 4000}, {QStringLiteral("peaks"), samples}});
+        bridge.snapshot(snapshot);
+        Playback playback;
+        playback.sourceId = QStringLiteral("chrome.exe");
+        playback.title = QStringLiteral("Source test");
+        auto track = bridge.matching(playback);
+        check(track.waveform.size() == 240 && track.waveform.front() < .2f && track.waveform.back() > .8f &&
+            track.waveformDuration == 4000, "accept real future peaks from the matched browser track");
+        snapshot.remove(QStringLiteral("waveform"));
+        bridge.snapshot(snapshot);
+        check(bridge.matching(playback).waveform == track.waveform, "retain previously reported peaks");
+        snapshot.insert(QStringLiteral("id"), QStringLiteral("bGbA7drzv2U"));
+        bridge.snapshot(snapshot);
+        check(bridge.matching(playback).waveform.isEmpty(), "do not reuse peaks after the source changes");
+        std::puts("Chrome bridge port and automatic source waveform passed.");
+        return 0;
+    }
+    const bool useFilee = app.arguments().value(1) == QStringLiteral("--filee-converter");
+    const bool useNativeDocument = app.arguments().value(1) == QStringLiteral("--native-converter");
+    const bool useNativeImage = app.arguments().value(1) == QStringLiteral("--native-image-converter");
+    const bool useNative = useNativeDocument || useNativeImage;
+    if (useFilee || useNative || app.arguments().value(1) == QStringLiteral("--image-converter")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create an isolated converter installation");
+        qputenv("LOCALAPPDATA", directory.path().toUtf8());
+        QWidget parent;
+        QEventLoop installing;
+        bool completed = false;
+        QString error;
+        QTimer::singleShot(150000, &installing, &QEventLoop::quit);
+        if (!useFilee && !useNative) {
+            FileConverter::download(&parent, [&](QString failure) {
+                error = std::move(failure);
+                completed = true;
+                installing.quit();
+            }, [](int) {});
+            if (!completed)
+                installing.exec();
+            check(completed, "finish installing the portable converter");
+            check(error.isEmpty(), qPrintable(error));
+        }
+        const auto engine = useFilee ? FileConverter::resolveFileeSelection(app.arguments().value(2)) : FileConverter::lightweightExecutable();
+        check(useNative || !engine.isEmpty(), "find the verified converter executable and policy");
+        const auto base = directory.filePath(QStringLiteral("Pill & file [1] – ü"));
+        const auto input = base + (useNativeDocument ? QStringLiteral(".docx") : useFilee ? QStringLiteral(".json") : QStringLiteral(".png"));
+        const auto output = base + (useNativeDocument ? QStringLiteral(".pdf") : useNativeImage ? QStringLiteral(".jpg") : useFilee ? QStringLiteral(".yaml") : QStringLiteral(".qoi"));
+        QImage fixture(64, 48, QImage::Format_ARGB32);
+        fixture.fill(QColor(20, 60, 120));
+        QFile original(input);
+        if (useNativeDocument) {
+            check(QDir(directory.path()).mkdir(QStringLiteral("word")), "make Word document test folder");
+            QFile xml(directory.filePath(QStringLiteral("word/document.xml")));
+            check(xml.open(QIODevice::WriteOnly) && xml.write(
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                "<w:body><w:p><w:r><w:t>Sample text</w:t></w:r></w:p></w:body></w:document>") > 0, "write document XML");
+            xml.close();
+            const auto tar = QDir(qEnvironmentVariable("SystemRoot")).filePath(QStringLiteral("System32/tar.exe"));
+            check(QProcess::execute(tar, {QStringLiteral("--format"), QStringLiteral("zip"), QStringLiteral("-cf"), input, QStringLiteral("-C"), directory.path(),
+                QStringLiteral("word/document.xml")}) == 0, "create a test DOCX archive");
+        } else if (useFilee) {
+            check(original.open(QIODevice::WriteOnly) && original.write("{\"sample\":42}") > 0,
+                "create a JSON source with a Unicode filename");
+            original.close();
+        } else {
+            check(fixture.save(input), "create a source image with a Unicode filename");
+        }
+        check(original.open(QIODevice::ReadOnly), "read the original");
+        const auto bytes = original.readAll();
+        original.close();
+        QSettings settings(directory.filePath(QStringLiteral("image-prefs.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/FileDropMode"), 3);
+        settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        if (useNative) {
+            auto engine = app.arguments().value(2);
+            if (engine.isEmpty())
+                engine = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("WinLookConverter.exe"));
+            check(!FileConverter::nativeExecutable(engine).isEmpty(), "find the separate WinLook converter executable");
+            settings.setValue(QStringLiteral("Plugins/file-converter/WinLookConverterExecutable"), engine);
+        }
+        if (useFilee) {
+            settings.setValue(QStringLiteral("Plugins/file-converter/Executable"), engine);
+            settings.setValue(QStringLiteral("Island/PreferFileeFormats"), true);
+        }
+        ControlCenter pill(settings);
+        pill.show();
+        app.processEvents();
+        QMimeData mime;
+        mime.setUrls({QUrl::fromLocalFile(input)});
+        const QPoint center(pill.width() / 2, 27);
+        QDragEnterEvent enter(center, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&pill, &enter);
+        QDropEvent drop(center, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&pill, &drop);
+        check(drop.isAccepted(), "accept a file drop on the pill");
+        auto *page = pill.findChild<QWidget *>(QStringLiteral("FileConversionPill"));
+        check(page && !page->isWindow() && !pill.findChild<QDialog *>(), "open conversion inside the pill");
+        QAbstractButton *formats = nullptr;
+        for (auto *button : page->findChildren<QAbstractButton *>())
+            if (button->accessibleName() == QStringLiteral("Output format"))
+                formats = button;
+        check(formats, "offer image output formats");
+        const auto target = useNativeDocument ? QStringLiteral("PDF") : useNativeImage ? QStringLiteral("JPG") : useFilee ? QStringLiteral("YAML") : QStringLiteral("QOI");
+        if (useNative)
+            check(!formats->text().isEmpty(), "list native output formats before launching an engine");
+        for (int i = 0; i < 200 && (!formats->isVisible() || i < 9); ++i) {
+            QEventLoop wait;
+            QTimer::singleShot(50, &wait, &QEventLoop::quit);
+            wait.exec();
+        }
+        if (useNative) {
+            QLabel *formatLabel = nullptr;
+            for (auto *label : page->findChildren<QLabel *>())
+                if (label->text() == QStringLiteral("Convert to"))
+                    formatLabel = label;
+            check(formatLabel, "show the output format label");
+            const auto grayscaleText = [](const QImage &raster) {
+                int textPixels = 0;
+                for (int y = 0; y < raster.height(); ++y) {
+                    for (int x = 0; x < raster.width(); ++x) {
+                        const auto pixel = raster.pixelColor(x, y);
+                        if (!pixel.alpha())
+                            continue;
+                        if (qAbs(pixel.red() - pixel.green()) > 3 || qAbs(pixel.green() - pixel.blue()) > 3)
+                            return false;
+                        if (pixel.red() > 120)
+                            ++textPixels;
+                    }
+                }
+                return textPixels > 12;
+            };
+            const auto raster = formatLabel->grab().toImage();
+            check(qAbs(raster.devicePixelRatio() - qEnvironmentVariable("QT_SCALE_FACTOR").toDouble()) < .01,
+                "use the requested display scaling");
+            check(grayscaleText(raster), "paint the converter label without colored antialiasing fringe");
+            check(grayscaleText(formats->grab().toImage()), "paint the selector without colored antialiasing fringe");
+        }
+        formats->click();
+        QAbstractButton *choice = nullptr;
+        for (auto *button : pill.findChildren<QAbstractButton *>())
+            if (button->text() == target && button->isVisible())
+                choice = button;
+        check(choice, "list the expected output in the WinLook selector");
+        choice->click();
+        check(formats->accessibleDescription() == target, "show the chosen format on the trigger");
+        for (auto *button : page->findChildren<QAbstractButton *>())
+            if (button->text() == QStringLiteral("Convert"))
+                button->click();
+        for (int i = 0; i < 100 && !QFileInfo::exists(output); ++i) {
+            QEventLoop wait;
+            QTimer::singleShot(50, &wait, &QEventLoop::quit);
+            wait.exec();
+        }
+        QStringList conversionStatus;
+        for (auto *label : page->findChildren<QLabel *>())
+            conversionStatus.append(label->text());
+        QFile written(output);
+        check(useNativeDocument ? (written.open(QIODevice::ReadOnly) && written.read(4) == "%PDF")
+              : useNativeImage ? (QImage(output).size() == fixture.size())
+              : useFilee ? (written.open(QIODevice::ReadOnly) && written.readAll().contains("sample: 42"))
+                       : (written.open(QIODevice::ReadOnly) && written.read(12).toHex() == "716f69660000004000000030"),
+            qPrintable(conversionStatus.join(u'\n')));
+        check(original.open(QIODevice::ReadOnly) && original.readAll() == bytes, "preserve the original image bytes");
+        original.close();
+        for (auto *button : page->findChildren<QAbstractButton *>())
+            if (button->accessibleName() == QStringLiteral("Close") || button->text() == QStringLiteral("Close"))
+                button->click();
+        check(!pill.isExpanded(), "close conversion from inside the pill");
+        if (!useFilee && !useNative)
+            check(FileConverter::removeLightweight() && FileConverter::lightweightExecutable().isEmpty(),
+                "remove the optional converter");
+        std::puts(useNativeDocument ? "Verified local DOCX text to PDF inside the pill."
+            : useNativeImage ? "Verified local PNG-to-JPEG conversion inside the pill."
+            : useFilee ? "Verified Filee JSON-to-YAML conversion inside the pill."
+                          : "Verified image conversion inside the pill, original preservation and removal.");
+        return 0;
+    }
+    const bool shortcutNotification = app.arguments().value(1) == QStringLiteral("--shortcut-notification");
+    if (shortcutNotification || app.arguments().value(1) == QStringLiteral("--notification-pill")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create the isolated notification preferences");
+        QSettings settings(directory.filePath(QStringLiteral("notification.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        if (shortcutNotification)
+            settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        ControlCenter island(settings);
+        island.show();
+        app.processEvents();
+        check(island.windowOpacity() == (shortcutNotification ? 0 : 1), "start at the configured pill visibility");
+        auto *banner = island.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        check(banner && !banner->isVisible(), "the idle pill does not show a banner");
+        QImage icon(96, 96, QImage::Format_ARGB32);
+        icon.fill(Qt::transparent);
+        for (int y = 42; y < 52; ++y)
+            for (int x = 36; x < 56; ++x)
+                icon.setPixelColor(x, y, Qt::blue);
+        island.showWindowsNotificationForTest({QStringLiteral("Test app"), QStringLiteral("Short alert"), {}, icon});
+        app.processEvents();
+        check(banner->isVisible() && island.windowOpacity() > 0, "the first Windows alert reveals and expands the idle pill");
+        auto *fade = qobject_cast<QGraphicsOpacityEffect *>(banner->graphicsEffect());
+        check(fade && (!windowsAnimationsEnabled() || fade->opacity() < 0.5),
+            "notification content fades in with the shell expansion");
+        const auto *logo = banner->findChild<QLabel *>(QStringLiteral("NotificationAppIcon"));
+        check(logo && logo->size() == QSize(44, 44), "the banner reserves a larger app icon");
+        const auto rendered = logo->pixmap().toImage();
+        int ink = 0;
+        for (int x = 0; x < rendered.width(); ++x)
+            ink += qAlpha(rendered.pixel(x, rendered.height() / 2)) > 32;
+        check(ink >= qRound(34 * logo->devicePixelRatioF()) && rendered.height() < rendered.width(),
+            "trim transparent padding and enlarge the logo without stretching it");
+        const auto shortSize = banner->size();
+        const auto description = QStringLiteral("A longer Windows notification wraps across multiple lines. ").repeated(5);
+        island.showWindowsNotificationForTest({QStringLiteral("Another app"), QStringLiteral("Long alert"), description, {}});
+        check(banner->size() == shortSize, "the second notification waits for the first one");
+        const auto wait = [](int time) {
+            QEventLoop loop;
+            QTimer::singleShot(time, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        wait(500);
+        check(fade->opacity() == 1, "the expanded notification reaches full opacity");
+        wait(4200);
+        check(banner->isVisible() && banner->height() > shortSize.height(), "long notification gets a taller pill");
+        const auto labels = banner->findChildren<QLabel *>();
+        check(std::any_of(labels.cbegin(), labels.cend(),
+            [](const auto *label) { return label->text() == QStringLiteral("Another app"); }), "shows the notification sender");
+        bool sawRetraction = false;
+        for (int step = 0; step < 500; ++step) {
+            const bool retracting = island.shortcutDropDirectionForTest() == -1;
+            if (retracting) {
+                sawRetraction = true;
+                check(island.windowOpacity() > 0 && !banner->isVisible(),
+                    "the notification has shrunk and the droplet remains visible while retracting");
+            }
+            if (!banner->isVisible() && island.windowOpacity() == (shortcutNotification ? 0 : 1) &&
+                (!shortcutNotification || sawRetraction || !windowsAnimationsEnabled()))
+                break;
+            wait(20);
+        }
+        check(!banner->isVisible(), "the pill collapses after the notification times out");
+        check(island.windowOpacity() == (shortcutNotification ? 0 : 1), "restore visibility after the final notification");
+        check(sawRetraction == (shortcutNotification && windowsAnimationsEnabled()),
+            "play the final droplet only when returning to shortcut-hidden mode");
+        std::puts("Windows notification pill verified");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--track-waveform")) {
+        QTemporaryDir directory;
+        const auto path = directory.filePath(QStringLiteral("track.wav"));
+        QFile file(path);
+        check(file.open(QIODevice::WriteOnly), "create a temporary audio track");
+        QDataStream wav(&file);
+        wav.setByteOrder(QDataStream::LittleEndian);
+        constexpr quint32 sampleRate = 8000;
+        constexpr quint32 bytes = 4 * sampleRate * sizeof(qint16);
+        wav.writeRawData("RIFF", 4);
+        wav << quint32(36 + bytes);
+        wav.writeRawData("WAVEfmt ", 8);
+        wav << quint32(16) << quint16(1) << quint16(1) << sampleRate << (2 * sampleRate) << quint16(2) << quint16(16);
+        wav.writeRawData("data", 4);
+        wav << bytes;
+        for (const qint16 amplitude : {0, 4096, 16384, 30000})
+            for (quint32 frame = 0; frame < sampleRate; ++frame)
+                wav << qint16(frame % 2 ? -amplitude : amplitude);
+        file.close();
+        const auto waveform = readTrackWaveform(path, 4000, [] { return false; });
+        check(waveform.error == WaveformError::None && waveform.peaks.size() >= 4, "decode a complete track");
+        const auto count = waveform.peaks.size();
+        check(waveform.peaks[count / 8] == 0
+            && qAbs(waveform.peaks[3 * count / 8] - .125f) < .001f
+            && qAbs(waveform.peaks[5 * count / 8] - .5f) < .001f
+            && waveform.peaks[7 * count / 8] > .9f, "measure actual peaks in the past and future parts");
+        check(readTrackWaveform(path, 8000, [] { return false; }).error == WaveformError::DurationMismatch,
+            "reject files that do not match the track duration");
+        check(readTrackWaveform(path, 4000, [] { return true; }).peaks.isEmpty(), "cancel track analysis");
+        check(findTrackWaveform(QUrl::fromLocalFile(path).toString(), {}, {}, 4000, [] { return false; }).peaks == waveform.peaks,
+            "load waveform automatically from a readable local source");
+        check(findTrackWaveform(QStringLiteral("Track"), {}, directory.path(), 4000, [] { return false; }).peaks == waveform.peaks,
+            "resolve a matching local song and duration without a file picker");
+        const auto appleAlbum = directory.filePath(QStringLiteral("Apple Music/Media/Music/Artist/Album"));
+        check(QDir().mkpath(appleAlbum) && QFile::copy(path, appleAlbum + QStringLiteral("/01 Numbered song.wav")),
+            "create an organized Apple Music fixture");
+        check(findTrackWaveform(QStringLiteral("Numbered song"), QStringLiteral("Artist"), directory.path(),
+                                4000, [] { return false; }, true).peaks == waveform.peaks,
+            "discover an Apple Music import with a track-number prefix");
+        std::puts("Full track waveform and automatic local source matching passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--capture-affinity")) {
+        QWidget window(nullptr, Qt::Tool | Qt::FramelessWindowHint);
+        window.setAttribute(Qt::WA_TranslucentBackground);
+        window.setAttribute(Qt::WA_ShowWithoutActivating);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.setGeometry(-32000, -32000, 24, 24);
+        window.show();
+        const auto handle = reinterpret_cast<HWND>(window.winId());
+        DWORD affinity = 0;
+        check(setPillCaptureExcluded(window.winId(), true) && GetWindowDisplayAffinity(handle, &affinity) &&
+            affinity == WDA_EXCLUDEFROMCAPTURE, "Windows excludes a translucent WinLook window from capture");
+        check(setPillCaptureExcluded(window.winId(), false) && GetWindowDisplayAffinity(handle, &affinity) &&
+            affinity == WDA_NONE, "Windows restores normal capture visibility");
+        std::puts("Native Windows capture affinity passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--shortcut-history")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create a temporary history profile");
+        const auto profile = directory.filePath(QStringLiteral("profile")).toUtf8();
+        qputenv("LOCALAPPDATA", profile);
+        const auto helper = LanDropBridge::pluginFolder();
+        check(QDir().mkpath(helper) && QFile::copy(QCoreApplication::applicationFilePath(),
+                helper + QStringLiteral("/landrop-desktop.exe")), "mark test helper as installed");
+        const auto folder = directory.filePath(QStringLiteral("received"));
+        check(QDir().mkpath(folder), "create test receive folder");
+        QLocalServer server;
+        const auto pipe = QStringLiteral("WinLook-LanDrop-v1-") +
+            QString::fromLatin1(QCryptographicHash::hash(profile, QCryptographicHash::Sha256).toHex());
+        check(server.listen(pipe), "start a private history pipe");
+        bool retried = false;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            while (auto *socket = server.nextPendingConnection()) {
+                const auto answer = [&, socket] {
+                    if (!socket->canReadLine())
+                        return;
+                    const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                    const auto action = request.value(QStringLiteral("action")).toString();
+                    QJsonObject reply;
+                    if (action == QStringLiteral("transferHistory")) {
+                        QJsonArray history{
+                            QJsonObject{{QStringLiteral("transferId"), QStringLiteral("received-file")},
+                                {QStringLiteral("direction"), QStringLiteral("incoming")},
+                                {QStringLiteral("displayName"), QStringLiteral("Photo.png")},
+                                {QStringLiteral("status"), QStringLiteral("completed")},
+                                {QStringLiteral("receivedFolder"), folder}},
+                            QJsonObject{{QStringLiteral("transferId"), QStringLiteral("failed-send")},
+                                {QStringLiteral("direction"), QStringLiteral("outgoing")},
+                                {QStringLiteral("displayName"), QStringLiteral("Doc.pdf")},
+                                {QStringLiteral("status"), QStringLiteral("failed")},
+                                {QStringLiteral("canRetry"), true}}};
+                        for (int index = 0; index < 24; ++index) {
+                            history.append(QJsonObject{
+                                {QStringLiteral("transferId"), QString::number(index)},
+                                {QStringLiteral("direction"), QStringLiteral("incoming")},
+                                {QStringLiteral("displayName"), QStringLiteral("Archive %1.pdf").arg(index)},
+                                {QStringLiteral("status"), QStringLiteral("completed")}});
+                        }
+                        reply.insert(QStringLiteral("history"), history);
+                    } else if (action == QStringLiteral("settings")) {
+                        reply.insert(QStringLiteral("deviceName"), QStringLiteral("Fixture PC"));
+                        reply.insert(QStringLiteral("version"), QStringLiteral("0.2.2"));
+                    } else if (action == QStringLiteral("retryTransfer")) {
+                        retried = request.value(QStringLiteral("transferId")) == QStringLiteral("failed-send");
+                        reply.insert(QStringLiteral("transferId"), QStringLiteral("failed-send"));
+                    } else if (action == QStringLiteral("activeTransfers")) {
+                        reply.insert(QStringLiteral("transfers"), QJsonArray{});
+                    }
+                    socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+                    socket->flush();
+                };
+                QObject::connect(socket, &QLocalSocket::readyRead, socket, answer);
+                answer();
+            }
+        });
+        QSettings settings(directory.filePath(QStringLiteral("history.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        class ShortcutTestCenter : public ControlCenter {
+        public:
+            using ControlCenter::ControlCenter;
+            bool pressPillShortcut()
+            {
+                MSG event{};
+                event.message = WM_HOTKEY;
+                event.wParam = 0x574C;
+                qintptr result = 0;
+                return nativeEvent(QByteArrayLiteral("windows_generic_MSG"), &event, &result);
+            }
+        };
+        settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        settings.setValue(QStringLiteral("Island/OpenOnHover"), false);
+        ShortcutTestCenter panel(settings);
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto findButton = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->text() == name || button->accessibleName() == name))
+                    return button;
+            return nullptr;
+        };
+        const auto click = [&](const QString &name) {
+            auto *button = findButton(name);
+            check(button && button->isEnabled(), qPrintable(name));
+            button->click();
+            wait(440);
+        };
+        check(panel.pressPillShortcut(), "handle the registered pill shortcut message");
+        if (windowsAnimationsEnabled()) {
+            wait(65);
+            check(panel.shortcutDropDirectionForTest() == 1, "animate the compact pill into view");
+        }
+        wait(440);
+        check(!panel.isExpanded() && panel.windowOpacity() > 0, "reveal the compact pill without expanding it");
+        click(QStringLiteral("Open control center"));
+        check(panel.isExpanded() && findButton(QStringLiteral("All settings")), "open the normal panel on click");
+        wait(8150);
+        check(panel.isExpanded(), "keep the expanded panel visible beyond the auto-hide delay");
+        check(!findButton(QStringLiteral("Commands")) && !findButton(QStringLiteral("History")),
+              "the control center footer has no commands or history buttons");
+        check(panel.pressPillShortcut(), "collapse the expanded panel with the shortcut");
+        wait(450);
+        check(!panel.isExpanded() && panel.windowOpacity() > 0, "keep the compact pill visible after collapsing");
+        wait(8250);
+        check(panel.windowOpacity() == 0 && panel.shortcutDropDirectionForTest() == 0,
+              "hide the pill after the 8-second delay and retraction");
+        panel.pressPillShortcut();
+        wait(440);
+        check(panel.pressPillShortcut(), "toggle off the compact pill with a second press");
+        wait(440);
+        check(panel.windowOpacity() == 0, "hide immediately in toggle mode");
+        panel.pressPillShortcut();
+        wait(440);
+        click(QStringLiteral("Open control center"));
+        click(QStringLiteral("All settings"));
+        click(QStringLiteral("Open plugins"));
+        click(QStringLiteral("View LanDrop"));
+        wait(450);
+        const auto checkFit = [&] {
+            const auto *info = panel.findChild<QWidget *>(QStringLiteral("PluginPackagePane"));
+            const auto *history = panel.findChild<QWidget *>(QStringLiteral("PluginDetailPane"));
+            check(info && history && info->geometry().right() < history->geometry().left(),
+                  "LanDrop package and settings are on the left with history on the right");
+            const auto *bottom = history->layout()->itemAt(history->layout()->count() - 1)->widget();
+            check(bottom && bottom->geometry().bottom() <= info->layout()->itemAt(1)->widget()->geometry().bottom(),
+                  "the history page with its pager fits the height of the package and settings");
+            return history->findChildren<QWidget *>(QStringLiteral("TransferHistoryCard")).size();
+        };
+        const auto visibleCount = checkFit();
+        check(visibleCount > 2 && visibleCount < 26 && !findButton(QStringLiteral("View Desktop Lyrics")),
+              "history is paginated and the catalog is absent from the details page");
+        auto *open = findButton(QStringLiteral("Open file location"));
+        auto *retry = findButton(QStringLiteral("Retry send"));
+        check(open && retry, "history includes the receive location and failed-send retry");
+        ReceiptLocationCapture capture;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &capture, "open");
+        open->click();
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+        check(capture.requested == QUrl::fromLocalFile(folder), "history opens the reported receive directory");
+        retry->click();
+        wait(400);
+        check(retried, "retry targets the selected failed transfer");
+        click(QStringLiteral("Load more"));
+        check(checkFit() > 0 && !findButton(QStringLiteral("Open file location")),
+              "Load more shows a height-limited page of older transfers");
+        click(QStringLiteral("Newer"));
+        check(checkFit() == visibleCount && findButton(QStringLiteral("Open file location")),
+              "Newer returns to the first history page");
+        click(QStringLiteral("Back"));
+        check(findButton(QStringLiteral("View LanDrop")), "Back returns directly to the plugin catalog");
+        std::puts("Pill shortcut, height-limited plugin history, folder opening, and retry passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--slider-sound")) {
+        SliderDragSound sound;
+        sound.begin(1);
+        check(!sound.move(3, 95, 100), "early small motion waits for classification");
+        check(sound.move(6, 150, 100) && !sound.hasPendingTicks(), "fast movement plays the swipe and clears queued ticks");
+        check(!sound.move(20, 160, 100), "a continued fast drag plays one sound in that direction");
+        check(!sound.move(-1, 170, 100) && !sound.move(12, 175, 100),
+              "a small reversal does not replay the swipe");
+        check(!sound.move(-4, 185, 100) && sound.move(-5, 205, 100),
+              "a fast return swipe plays before releasing the slider");
+        check(!sound.move(-60, 250, 100) && sound.move(70, 300, 100) && sound.takeTicks() == 0,
+              "alternating fast passes replay once per direction with no short ticks");
+        sound.begin(0);
+        check(sound.move(-50, 20, 100) && !sound.move(4, 60, 100) && !sound.move(4, 200, 100),
+              "a fast first pass works in either direction and a slow return stays quiet");
+        check(sound.takeTicks() == 0, "a swipe drag never adds short ticks on release");
+        sound.begin(3);
+        check(!sound.move(2, 50, 100) && sound.hasPendingTicks() && sound.takeTicks() == 5,
+              "a small slide can play a tick after classification while held");
+        check(!sound.move(2, 190, 100) && sound.takeTicks() == 2 && !sound.hasPendingTicks(),
+              "separate slow steps play ticks without replaying them on release");
+        sound.begin(3);
+        check(sound.takeTicks() == 3, "clicking the slider track keeps a short tick");
+        sound.begin(0);
+        check(sound.takeTicks() == 0, "a stationary drag is silent");
+        std::puts("Fast, slow, click, and stationary slider sound routing passed.");
+        return 0;
+    }
+    const bool catalogUiOnly = app.arguments().value(1) == QStringLiteral("--plugin-catalog-ui");
+    if (catalogUiOnly || app.arguments().value(1) == QStringLiteral("--plugin-catalog")) {
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("catalog.ini")), QSettings::IniFormat);
+        qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        settings.setValue(QStringLiteral("Plugins/file-converter/Removed"), true);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        DesktopLyrics lyrics(settings);
+        QMenu lyricsMenu;
+        lyrics.addMenu(lyricsMenu);
+        ControlCenter panel(settings);
+        panel.attachDesktopLyrics(&lyrics);
+        const auto action = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>()) {
+                if (button->isVisible() && (button->text() == name || button->accessibleName() == name))
+                    return button;
+            }
+            return nullptr;
+        };
+        const auto click = [&](const QString &name) {
+            auto *item = action(name);
+            check(item && item->isEnabled(), qPrintable(name));
+            item->click();
+            wait(430);
+        };
+        panel.show();
+        panel.toggle();
+        wait(450);
+        click(QStringLiteral("All settings"));
+        wait(450);
+        auto *openPlugins = action(QStringLiteral("Open plugins"));
+        check(openPlugins, "find Plugins in Settings");
+        openPlugins->click();
+        if (windowsAnimationsEnabled()) {
+            const auto scrollAreas = panel.findChildren<QScrollArea *>();
+            check(std::any_of(scrollAreas.cbegin(), scrollAreas.cend(), [](QScrollArea *area) {
+                return area->isVisible() && area->graphicsEffect();
+            }), "opening Plugins uses the Settings reveal");
+        }
+        wait(430);
+        const auto loading = [&] {
+            for (auto *label : panel.findChildren<QLabel *>())
+                if (label->isVisible() && label->text() == QStringLiteral("Checking GitHub for plugins…")) {
+                    const auto *side = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
+                    check(side && side->isAncestorOf(label), "GitHub status stays in the Available column");
+                    check(action(QStringLiteral("View Desktop Lyrics")) || action(QStringLiteral("View Desktop lyrics")),
+                          "installed plugins stay visible while GitHub is checked");
+                    return true;
+                }
+            return false;
+        };
+        for (int retry = 0; retry < 168 && loading(); ++retry)
+            wait(250);
+        check(action(QStringLiteral("View LanDrop")) && action(QStringLiteral("View Chrome companion")) &&
+              action(QStringLiteral("View Desktop Lyrics")), "list both catalog entries and the bundled lyrics");
+        auto *installed = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
+        auto *available = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
+        check(installed && available && installed->geometry().right() < available->geometry().left(),
+              "installed and available plugins occupy separate columns");
+        check(installed->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))) &&
+              !action(QStringLiteral("Install Desktop Lyrics")), "the installed plugin has no duplicate Install button");
+        const auto *converter = action(QStringLiteral("View File Converter"));
+        check(converter && available->isAncestorOf(converter), "the optional File Converter starts in Available");
+        const auto expectedFileeVersion = app.arguments().value(2);
+        if (catalogUiOnly && !expectedFileeVersion.isEmpty()) {
+            const auto labels = available->findChildren<QLabel *>();
+            check(std::any_of(labels.cbegin(), labels.cend(), [&](const auto *label) {
+                return label->text() == expectedFileeVersion;
+            }), "File Converter displays the published catalog version");
+        }
+        click(QStringLiteral("View File Converter"));
+        check(action(QStringLiteral("Install image converter · 12.2 MB")),
+              "the converter offers the small ImageMagick download");
+        click(QStringLiteral("Back"));
+        const auto *back = action(QStringLiteral("Back"));
+        check(back && back->text().isEmpty(), "the Plugins back button uses the Settings icon");
+        click(QStringLiteral("View Chrome companion"));
+        check(action(QStringLiteral("Download ZIP")), "Chrome details have a downloadable ZIP");
+        installed = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
+        auto *package = panel.findChild<QWidget *>(QStringLiteral("PluginPackagePane"));
+        check(!installed && package && package->isAncestorOf(action(QStringLiteral("Download ZIP"))),
+              "the Chrome details page shows the plugin package without the catalog");
+        click(QStringLiteral("Back"));
+        click(QStringLiteral("View LanDrop"));
+        check(action(QStringLiteral("Install from file…")) &&
+              (action(QStringLiteral("Download and reinstall")) || action(QStringLiteral("Download and install"))),
+              "LanDrop details have both install methods");
+        wait(600);
+        for (auto *field : panel.findChildren<QLineEdit *>()) {
+            if (field->isVisible() && field->accessibleName() == QStringLiteral("LanDrop device name")) {
+                field->clearFocus();
+                check(field->grab().save(QStringLiteral("plugin-name-dpi.png")), "capture the name field for DPI review");
+                break;
+            }
+        }
+        click(QStringLiteral("Back"));
+        click(QStringLiteral("View Desktop Lyrics"));
+        package = panel.findChild<QWidget *>(QStringLiteral("PluginPackagePane"));
+        auto *detail = panel.findChild<QWidget *>(QStringLiteral("PluginDetailPane"));
+        check(package && detail && package->geometry().right() < detail->geometry().left() &&
+              package->isAncestorOf(action(QStringLiteral("Disable"))) &&
+              detail->isAncestorOf(action(QStringLiteral("Style"))) &&
+              !panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins")),
+              "lyrics details show package on the left and settings on the right");
+        click(QStringLiteral("Disable"));
+        check(action(QStringLiteral("Enable")) && !lyricsMenu.actions().first()->isVisible(),
+              "disabling the lyrics plugin suspends its tray controls");
+        click(QStringLiteral("Enable"));
+        check(lyricsMenu.actions().first()->isVisible(), "enabling lyrics restores its controls");
+        click(QStringLiteral("Remove plugin"));
+        check(action(QStringLiteral("Install bundled plugin")) && !lyricsMenu.actions().first()->isVisible(),
+              "removing lyrics makes it available as a bundled install");
+        click(QStringLiteral("Back"));
+        available = nullptr;
+        for (auto *column : panel.findChildren<QWidget *>(QStringLiteral("AvailablePlugins")))
+            if (column->isVisible())
+                available = column;
+        check(available && action(QStringLiteral("Install Desktop Lyrics")) &&
+              available->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))),
+              "removing the plugin moves it to Available with a quick Install");
+        check(panel.grab().save(QStringLiteral("plugin-columns-preview.png")), "capture the installed and available columns");
+        click(QStringLiteral("Install Desktop Lyrics"));
+        check(lyricsMenu.actions().first()->isVisible() &&
+              !action(QStringLiteral("Install Desktop Lyrics")), "the quick install restores the bundled plugin");
+        click(QStringLiteral("Back"));
+        check(action(QStringLiteral("Open plugins")), "back returns to settings overview");
+        if (catalogUiOnly) {
+            std::puts("Plugin catalog navigation and optional File Converter checks passed.");
+            return 0;
+        }
+
+        PluginCatalog catalog;
+        catalog.refresh();
+        for (int retry = 0; retry < 160 && catalog.loading(); ++retry)
+            wait(250);
+        check(catalog.error().isEmpty() && catalog.entries().size() >= 3, qPrintable(catalog.error()));
+        bool bundledLyrics = false;
+        for (const auto &entry : catalog.entries()) {
+            if (entry.id == QStringLiteral("desktop-lyrics")) {
+                bundledLyrics = entry.asset.isEmpty();
+                continue;
+            }
+            if (entry.id == QStringLiteral("file-converter")) {
+                check(entry.asset.isEmpty() && entry.checksum.isEmpty(), "ImageMagick is distributed separately");
+                continue;
+            }
+            bool downloaded = false;
+            int percent = -1;
+            QString error;
+            catalog.download(entry, [&](QString path, QString failure) {
+                downloaded = QFileInfo(path).size() == entry.size;
+                error = std::move(failure);
+            }, [&](int progress) { percent = progress; });
+            for (int retry = 0; retry < 240 && catalog.downloading(); ++retry)
+                wait(250);
+            check(downloaded && error.isEmpty() && percent == 100, qPrintable(error.isEmpty() ? entry.name : error));
+        }
+        check(bundledLyrics, "the GitHub catalog lists Desktop Lyrics as a bundled component");
+        std::puts("Public GitHub plugin listing, detail navigation, bundled lyrics controls, and checksummed downloads passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--quick-share-cancellation")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create the isolated cancellation profile");
+        const auto profile = directory.filePath(QStringLiteral("profile")).toUtf8();
+        qputenv("LOCALAPPDATA", profile);
+        const auto helper = LanDropBridge::pluginFolder();
+        check(QDir().mkpath(helper) && QFile::copy(QCoreApplication::applicationFilePath(),
+            helper + QStringLiteral("/landrop-desktop.exe")), "register the isolated helper");
+        const auto config = directory.filePath(QStringLiteral("cancellation.ini"));
+        QSettings settings(config, QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+
+        QLocalServer server;
+        const auto pipe = QStringLiteral("WinLook-LanDrop-v1-") +
+            QString::fromLatin1(QCryptographicHash::hash(profile, QCryptographicHash::Sha256).toHex());
+        check(server.listen(pipe), "start the isolated cancellation bridge");
+        auto transferId = QStringLiteral("quick-send-stalled");
+        bool dropCancellation = true;
+        bool terminalState = false;
+        int cancellationRequests = 0;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            while (auto *socket = server.nextPendingConnection()) {
+                const auto reply = [&, socket] {
+                    if (!socket->canReadLine())
+                        return;
+                    const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                    const auto action = request.value(QStringLiteral("action"));
+                    QJsonObject response;
+                    if (action == QStringLiteral("cancelTransfer")) {
+                        check(request.value(QStringLiteral("transferId")) == transferId,
+                            "cancel the transfer previously shown by the helper");
+                        ++cancellationRequests;
+                        if (dropCancellation) {
+                            socket->disconnectFromServer();
+                            return;
+                        }
+                        response.insert(QStringLiteral("alreadyStopped"), true);
+                    } else if (action == QStringLiteral("activeTransfers")) {
+                        QJsonObject active{{QStringLiteral("transferId"), transferId},
+                            {QStringLiteral("status"), QStringLiteral("connecting")},
+                            {QStringLiteral("displayName"), QStringLiteral("Fixture Quick Share file")},
+                            {QStringLiteral("transport"), QStringLiteral("quickShare")},
+                            {QStringLiteral("progressPct"), 0}};
+                        response.insert(QStringLiteral("transfers"), QJsonArray{active});
+                        response.insert(QStringLiteral("instanceId"), QStringLiteral("fixture-cancellation"));
+                        if (terminalState) {
+                            active.insert(QStringLiteral("status"), QStringLiteral("failed"));
+                            response.insert(QStringLiteral("lastQuickShareSend"), active);
+                        }
+                    }
+                    socket->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+                    socket->disconnectFromServer();
+                };
+                QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                QObject::connect(socket, &QLocalSocket::readyRead, socket, reply);
+                reply();
+            }
+        });
+        const auto waitFor = [](auto predicate) {
+            for (int i = 0; i < 175 && !predicate(); ++i) {
+                QEventLoop loop;
+                QTimer::singleShot(50, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            return predicate();
+        };
+        const auto cancelButton = [](ControlCenter &island) -> QAbstractButton * {
+            for (auto *button : island.findChildren<QAbstractButton *>()) {
+                if (button->isVisible() && button->accessibleName() == QStringLiteral("Cancel transfer"))
+                    return button;
+            }
+            return nullptr;
+        };
+        const auto showsCanceled = [](ControlCenter &island) {
+            for (const auto *label : island.findChildren<QLabel *>()) {
+                if (label->isVisible() && label->text() == QStringLiteral("Transfer canceled"))
+                    return true;
+            }
+            return false;
+        };
+
+        {
+            ControlCenter island(settings);
+            island.show();
+            check(waitFor([&] { return cancelButton(island); }), "show Cancel while Quick Share is connecting");
+            cancelButton(island)->click();
+            check(!cancelButton(island), "dismiss a Quick Share transfer immediately on Cancel");
+            check(waitFor([&] { return cancellationRequests >= 3; }), "retry when LanDrop drops the cancel pipe");
+            check(!cancelButton(island) && !showsCanceled(island),
+                "a stale snapshot cannot resurrect the card or claim cancellation was confirmed");
+        }
+        dropCancellation = false;
+        {
+            QSettings restartedSettings(config, QSettings::IniFormat);
+            ControlCenter island(restartedSettings);
+            island.show();
+            check(waitFor([&] { return cancellationRequests >= 4; }), "retry a dismissed ID after restarting WinLook");
+            check(!cancelButton(island) && !showsCanceled(island), "do not restore the dismissed 0% transfer");
+            transferId = QStringLiteral("quick-send-terminal");
+            terminalState = true;
+            QEventLoop loop;
+            QTimer::singleShot(1550, &loop, &QEventLoop::quit);
+            loop.exec();
+            check(!cancelButton(island), "filter active rows contradicted by a terminal Quick Share state");
+            terminalState = false;
+            transferId = QStringLiteral("quick-send-fresh");
+            check(waitFor([&] { return cancelButton(island); }), "keep Cancel available on a new transfer");
+        }
+        std::puts("Quick Share cancellation retries and restarted-pill state verified.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--receipt-pill")) {
+        QTemporaryDir directory;
+        const auto profile = directory.filePath(QStringLiteral("profile")).toUtf8();
+        check(directory.isValid(), "create isolated receipt profile");
+        qputenv("LOCALAPPDATA", profile);
+        const auto helper = LanDropBridge::pluginFolder();
+        check(QDir().mkpath(helper) && QFile::copy(QCoreApplication::applicationFilePath(),
+                helper + QStringLiteral("/landrop-desktop.exe")), "mark the isolated helper as installed");
+        const auto saved = directory.filePath(QStringLiteral("Saved files"));
+        check(QDir().mkpath(saved), "create the fixture receive location");
+        QSettings settings(directory.filePath(QStringLiteral("receipt.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        QLocalServer server;
+        const auto pipe = QStringLiteral("WinLook-LanDrop-v1-") +
+            QString::fromLatin1(QCryptographicHash::hash(profile, QCryptographicHash::Sha256).toHex());
+        check(server.listen(pipe), "listen on the isolated LanDrop bridge");
+        bool receiving = true;
+        int completed = 0;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            while (auto *socket = server.nextPendingConnection()) {
+                const auto reply = [&, socket] {
+                    if (!socket->canReadLine())
+                        return;
+                    const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                    QJsonObject result;
+                    if (request.value(QStringLiteral("action")) == QStringLiteral("activeTransfers")) {
+                        QJsonArray transfers;
+                        if (receiving)
+                            transfers.append(QJsonObject{{QStringLiteral("transferId"), QStringLiteral("fixture-transfer")},
+                                {QStringLiteral("displayName"), QStringLiteral("Example.jpg")},
+                                {QStringLiteral("direction"), QStringLiteral("incoming")},
+                                {QStringLiteral("status"), QStringLiteral("transferring")},
+                                {QStringLiteral("progressPct"), 42}});
+                        QJsonArray outcomes;
+                        if (completed > 0)
+                            outcomes.append(QJsonObject{{QStringLiteral("sequence"), completed},
+                                {QStringLiteral("occurredAtMs"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("completed"), true}, {QStringLiteral("receivedFolder"), saved}});
+                        result = {{QStringLiteral("instanceId"), QStringLiteral("receipt-test")},
+                                  {QStringLiteral("transfers"), transfers}, {QStringLiteral("outcomes"), outcomes}};
+                    }
+                    socket->write(QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n');
+                    socket->disconnectFromServer();
+                };
+                QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                QObject::connect(socket, &QLocalSocket::readyRead, socket, reply);
+                reply();
+            }
+        });
+        ReceiptLocationCapture capture;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &capture, "open");
+        ControlCenter panel(settings);
+        const auto findAction = [&](const QString &label) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>()) {
+                if (button->isVisible() && (button->accessibleName() == label || button->text() == label))
+                    return button;
+            }
+            return nullptr;
+        };
+        const auto waitFor = [](const auto &predicate) -> bool {
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                if (predicate())
+                    return true;
+                QEventLoop loop;
+                QTimer::singleShot(100, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            return predicate();
+        };
+        panel.show();
+        check(waitFor([&] { return findAction(QStringLiteral("Cancel transfer")); }), "incoming transfer is presented before completion");
+        receiving = false;
+        ++completed;
+        const auto receiptLabel = QStringLiteral("Transfer completed. Open file location");
+        check(waitFor([&] { return findAction(receiptLabel); }), "incoming completion is actionable in the compact pill");
+        findAction(receiptLabel)->click();
+        check(capture.requested == QUrl::fromLocalFile(saved) && !panel.isExpanded(),
+              "the compact receipt opens the actual destination folder");
+        capture.requested = QUrl();
+        panel.toggle();
+        ++completed;
+        const auto openLabel = QStringLiteral("Open file location");
+        check(waitFor([&] { return findAction(openLabel); }), "the completion remains actionable with the panel open");
+        findAction(openLabel)->click();
+        check(capture.requested == QUrl::fromLocalFile(saved), "the expanded receipt opens the same destination");
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+        std::puts("LanDrop receive completion and saved-folder actions passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--landrop-plugin")) {
+        QTemporaryDir root;
+        check(root.isValid(), "create an isolated plugin profile");
+        const auto roaming = root.filePath(QStringLiteral("roaming"));
+        check(QDir().mkpath(roaming + QStringLiteral("/LanDrop")), "create helper preferences directory");
+        QFile state(roaming + QStringLiteral("/LanDrop/state.json"));
+        check(state.open(QIODevice::WriteOnly), "write paused helper settings");
+        state.write(R"({"settings":{"deviceName":"Isolated plugin test","receiveEnabled":false,"allowWifi":false,"discoveryPort":51480,"tcpPort":51481},"transfers":[]})");
+        state.close();
+        qputenv("LOCALAPPDATA", root.filePath(QStringLiteral("local")).toUtf8());
+        qputenv("APPDATA", roaming.toUtf8());
+        QSettings settings(root.filePath(QStringLiteral("test.ini")), QSettings::IniFormat);
+        LanDropPlugin plugin;
+        check(!LanDropBridge::installed(), "empty profile starts without a plugin");
+        plugin.progress = [](const QString &, int) {};
+        const auto execute = [&](const std::function<void()> &action) {
+            QEventLoop loop;
+            bool finished = false;
+            QString outcome;
+            plugin.finished = [&](const QString &error) {
+                finished = true;
+                outcome = error;
+                QTimer::singleShot(0, &loop, &QEventLoop::quit);
+            };
+            QTimer::singleShot(35000, &loop, &QEventLoop::quit);
+            action();
+            loop.exec();
+            check(finished, "plugin action completes");
+            check(outcome.isEmpty(), qPrintable(outcome));
+        };
+        execute([&] { plugin.installFromFile(app.arguments().value(2)); });
+        check(LanDropPlugin::removable() && LanDropBridge::executable().startsWith(root.path()),
+              "plugin installs to the isolated per-user location");
+        LanDropBridge bridge;
+        QJsonObject result;
+        for (int retry = 0; retry < 8 && result.isEmpty(); ++retry) {
+            QEventLoop loop;
+            bridge.request({{QStringLiteral("action"), QStringLiteral("settings")}},
+                [&](QJsonObject reply, QString) {
+                    result = std::move(reply);
+                    QTimer::singleShot(250, &loop, &QEventLoop::quit);
+                });
+            loop.exec();
+        }
+        check(result.value(QStringLiteral("deviceName")).toString() == QStringLiteral("Isolated plugin test"),
+              "the launched helper handles WinLook settings requests");
+        execute([&] { plugin.remove(); });
+        check(!LanDropBridge::installed(), "removal stops the helper and removes the plugin");
+        std::puts("LanDrop local ZIP install, helper settings handshake and plugin removal passed.");
+        return 0;
+    }
+    if (app.arguments().contains(QStringLiteral("--guide-only"))) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create the DPI fixture profile");
+        QSettings settings(directory.filePath(QStringLiteral("guide.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter center(settings);
+        center.show();
+        const auto wait = [](int ms) {
+            QEventLoop delay;
+            QTimer::singleShot(ms, &delay, &QEventLoop::quit);
+            delay.exec();
+        };
+        wait(1150);
+        center.toggle();
+        wait(420);
+        QLabel *sharing = nullptr;
+        for (auto *label : center.findChildren<QLabel *>()) {
+            if (label->isVisible() && label->text().startsWith(QStringLiteral("Drop files onto the WinLook pill"))) {
+                sharing = label;
+                break;
+            }
+        }
+        check(sharing && sharing->height() >= sharing->heightForWidth(sharing->width()), "wrapped onboarding text fits");
+        const auto labels = center.findChildren<QLabel *>();
+        const auto plugins = std::find_if(labels.cbegin(), labels.cend(), [](const auto *label) {
+            return label->isVisible() && label->text().contains(QStringLiteral("Desktop Lyrics")) &&
+                label->text().contains(QStringLiteral("File Converter")) &&
+                label->text().contains(QStringLiteral("All settings → Plugins"));
+        });
+        check(plugins != labels.cend() && (*plugins)->height() >= (*plugins)->heightForWidth((*plugins)->width()),
+            "the onboarding guide introduces plugins without clipping");
+        const auto findButton = [&center](const QString &name) -> QAbstractButton * {
+            for (auto *button : center.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->accessibleName() == name || button->text() == name))
+                    return button;
+            return nullptr;
+        };
+        auto *visibility = findButton(QStringLiteral("Pill visibility"));
+        check(visibility && findButton(QStringLiteral("Pill shortcut")), "quick setup exposes visibility and the shortcut");
+        visibility->click();
+        wait(80);
+        check(findButton(QStringLiteral("Shortcut · Auto-hide")) && findButton(QStringLiteral("Shortcut · Toggle")),
+            "quick setup uses the real pill visibility picker");
+        visibility->click();
+        const auto raster = sharing->grab().toImage();
+        const auto ratio = raster.devicePixelRatio();
+        check(qAbs(ratio - qEnvironmentVariable("QT_SCALE_FACTOR").toDouble()) < .01, "fixture uses requested DPR");
+        const int lastLine = raster.height() - qRound(sharing->fontMetrics().height() * ratio);
+        int lastLineInk = 0;
+        int colorFringe = 0;
+        for (int y = 0; y < raster.height(); ++y) {
+            for (int x = 0; x < raster.width(); ++x) {
+                const auto pixel = raster.pixelColor(x, y);
+                if (pixel.alpha() && qAbs(pixel.red() - pixel.green()) > 1)
+                    ++colorFringe;
+                if (y >= lastLine && pixel.alpha() && pixel.red() > 120)
+                    ++lastLineInk;
+            }
+        }
+        check(lastLineInk > 12 && colorFringe == 0, "last line paints with no colored antialiasing fringe");
+        const QRect crop((center.width() - 480) / 2, 0, 480, qMin(center.height(), 730));
+        check(center.grab(crop).save(QStringLiteral("onboarding-dpi-%1.png").arg(qRound(ratio * 100))),
+              "capture the onboarding panel for visual review");
+        std::printf("Wrapped onboarding text passed at %.2f device scale.\n", ratio);
+        return 0;
+    }
+
+    if (app.arguments().contains(QStringLiteral("--updates-layout"))) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("layout.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/SettingsColumns"), 3);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter panel(settings);
+        QAction daily(QStringLiteral("Check automatically"));
+        QAction startup(QStringLiteral("Check at startup"));
+        QAction allowUnsigned(QStringLiteral("Allow unsigned installers"));
+        QAction checkNow(QStringLiteral("Check for updates"));
+        for (auto *action : {&daily, &startup, &allowUnsigned})
+            action->setCheckable(true);
+        daily.setChecked(true);
+        startup.setChecked(true);
+        panel.attachUpdateActions(&daily, &startup, &allowUnsigned, &checkNow);
+        DesktopLyrics lyrics(settings);
+        QMenu lyricsMenu;
+        lyrics.addMenu(lyricsMenu);
+        panel.attachDesktopLyrics(&lyrics);
+        panel.setDisplays({
+            {QStringLiteral("example-display-a"), QStringLiteral("Screen A"), {}, 64},
+            {QStringLiteral("example-display-b"), QStringLiteral("Screen B"), {}, 79}});
+        const auto wait = [](int ms) {
+            QEventLoop delay;
+            QTimer::singleShot(ms, &delay, &QEventLoop::quit);
+            delay.exec();
+        };
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *child : panel.findChildren<QAbstractButton *>())
+                if (child->isVisible() && (child->text() == name || child->accessibleName() == name))
+                    return child;
+            return nullptr;
+        };
+        const auto label = [&](const QString &value) -> QLabel * {
+            for (auto *child : panel.findChildren<QLabel *>())
+                if (child->isVisible() && child->text() == value)
+                    return child;
+            return nullptr;
+        };
+        panel.show();
+        wait(50);
+        auto *pill = button(QStringLiteral("Open control center"));
+        check(pill, "compact pill present");
+        const auto idle = pill->size();
+        panel.showUpdateStatus(QStringLiteral("Update found · WinLook 0.3"));
+        wait(275);
+        check(label(QStringLiteral("Update found · WinLook 0.3")) && pill->width() > idle.width(), "update grows the compact pill");
+        panel.showUpdateStatus(QStringLiteral("Installing WinLook 0.3…"), true);
+        wait(275);
+        check(label(QStringLiteral("Installing WinLook 0.3…")), "the pill replaces update found with installer status");
+        panel.toggle();
+        wait(380);
+        check(button(QStringLiteral("All settings")), "full settings button present");
+        button(QStringLiteral("All settings"))->click();
+        wait(440);
+        for (auto *action : {&daily, &startup, &allowUnsigned}) {
+            auto *toggle = button(action->text());
+            check(toggle && toggle->isChecked() == action->isChecked(), "update toggle mirrors its tray action");
+            toggle->click();
+            check(toggle->isChecked() == action->isChecked(), "update toggle changes its action");
+        }
+        check(!daily.isChecked() && !startup.isChecked() && allowUnsigned.isChecked(),
+              "daily check, startup check, and unsigned approval remain independent");
+        bool checked = false;
+        QObject::connect(&checkNow, &QAction::triggered, &panel, [&] { checked = true; });
+        auto *manual = button(QStringLiteral("Check for updates"));
+        check(manual, "manual update check available");
+        manual->click();
+        check(checked, "manual update action works with both automatic checks off");
+        QList<QWidget *> stacks;
+        QList<int> heights;
+        for (const auto &title : {QStringLiteral("Quick actions"), QStringLiteral("Panel layout"),
+                                  QStringLiteral("Window and sound"), QStringLiteral("Updates"),
+                                  QStringLiteral("Pill displays"), QStringLiteral("Brightness sliders"),
+                                  QStringLiteral("Plugins")}) {
+            auto *heading = label(title);
+            check(heading, "settings card heading present");
+            auto *card = heading->parentWidget();
+            auto *stack = card->parentWidget();
+            if (!stacks.contains(stack)) {
+                stacks.append(stack);
+                heights.append(0);
+            }
+            heights[stacks.indexOf(stack)] += card->height() + 16;
+        }
+        check(heights.size() == 3, "settings fill three columns");
+        const auto limits = std::minmax_element(heights.cbegin(), heights.cend());
+        std::printf("Settings column heights %d, %d, %d.\n", heights[0], heights[1], heights[2]);
+        check(*limits.second - *limits.first < 110, "settings columns finish close together");
+        check(!label(QStringLiteral("Installing WinLook 0.3…")) || panel.isExpanded(), "update status survives opening settings");
+        auto image = panel.grab(QRect((panel.width() - 1215) / 2, 0, 1215, qMin(930, panel.height())));
+        check(image.save(QStringLiteral("update-settings-columns.png")), "capture column layout for review");
+        std::puts("Update settings, pill status, and balanced columns passed.");
+        return 0;
+    }
+    if (app.arguments().contains(QStringLiteral("--lyrics-placement-dismiss"))) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("arrange.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/OpenOnHover"), false);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter panel(settings);
+        const auto wait = [](int ms) {
+            QEventLoop delay;
+            QTimer::singleShot(ms, &delay, &QEventLoop::quit);
+            delay.exec();
+        };
+        const auto visible = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->accessibleName() == name || button->text() == name))
+                    return button;
+            return nullptr;
+        };
+        QWidget external;
+        external.show();
+        panel.show();
+        wait(50);
+        auto *pillButton = visible(QStringLiteral("Open control center"));
+        check(pillButton, "find Click to expand pill");
+        pillButton->click();
+        wait(430);
+        check(panel.isActiveWindow(), "click-to-expand claims activation");
+        auto *allSettings = visible(QStringLiteral("All settings"));
+        check(allSettings, "panel stays open after expanding");
+        allSettings->click();
+        wait(430);
+        auto *columnButton = visible(QStringLiteral("Settings columns"));
+        if (!columnButton)
+            columnButton = visible(QStringLiteral("3 columns"));
+        check(columnButton, "inside click opens settings");
+        columnButton->click();
+        wait(50);
+        check(QApplication::activePopupWidget(), "opening a selector keeps the parent panel open");
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(QApplication::activePopupWidget(), &escape);
+        wait(50);
+        check(visible(QStringLiteral("Settings columns")) || visible(QStringLiteral("3 columns")),
+              "keyboard dismissal keeps settings open");
+        external.activateWindow();
+        wait(430);
+        check(visible(QStringLiteral("Open control center")), "outside activation dismisses settings");
+        visible(QStringLiteral("Open control center"))->click();
+        wait(430);
+        check(visible(QStringLiteral("All settings")), "panel can reopen after outside dismissal");
+        external.activateWindow();
+        wait(430);
+        check(visible(QStringLiteral("Open control center")), "outside activation also dismisses the main panel");
+        visible(QStringLiteral("Open control center"))->click();
+        wait(430);
+        visible(QStringLiteral("All settings"))->click();
+        wait(430);
+        columnButton = visible(QStringLiteral("Settings columns"));
+        check(columnButton, "open selector again for outside click");
+        columnButton->click();
+        auto *popup = QApplication::activePopupWidget();
+        check(popup, "selector grabs the pointer");
+        const QPoint clickOutside(panel.frameGeometry().left() - 20, panel.frameGeometry().bottom() + 20);
+        QMouseEvent outsidePress(QEvent::MouseButtonPress, popup->mapFromGlobal(clickOutside), clickOutside,
+                                 Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(popup, &outsidePress);
+        wait(430);
+        check(visible(QStringLiteral("Open control center")), "outside click dismisses the panel behind a selector");
+        panel.hide();
+
+        DesktopLyrics lyrics(settings);
+        QMenu lyricsMenu;
+        lyrics.addMenu(lyricsMenu);
+        auto *screen = QGuiApplication::primaryScreen();
+        check(screen && screen->availableGeometry().width() >= 1300, "load the 1440-pixel offscreen display");
+        const QRect area = screen->availableGeometry().adjusted(16, 16, -16, -16);
+        const auto choose = [](QDialog *dialog, const QString &option) {
+            for (auto *button : dialog->findChildren<QToolButton *>()) {
+                for (auto *action : button->menu()->actions()) {
+                    if (action->text() == option) {
+                        action->trigger();
+                        return;
+                    }
+                }
+            }
+            check(false, qPrintable(option));
+        };
+        const auto original = lyrics.fixedPlacement(*screen).bounds.size();
+        lyrics.arrangePlacement();
+        wait(50);
+        auto *preview = lyrics.placementPreview.data();
+        check(preview && preview->isVisible(), "arrange opens the custom placement preview");
+        const int initialFont = preview->findChild<QLabel *>()->font().pixelSize();
+        choose(preview, QStringLiteral("Bottom right"));
+        check(preview->geometry().bottomRight() == area.bottomRight(), "snap to bottom right edge");
+        choose(preview, QStringLiteral("140%"));
+        check(preview->findChild<QLabel *>()->font().pixelSize() > initialFont, "scale increases preview text");
+        check(preview->geometry().bottomRight() == area.bottomRight(), "scaling keeps the selected snap edge");
+        preview->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+        wait(50);
+        const auto saved = lyrics.fixedPlacement(*screen);
+        check(lyrics.customSize(*screen) == 140 && saved.bounds.width() > original.width() &&
+              saved.bounds.bottomRight() == area.bottomRight(), "save applies position and size to the overlay");
+        DesktopLyrics reopened(settings);
+        QMenu reopenedMenu;
+        reopened.addMenu(reopenedMenu);
+        reopened.arrangePlacement();
+        wait(50);
+        preview = reopened.placementPreview.data();
+        check(preview && preview->geometry() == saved.bounds, "position and size restore from a reopened profile");
+        choose(preview, QStringLiteral("65%"));
+        choose(preview, QStringLiteral("Center"));
+        check((preview->geometry().center() - area.center()).manhattanLength() <= 2,
+              "snap to center also works at a smaller size");
+        check(preview->findChild<QLabel *>()->font().pixelSize() < initialFont, "scale decreases preview text");
+        preview->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+        wait(50);
+        check(reopened.fixedPlacement(*screen).bounds == saved.bounds, "cancel leaves saved settings intact");
+
+        const auto partial = DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><p begin='1s' end='5s'><span begin='1s' end='1.3s'>getting</span>-out "
+            "<span begin='4s' end='5s'>tomorrow</span></p></body></tt>"));
+        const auto whole = DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><p begin='1s' end='5s'><span begin='1s' end='1.3s'>getting-out</span> "
+            "<span begin='4s' end='5s'>tomorrow</span></p></body></tt>"));
+        const auto separate = DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><p begin='1s' end='5s'><span begin='1s' end='1.3s'>getting</span>-"
+            "<span begin='2s' end='2.4s'>out</span> <span begin='4s' end='5s'>tomorrow</span></p></body></tt>"));
+        check(partial.size() == 1 && partial.first().words.size() == 2 &&
+              partial.first().words.first().length == 11, "missing suffix timing inherits the joined compound");
+        check(separate.size() == 1 && separate.first().words.size() == 3 &&
+              separate.first().words.at(1).start == 8 && separate.first().words.at(1).begin == 2000,
+              "independently timed suffix retains its own range and timing");
+        lyrics.motion = DesktopLyrics::Motion::Spring;
+        lyrics.animationsEnabled = true;
+        lyrics.currentLine = 0;
+        lyrics.currentGap = -1;
+        lyrics.resize(600, 180);
+        lyrics.placement = {lyrics.geometry(), false};
+        const auto draw = [&](const auto &lines, qint64 ms) {
+            lyrics.lines = lines;
+            lyrics.position = ms;
+            QImage image(lyrics.size(), QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            lyrics.render(&image);
+            return image;
+        };
+        const auto expected = draw(whole, 3150);
+        check(expected != draw(separate, 1750), "independent suffix stays dim until its cue");
+        check(expected == draw(partial, 3150), "joined suffix stays lit after the word animation");
+        check(expected == draw(separate, 3150), "separately timed suffix stays lit after settling");
+        std::puts("Outside dismissal, snap/size persistence, and hyphenated word lighting passed");
+        return 0;
+    }
+    Playback snapshotClock;
+    snapshotClock.playing = true;
+    constexpr qint64 day = 100'000'000;
+    const auto report = [&](DesktopLyrics::Playhead &clock, qint64 raw, qint64 now, bool reset = false) {
+        snapshotClock.position = raw;
+        snapshotClock.observedAt = day + now;
+        clock.observe(snapshotClock, now, 0, reset);
+    };
+    DesktopLyrics::Playhead clock;
+    const std::pair<qint64, qint64> apple[] = {
+        {0, 91000}, {3, 91000}, {195, 92000}, {202, 92000}, {346, 92000},
+        {497, 92000}, {648, 92000}, {798, 92000}, {949, 92000}, {1099, 92000},
+        {1217, 93000}, {1218, 93000}, {1411, 93000}, {1648, 93000}, {1799, 93000},
+        {1948, 93000}, {2099, 93000}, {2245, 94000}, {2249, 94000},
+        {2414, 94000}, {2568, 94000}, {2897, 94000}, {3115, 94000}, {3271, 95000},
+    };
+    report(clock, apple[0].second, apple[0].first, true);
+    for (std::size_t i = 1; i < std::size(apple); ++i) {
+        const auto [time, raw] = apple[i];
+        const auto [previousTime, previousRaw] = apple[i - 1];
+        for (auto frame = previousTime; frame < time; frame += 16)
+            check(clock.estimate(frame + 1) > clock.estimate(frame), "Apple playhead interpolates continuously at word frames");
+        const auto before = clock.estimate(time);
+        report(clock, raw, time);
+        check(clock.estimate(time) >= before, "rounded Apple sample never restarts a word");
+        if (raw == previousRaw)
+            check(clock.estimate(time) == before, "identical scrubber readings keep the interpolation anchor");
+    }
+    check(qAbs(clock.estimate(3300) - 95000) < 180, "the stable Apple clock stays near the newly reported second");
+
+    DesktopLyrics::Playhead jitter;
+    report(jitter, 12400, 0, true);
+    report(jitter, 12567, 175);
+    const auto before = jitter.estimate(350);
+    report(jitter, 12422, 350);
+    check(jitter.estimate(350) == before && jitter.estimate(400) > before, "sub-second regression is corrected without a rewind");
+    report(jitter, 7100, 600);
+    check(jitter.estimate(600) == 7100, "an external backwards seek is followed");
+    jitter.seekTo(6800, 650);
+    check(jitter.estimate(650) == 6800, "confirmed short seek jumps immediately");
+    report(jitter, 12550, 720);
+    check(jitter.estimate(720) == 6870, "a stale sample after a seek cannot bounce back");
+    report(jitter, 6900, 750);
+    check(jitter.estimate(750) == 6900, "the new position confirms the seek");
+
+    snapshotClock.playing = false;
+    report(jitter, 6970, 820, true);
+    check(jitter.estimate(2100) == 6970, "pausing stops the playhead");
+    snapshotClock.playing = true;
+    snapshotClock.rate = 0.5;
+    report(jitter, 100, 2200, true);
+    check(jitter.estimate(2400) == 200, "a new track resets the clock and honors playback speed");
+
+    snapshotClock.rate = 1;
+    DesktopLyrics::Playhead stalled;
+    report(stalled, 1000, 0, true);
+    report(stalled, 1000, 150);
+    const auto capped = stalled.estimate(1700);
+    report(stalled, 1000, 1700);
+    check(capped == 2250 && stalled.estimate(1900) == capped, "a stalled source does not animate far ahead");
+    std::puts("Lyric playhead checks passed for recorded Apple Music samples, seeks, jitter, pause, and stalls.");
+    QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+    QTemporaryDir directory;
+    check(directory.isValid(), "create an isolated settings directory");
+    qputenv("LOCALAPPDATA", directory.path().toUtf8());
+    QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+    settings.setValue(QStringLiteral("Island/ResumeLanDropReceiving"), false);
+    settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+    settings.setValue(QStringLiteral("DesktopLyrics/Enabled"), true);
+    settings.setValue(QStringLiteral("DesktopLyrics/Placement"), 1);
+    BrowserBridge browser(settings);
+    std::puts("Bridge created.");
+    auto key = browser.pairingKey();
+    check(!key.isEmpty(), "bind the isolated loopback bridge");
+    ControlCenter pill(settings);
+    std::puts("Panel created.");
+    pill.attachBrowserBridge(&browser);
+    DesktopLyrics lyrics(settings);
+    QMenu lyricMenu;
+    lyrics.addMenu(lyricMenu);
+    pill.attachDesktopLyrics(&lyrics);
+    pill.show();
+    QCoreApplication::processEvents();
+    std::puts("Panel shown.");
+    auto *target = pill.findChild<QAbstractButton *>(QString(), Qt::FindDirectChildrenOnly);
+    check(target && target->accessibleName() == QStringLiteral("Open control center"), "compact target present");
+    const QPoint center = target->geometry().center();
+    const auto colorAt = [&] { return pill.grab().toImage().pixelColor(center); };
+    const auto wait = [&](int ms) {
+        QEventLoop delay;
+        QTimer::singleShot(ms, &delay, &QEventLoop::quit);
+        delay.exec();
+    };
+    const auto base = colorAt();
+    QEnterEvent pillEnter(center, center, pill.mapToGlobal(center));
+    QCoreApplication::sendEvent(&pill, &pillEnter);
+    const QPoint click = target->rect().center();
+    QEnterEvent buttonEnter(click, center, pill.mapToGlobal(center));
+    QCoreApplication::sendEvent(target, &buttonEnter);
+    wait(220);
+    check(colorAt() == base && !pill.isExpanded(), "ordinary hover does not tint or open the click-mode pill");
+    QMimeData mime;
+    mime.setUrls({QUrl::fromLocalFile(directory.filePath(QStringLiteral("test-drop.txt")))});
+    QDragEnterEvent drag(center, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&pill, &drag);
+    wait(220);
+    check(drag.isAccepted() && colorAt() != base, "valid file drag still highlights the pill");
+    QDragLeaveEvent leave;
+    QCoreApplication::sendEvent(&pill, &leave);
+    wait(220);
+    check(colorAt() == base, "drag tint clears after leaving");
+    std::puts("Hover and drag checks passed.");
+
+    Playback sample;
+    sample.identity = QStringLiteral("test-chrome");
+    sample.sourceId = QStringLiteral("Chrome.exe");
+    sample.source = QStringLiteral("Google Chrome");
+    sample.playing = true;
+    sample.title = QStringLiteral("Homecoming");
+    sample.artist = QStringLiteral("Kanye West - Topic");
+    sample.duration = 203000;
+    pill.setPlayback(sample);
+
+    const auto hasVisibleLabel = [&](const QString &text) {
+        const auto labels = pill.findChildren<QLabel *>();
+        return std::any_of(labels.cbegin(), labels.cend(), [&](QLabel *label) {
+            return label->isVisible() && (label->text() == text || label->toolTip() == text);
+        });
+    };
+    check(hasVisibleLabel(QStringLiteral("Kanye West")), "Topic suffix without companion metadata");
+    check(!hasVisibleLabel(sample.artist), "raw channel label is hidden");
+
+    QNetworkAccessManager client;
+    QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1/v1/player").arg(browser.server.serverPort())));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Authorization", "Bearer " + key.toLatin1());
+    const auto send = [&](const QJsonObject &snapshot) {
+        QEventLoop event;
+        auto *reply = client.post(request, QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
+        QObject::connect(reply, &QNetworkReply::finished, &event, &QEventLoop::quit);
+        QTimer::singleShot(1700, &event, &QEventLoop::quit);
+        event.exec();
+        check(reply->isFinished() && reply->error() == QNetworkReply::NoError, "receive bridge snapshot");
+        reply->deleteLater();
+    };
+    QJsonObject snapshot{
+        {QStringLiteral("tab"), QStringLiteral("test-tab")},
+        {QStringLiteral("id"), QStringLiteral("YOzAdMs5dEc")},
+        {QStringLiteral("title"), sample.title},
+        {QStringLiteral("provider"), QStringLiteral("YouTube")},
+        {QStringLiteral("playing"), true},
+    };
+    send(snapshot);
+    check(browser.matching(sample).id == QStringLiteral("YOzAdMs5dEc"), "older companion snapshot matches");
+    std::puts("Baseline metadata delivered.");
+    snapshot.insert(QStringLiteral("songTitle"), sample.title);
+    snapshot.insert(QStringLiteral("artist"), QStringLiteral("Kanye West"));
+    snapshot.insert(QStringLiteral("album"), QStringLiteral("Graduation"));
+    send(snapshot);
+    check(browser.matching(sample).album == QStringLiteral("Graduation"), "updated browser metadata reaches the active session");
+    check(hasVisibleLabel(QStringLiteral("Kanye West · Graduation")), "pill uses the credited album");
+    pill.toggle();
+    std::puts("Panel toggle called.");
+    QEventLoop fade;
+    QTimer::singleShot(470, &fade, &QEventLoop::quit);
+    fade.exec();
+    check(hasVisibleLabel(QStringLiteral("Kanye West · Graduation")), "expanded player uses the credited album");
+
+    const auto findButton = [&](const QString &name) -> QAbstractButton * {
+        for (auto *button : pill.findChildren<QAbstractButton *>()) {
+            if (button->isVisible() && button->accessibleName() == name)
+                return button;
+        }
+        return nullptr;
+    };
+    auto *settingsButton = findButton(QStringLiteral("All settings"));
+    check(settingsButton, "find Settings button");
+    settingsButton->click();
+    wait(450);
+    const auto visibleMenu = [](const QString &name) {
+        auto *popup = QApplication::activePopupWidget();
+        return popup && popup->isVisible() && popup->accessibleName() == name;
+    };
+    const auto scrollTo = [](QWidget *button) {
+        for (auto *parent = button->parentWidget(); parent; parent = parent->parentWidget()) {
+            if (auto *scroll = qobject_cast<QScrollArea *>(parent)) {
+                scroll->ensureWidgetVisible(button);
+                break;
+            }
+        }
+        QCoreApplication::processEvents();
+    };
+    const auto outsidePress = [&](QWidget *button, bool suppressReplay) {
+        auto *popup = QApplication::activePopupWidget();
+        check(popup, "an open settings popup receives pointer presses");
+        const QPoint global = button->mapToGlobal(button->rect().center());
+        const QPoint local = popup->mapFromGlobal(global);
+        check(!popup->rect().contains(local), "the anchor is outside the popup");
+        QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(popup, &press);
+        check(!popup->isVisible() && popup->testAttribute(Qt::WA_NoMouseReplay) == suppressReplay,
+              "Qt closes the popup and suppresses replay only over its own anchor");
+    };
+
+    auto *columns = findButton(QStringLiteral("Control center columns"));
+    auto *settingsColumns = findButton(QStringLiteral("Settings columns"));
+    check(columns && settingsColumns, "settings column selectors are present");
+    scrollTo(columns);
+    columns->click();
+    check(visibleMenu(QStringLiteral("Control center columns")), "column selector opens");
+    outsidePress(columns, true);
+    check(!QApplication::activePopupWidget(), "clicking the column selector again closes it");
+    columns->click();
+    check(visibleMenu(QStringLiteral("Control center columns")), "a third click opens columns again");
+    settingsColumns->click();
+    check(visibleMenu(QStringLiteral("Settings columns")), "different column selector switches menus");
+    settingsColumns->click();
+    check(!QApplication::activePopupWidget(), "the same button toggles on keyboard activation too");
+
+    const auto clickSettingsPage = [&](const QString &name) {
+        for (auto *button : pill.findChildren<QAbstractButton *>()) {
+            if (button->isVisible() && (button->text().compare(name, Qt::CaseInsensitive) == 0 ||
+                                       button->accessibleName().compare(name, Qt::CaseInsensitive) == 0)) {
+                button->click();
+                wait(430);
+                return;
+            }
+        }
+        check(false, qPrintable(name));
+    };
+    clickSettingsPage(QStringLiteral("Open plugins"));
+    clickSettingsPage(QStringLiteral("View Desktop lyrics"));
+    auto *style = findButton(QStringLiteral("Style"));
+    auto *placement = findButton(QStringLiteral("Placement"));
+    check(style && placement, "lyrics selectors are present in plugin details");
+    scrollTo(style);
+    style->click();
+    check(visibleMenu(QStringLiteral("Style")), "lyrics style selector opens");
+    outsidePress(style, true);
+    check(!QApplication::activePopupWidget(), "clicking the lyrics style selector again closes it");
+    scrollTo(placement);
+    placement->click();
+    check(visibleMenu(QStringLiteral("Placement")), "lyrics placement selector opens");
+    QKeyEvent escapeMenu(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QCoreApplication::sendEvent(QApplication::activePopupWidget(), &escapeMenu);
+    check(!QApplication::activePopupWidget(), "Escape still dismisses selectors");
+    clickSettingsPage(QStringLiteral("Back"));
+    clickSettingsPage(QStringLiteral("Back"));
+    std::puts("Settings column and lyrics dropdown toggle checks passed.");
+
+    auto *weather = findButton(QStringLiteral("Weather"));
+    auto *hourly = findButton(QStringLiteral("Hourly weather"));
+    check(weather && hourly, "both weather toggles are present");
+    auto *card = weather->parentWidget();
+    QPointer<QWidget> cardLife(card);
+    QPointer<QAbstractButton> weatherLife(weather), hourlyLife(hourly);
+    check(card && card->isAncestorOf(hourly), "two weather rows share a card");
+    const QPoint top(8, weather->geometry().center().y());
+    const QPoint bottom(8, hourly->mapTo(card, hourly->rect().center()).y());
+    const auto rowColors = [&] {
+        const auto image = card->grab().toImage();
+        return std::pair{image.pixelColor(top), image.pixelColor(bottom)};
+    };
+    const auto plain = rowColors();
+    std::puts("Weather card grabbed.");
+    QEnterEvent cardEnter(top, top, card->mapToGlobal(top));
+    QEnterEvent weatherEnter(top, top, card->mapToGlobal(top));
+    QCoreApplication::sendEvent(card, &cardEnter);
+    QCoreApplication::sendEvent(weather, &weatherEnter);
+    wait(225);
+    const auto highlighted = rowColors();
+    std::puts("Weather hover rendered.");
+    std::printf("Weather lifetimes %d %d %d expanded %d\n", bool(cardLife), bool(weatherLife), bool(hourlyLife), pill.isExpanded());
+    check(highlighted.first == highlighted.second && highlighted.first != plain.first &&
+          highlighted.second != plain.second, "hover produces one tint across both rows");
+    check(cardLife && weatherLife && hourlyLife && pill.isExpanded(), "weather card is still alive after showing hover");
+    QEvent weatherLeave(QEvent::Leave);
+    QCoreApplication::sendEvent(weather, &weatherLeave);
+    std::puts("Weather leave sent.");
+    QEnterEvent hourlyEnter(hourly->rect().center(), bottom, card->mapToGlobal(bottom));
+    QCoreApplication::sendEvent(hourly, &hourlyEnter);
+    std::puts("Hourly enter sent.");
+    wait(225);
+    std::puts("Hourly wait complete.");
+    check(rowColors() == highlighted, "moving between the two controls keeps the card tint");
+    QEvent cardLeave(QEvent::Leave);
+    QCoreApplication::sendEvent(card, &cardLeave);
+    wait(225);
+    check(rowColors() == plain, "leaving clears the card tint");
+    std::puts("Weather leave rendered.");
+    const bool wasHourlyEnabled = hourly->isChecked();
+    weather->click();
+    check(!weather->isChecked() && hourly->isChecked() == wasHourlyEnabled,
+          "weather and hourly remain independent");
+    hourly->click();
+    check(!weather->isChecked() && hourly->isChecked() != wasHourlyEnabled,
+          "hourly toggle does not change the main weather setting");
+    std::puts("Weather card hover and both toggle checks passed.");
+
+
+    const auto opening = DesktopLyrics::parseLrc(QStringLiteral(
+        "[00:02.800]<00:02.800>Opening<00:03.139>\n"
+        "[00:06.950]<00:06.950>Main lyric<00:08.200>\n"
+        "[00:12.558]Next line"));
+    check(opening.size() == 3 && opening.first().end == 3139, "fixture reproduces the real 339 ms opening cue");
+    const auto trackKey = QStringList{sample.title, sample.artist, sample.album}.join(QChar(0x1f)).toCaseFolded();
+    lyrics.library.insert(trackKey, opening);
+    for (qint64 position : {qint64(0), qint64(2799), qint64(2800), qint64(3000), qint64(3139), qint64(6949)}) {
+        sample.position = position;
+        lyrics.setPlayback(sample);
+        check(lyrics.currentGap == 0 && lyrics.currentLine == -1, "intro countdown has no opening lyric flash");
+    }
+    sample.position = 6950;
+    lyrics.setPlayback(sample);
+    check(lyrics.currentGap == -1 && lyrics.currentLine == 1, "next vocal appears at its timestamp");
+
+    const auto ttml = DesktopLyrics::parseTtml(QByteArrayLiteral(
+        "<tt><body><div><p begin=\"0s\" end=\"5s\"><span begin=\"4s\" end=\"5s\">Verse</span></p></div></body></tt>"));
+    check(ttml.size() == 1 && ttml.first().time == 4000, "word-timed intro waits for the first word");
+    const auto realIntro = DesktopLyrics::parseLrc(QStringLiteral(
+        "[00:01.000]<00:01.000>Longer first phrase<00:02.000>\n[00:06.000]Second phrase"));
+    const auto gaps = DesktopLyrics::instrumentalGaps(realIntro);
+    check(gaps.size() == 2 && gaps.first().end == 1000 && gaps.last().start == 2000,
+          "ordinary opening verses and later instrumental gaps are preserved");
+    const auto cue = DesktopLyrics::parseLrc(QStringLiteral("[00:00.000][Instrumental]\n[00:04.000]First vocal"));
+    check(cue.size() == 2 && cue.first().text.isEmpty(), "instrument markings do not appear as sung lyrics");
+    const auto padded = [](const QByteArray &cue) {
+        return DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><div><p begin='2.800s' end='3.850s'><span begin='2.800s' end='3.139s'>")
+            + cue + QByteArrayLiteral(
+            "</span></p><p begin='6s' end='7s'>Actual verse</p>"
+            "<p begin='8s' end='10s'>Second line</p></div></body></tt>"));
+    };
+    const auto paddedIntro = padded("Opening");
+    check(paddedIntro.size() == 3 && paddedIntro.first().end == 3139,
+          "fully timed TTML opening uses the sung word end over silent paragraph padding");
+    const auto rest = DesktopLyrics::instrumentalGaps(paddedIntro);
+    check(rest.size() == 1 && rest.first().start == 0 && rest.first().end == 6000,
+          "isolated opener under 450ms stays in the countdown across a rest just under 3 seconds");
+    const auto repeated = DesktopLyrics::parseLrc(QStringLiteral(
+        "[00:00.100]Lead cue\n[00:00.350]\n[00:02.000]Another cue\n[00:02.300]\n[00:07.000]Verse"));
+    const auto repeatedRest = DesktopLyrics::instrumentalGaps(repeated);
+    check(repeatedRest.size() == 1 && repeatedRest.first().start == 0 && repeatedRest.first().end == 7000,
+          "successive isolated opening cues keep a single countdown");
+    const auto nearby = DesktopLyrics::parseLrc(QStringLiteral(
+        "[00:02.800]<00:02.800>Real<00:03.139>\n[00:03.380]vocals\n[00:06.000]continue"));
+    check(DesktopLyrics::instrumentalGaps(nearby).first().end == 2800,
+          "a short real first word followed by continuous vocals keeps its timestamp");
+    const auto untimed = DesktopLyrics::parseTtml(QByteArrayLiteral(
+        "<tt><body><div><p begin='2.8s' end='3.85s'><span begin='2.8s' end='3.139s'>Real</span> words</p>"
+        "<p begin='6s'>Verse</p></div></body></tt>"));
+    check(untimed.first().end == 3850, "partial word timing retains the paragraph end");
+    const auto sampleAt = [&](qint64 time) {
+        lyrics.playhead.seekTo(time, lyrics.playheadClock.elapsed());
+        lyrics.refresh();
+    };
+    lyrics.motion = DesktopLyrics::Motion::None;
+    lyrics.style = DesktopLyrics::Style::Clean;
+    lyrics.placement.compact = false;
+    lyrics.timingOffset = 1200;
+    lyrics.lines = paddedIntro;
+    lyrics.gaps = rest;
+    for (qint64 time : {1400, 1600, 1938, 2400, 4799}) {
+        sampleAt(time);
+        check(lyrics.currentGap == 0 && lyrics.currentLine == -1,
+              "opening dots remain visible throughout with the Apple Music timing lead");
+    }
+    sampleAt(4800);
+    check(lyrics.currentGap == -1 && lyrics.currentLine == 1,
+          "dots hand off exactly at the first eligible vocal");
+    const auto frame = [&] {
+        QImage result(lyrics.size(), QImage::Format_ARGB32_Premultiplied);
+        result.fill(Qt::transparent);
+        lyrics.render(&result);
+        return result;
+    };
+    const auto verse = frame();
+    lyrics.lines = padded("Completely different ignored text");
+    check(frame() == verse, "suppressed opening cue cannot reappear as a previous context line");
+    sampleAt(2100);
+    const auto dots = frame();
+    QImage reused = verse;
+    lyrics.render(&reused);
+    check(reused == dots, "dots erase the previous verse from a reused transparent frame");
+    std::puts("Opening countdown repaint checks passed.");
+    std::puts("WinLook bridge, compact and expanded credits, and lyric opening checks passed.");
+    pill.hide();
+    {
+        QSettings first(directory.filePath(QStringLiteral("onboarding.ini")), QSettings::IniFormat);
+        first.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        first.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        ControlCenter welcome(first);
+        const auto findVisibleButton = [](ControlCenter &center, const QString &name) -> QAbstractButton * {
+            for (auto *button : center.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->accessibleName() == name || button->text() == name))
+                    return button;
+            return nullptr;
+        };
+        const auto labelVisible = [](ControlCenter &center, const QString &text) {
+            for (auto *label : center.findChildren<QLabel *>())
+                if (label->isVisible() && label->text() == text)
+                    return true;
+            return false;
+        };
+        welcome.show();
+        QCoreApplication::processEvents();
+        check(!welcome.isExpanded(), "first launch starts compact");
+        const QRect animationArea((welcome.width() - 320) / 2, 0, 320, 122);
+        if (windowsAnimationsEnabled()) {
+            check(!labelVisible(welcome, QStringLiteral("Hover over me")), "welcome text waits for the drop");
+            wait(345);
+            const auto fall = welcome.grab(animationArea).toImage();
+            check(fall.save(QStringLiteral("onboarding-drop.png")), "save offscreen drop preview");
+            const auto hasAlpha = [&](int from, int to) {
+                for (int x = from; x < to; ++x)
+                    for (int y = 0; y < fall.height(); ++y)
+                        if (fall.pixelColor(x, y).alpha() != 0)
+                            return true;
+                return false;
+            };
+            const int centerX = fall.width() / 2;
+            check(hasAlpha(centerX - 18, centerX + 18) &&
+                  !hasAlpha(0, centerX - 18) && !hasAlpha(centerX + 18, fall.width()),
+                  "falling drip is visible without side particles");
+            wait(194);
+            const auto bounce = welcome.grab(animationArea).toImage();
+            check(bounce != fall && bounce.save(QStringLiteral("onboarding-bounce.png")), "drop and rebound render differently");
+        }
+        wait(1120);
+        check(labelVisible(welcome, QStringLiteral("Welcome to WinLook")) &&
+              labelVisible(welcome, QStringLiteral("Hover over me")), "drop resolves into a real welcome pill");
+        check(welcome.grab(animationArea).save(QStringLiteral("onboarding-welcome.png")), "save offscreen welcome");
+        auto *introButton = findVisibleButton(welcome, QStringLiteral("Welcome to WinLook. Open quick setup"));
+        check(introButton, "welcome pill is accessible as a button");
+        const QPoint introCenter = introButton->geometry().center();
+        welcome.setAttribute(Qt::WA_UnderMouse, true);
+        QEnterEvent enter(introCenter, introCenter, welcome.mapToGlobal(introCenter));
+        QCoreApplication::sendEvent(&welcome, &enter);
+        wait(780);
+        check(welcome.isExpanded() && labelVisible(welcome, QStringLiteral("Quick setup")), "hover opens first-run settings");
+        check(findVisibleButton(welcome, QStringLiteral("Hover to open")) &&
+              findVisibleButton(welcome, QStringLiteral("Run at startup")) &&
+              findVisibleButton(welcome, QStringLiteral("WinLook sounds")), "three real settings are exposed");
+        check(!findVisibleButton(welcome, QStringLiteral("Control center columns")), "full settings stay behind their button");
+        check(!first.value(QStringLiteral("Island/OpenOnHover"), false).toBool(), "intro hover preserves the normal opening preference");
+        check(labelVisible(welcome, QStringLiteral("Share files from the pill")) &&
+              labelVisible(welcome, QStringLiteral("Control your PC")) &&
+              labelVisible(welcome, QStringLiteral("Play music and show lyrics")),
+              "Quick setup includes the sharing, control, and playback guide");
+        QLabel *sharingTip = nullptr;
+        for (auto *label : welcome.findChildren<QLabel *>()) {
+            if (label->isVisible() && label->text().startsWith(QStringLiteral("Drop files onto the WinLook pill"))) {
+                sharingTip = label;
+                break;
+            }
+        }
+        check(sharingTip && sharingTip->wordWrap() && sharingTip->text().contains(QStringLiteral("Quick Share")) &&
+              sharingTip->text().contains(QStringLiteral("LocalSend")) && sharingTip->text().contains(QStringLiteral("LanDrop device")) &&
+              sharingTip->text().contains(QStringLiteral("requires the LanDrop helper")) &&
+              sharingTip->height() >= sharingTip->heightForWidth(sharingTip->width()),
+              "the sharing guide wraps and names each supported protocol and its helper requirement");
+        const auto guideRaster = sharingTip->grab().toImage();
+        const auto dpr = guideRaster.devicePixelRatio();
+        const int lastLine = guideRaster.height() - qRound(sharingTip->fontMetrics().height() * dpr);
+        int finalLineInk = 0;
+        for (int y = lastLine; y < guideRaster.height(); ++y) {
+            for (int x = 0; x < guideRaster.width(); ++x) {
+                const auto color = guideRaster.pixelColor(x, y);
+                if (color.alpha() > 0 && color.red() > 120 && qAbs(color.red() - color.green()) <= 1)
+                    ++finalLineInk;
+            }
+        }
+        check(finalLineInk > 12, "wrapped guide text paints through the final line");
+        check(welcome.grab().save(QStringLiteral("onboarding-preview.png")), "save offscreen quick setup");
+        auto *allSettings = findVisibleButton(welcome, QStringLiteral("All settings"));
+        check(allSettings, "quick setup provides All settings");
+        allSettings->click();
+        wait(420);
+        check(first.value(QStringLiteral("Island/OnboardingComplete")).toBool() &&
+              findVisibleButton(welcome, QStringLiteral("Control center columns")), "full settings open and onboarding is saved");
+        check(!labelVisible(welcome, QStringLiteral("Share files from the pill")), "the guide belongs to Quick setup");
+        welcome.hide();
+        first.sync();
+
+        QSettings reopened(first.fileName(), QSettings::IniFormat);
+        ControlCenter returning(reopened);
+        returning.show();
+        wait(75);
+        check(!labelVisible(returning, QStringLiteral("Hover over me")) &&
+              findVisibleButton(returning, QStringLiteral("Open control center")), "saved onboarding is skipped later");
+    }
+    {
+        QSettings quick(directory.filePath(QStringLiteral("quick-done.ini")), QSettings::IniFormat);
+        quick.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        ControlCenter welcome(quick);
+        welcome.show();
+        wait(1180);
+        auto *intro = welcome.findChild<QAbstractButton *>(QString(), Qt::FindDirectChildrenOnly);
+        check(intro && intro->isVisible(), "welcome remains clickable in addition to hover");
+        intro->click();
+        wait(390);
+        const auto buttonNamed = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : welcome.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->accessibleName() == name || button->text() == name))
+                    return button;
+            return nullptr;
+        };
+        auto *pickHover = buttonNamed(QStringLiteral("Hover to open"));
+        check(pickHover, "the opening preference is present");
+        pickHover->click();
+        wait(80);
+        check(quick.value(QStringLiteral("Island/OpenOnHover")).toBool(), "the quick setup changes the real hover preference");
+        auto *done = buttonNamed(QStringLiteral("Done"));
+        check(done, "quick setup provides Done");
+        done->click();
+        wait(375);
+        check(!welcome.isExpanded() && quick.value(QStringLiteral("Island/OnboardingComplete")).toBool(),
+              "Done saves and exits onboarding");
+    }
+    std::puts("First-launch onboarding checks passed.");
+    {
+        QSettings replay(directory.filePath(QStringLiteral("onboarding-replay.ini")), QSettings::IniFormat);
+        replay.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        replay.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        replay.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        replay.setValue(QStringLiteral("Island/OpenOnHover"), false);
+        replay.setValue(QStringLiteral("Island/PanelColumns"), 2);
+        replay.sync();
+        const auto preferences = [&] {
+            QMap<QString, QVariant> values;
+            for (const auto &key : replay.allKeys())
+                values.insert(key, replay.value(key));
+            return values;
+        };
+        const auto savedPreferences = preferences();
+        ControlCenter center(replay);
+        center.show();
+        const auto buttonNamed = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : center.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->accessibleName() == name || button->text() == name))
+                    return button;
+            return nullptr;
+        };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            check(!center.isExpanded() && buttonNamed(QStringLiteral("Open control center")),
+                  "a completed profile starts with the regular compact pill");
+            center.toggle();
+            wait(405);
+            auto *all = buttonNamed(QStringLiteral("All settings"));
+            check(all, "the normal control center opens full settings");
+            all->click();
+            wait(405);
+            const auto name = QStringLiteral("Replay welcome animation");
+            auto *replayButton = buttonNamed(name);
+            check(replayButton, "full settings expose the replay action");
+            scrollTo(replayButton);
+            replayButton->click();
+            check(preferences() == savedPreferences, "starting replay leaves saved settings unchanged");
+            if (windowsAnimationsEnabled()) {
+                wait(620);
+                const auto welcomeName = QStringLiteral("Welcome to WinLook. Open quick setup");
+                check(!center.isExpanded() && !buttonNamed(welcomeName), "the welcome prompt waits for the fall to finish");
+                const QRect frame((center.width() - 320) / 2, 0, 320, 122);
+                const auto fall = center.grab(frame).toImage();
+                wait(200);
+                check(fall != center.grab(frame).toImage(), "replay paints changing frames after settings close");
+                wait(700);
+            } else {
+                wait(75);
+            }
+            auto *welcome = buttonNamed(QStringLiteral("Welcome to WinLook. Open quick setup"));
+            check(welcome && !center.isExpanded(), "the replay settles into the welcome pill");
+            welcome->click();
+            wait(410);
+            check(center.isExpanded() && !buttonNamed(name), "welcome leads to Quick setup without another replay button");
+            auto *done = buttonNamed(QStringLiteral("Done"));
+            check(done, "replayed Quick setup can be dismissed");
+            done->click();
+            wait(410);
+            check(preferences() == savedPreferences, "finishing replay leaves saved settings unchanged");
+        }
+    }
+    std::puts("Welcome replay checks passed twice with a completed profile and unchanged preferences.");
+    const auto verifySliderColumns = [&](int columns, bool customOrder, bool showVolume, bool showFocus, int serial) {
+        QSettings layout(directory.filePath(QStringLiteral("slider-layout-%1.ini").arg(serial)), QSettings::IniFormat);
+        layout.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        layout.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        layout.setValue(QStringLiteral("Island/PanelColumns"), columns);
+        layout.setValue(QStringLiteral("Island/SectionVisible/2"), showVolume);
+        layout.setValue(QStringLiteral("Island/SectionVisible/4"), showFocus);
+        if (customOrder)
+            layout.setValue(QStringLiteral("Island/SectionOrder"), QStringList{
+                QStringLiteral("4"), QStringLiteral("3"), QStringLiteral("5"), QStringLiteral("0"),
+                QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("6"), QStringLiteral("7")});
+        ControlCenter center(layout);
+        center.setDisplays({
+            {QStringLiteral("example-display-a"), QStringLiteral("Screen A"), {}, 64},
+            {QStringLiteral("example-display-b"), QStringLiteral("Screen B"), {}, 79}});
+        center.show();
+        const auto *card = center.findChild<QAbstractButton *>(QString(), Qt::FindDirectChildrenOnly);
+        check(card && card->isVisible(), "open panel for slider placement");
+        center.toggle();
+        wait(410);
+        const auto sliderNamed = [&](const QString &name) -> QSlider * {
+            for (auto *slider : center.findChildren<QSlider *>())
+                if (slider->isVisible() && slider->accessibleName() == name)
+                    return slider;
+            return nullptr;
+        };
+        const auto *volume = sliderNamed(QStringLiteral("Volume"));
+        const auto *timer = sliderNamed(QStringLiteral("Focus timer remaining seconds"));
+        const auto *first = sliderNamed(QStringLiteral("Monitor 1 · Screen A"));
+        const auto *second = sliderNamed(QStringLiteral("Monitor 2 · Screen B"));
+        check(bool(volume) == showVolume && bool(timer) == showFocus && first && second,
+              "panel layout respects independent Volume and Focus visibility and keeps both monitors");
+        if (!volume || !timer)
+            return;
+        const auto *volumeModule = volume->parentWidget()->parentWidget();
+        const auto *focusModule = timer->parentWidget()->parentWidget();
+        const auto *audioColumn = volumeModule->parentWidget();
+        check(audioColumn == focusModule->parentWidget(), "Volume and Focus use the same column");
+        const auto *placement = audioColumn->layout();
+        check(placement && placement->indexOf(volumeModule) >= 0 &&
+              placement->indexOf(focusModule) == placement->indexOf(volumeModule) + 1,
+              "Focus is immediately after Volume in the actual column");
+        check(audioColumn->isAncestorOf(first) == (columns == 1) &&
+              audioColumn->isAncestorOf(second) == (columns == 1),
+              "monitor sliders occupy a different column whenever the panel has more than one");
+    };
+    verifySliderColumns(2, false, true, true, 0);
+    verifySliderColumns(2, true, true, true, 1);
+    verifySliderColumns(1, true, true, true, 2);
+    verifySliderColumns(2, true, false, true, 3);
+    verifySliderColumns(2, true, true, false, 4);
+    std::puts("Focus timer panel placement checks passed.");
+    {
+        class WakeTestCenter : public ControlCenter {
+        public:
+            using ControlCenter::ControlCenter;
+            void receive(UINT message, WPARAM value)
+            {
+                MSG event{};
+                event.message = message;
+                event.wParam = value;
+                qintptr result = 0;
+                nativeEvent(QByteArrayLiteral("windows_generic_MSG"), &event, &result);
+            }
+        };
+        QSettings profile(directory.filePath(QStringLiteral("wake.ini")), QSettings::IniFormat);
+        profile.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        profile.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        WakeTestCenter device(profile);
+        device.show();
+        const auto label = [&](const QString &text) {
+            for (auto *child : device.findChildren<QLabel *>()) {
+                if (child->isVisible() && (child->text() == text || child->toolTip() == text))
+                    return true;
+            }
+            return false;
+        };
+        const auto greetingVisible = [&] {
+            const int hour = QTime::currentTime().hour();
+            const auto greeting = hour >= 5 && hour < 12 ? QStringLiteral("Good Morning")
+                : hour >= 12 && hour < 17 ? QStringLiteral("Good Afternoon") : QStringLiteral("Good Evening");
+            return label(greeting);
+        };
+        device.receive(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        wait(520);
+        check(!greetingVisible(), "unattended wakes do not show the greeting");
+        device.showStartupGreeting();
+        wait(800);
+        check(greetingVisible(), "starting WinLook shows the local time-of-day greeting");
+        device.receive(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+        device.receive(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND);
+        wait(520);
+        check(!greetingVisible(), "a locked session waits for unlock");
+        device.receive(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+        wait(800);
+        check(greetingVisible(), "unlock shows the local time-of-day greeting");
+        wchar_t localUser[UNLEN + 1]{};
+        DWORD length = DWORD(std::size(localUser));
+        check(GetUserNameW(localUser, &length), "Windows reports a local username");
+        QString expectedName = QString::fromWCharArray(localUser);
+        LPBYTE data = nullptr;
+        if (NetUserGetInfo(nullptr, localUser, 10, &data) == NERR_Success) {
+            const auto *info = reinterpret_cast<const USER_INFO_10 *>(data);
+            if (info && info->usri10_full_name) {
+                const auto display = QString::fromWCharArray(info->usri10_full_name).simplified();
+                if (!display.isEmpty())
+                    expectedName = display;
+            }
+        }
+        if (data)
+            NetApiBufferFree(data);
+        check(label(expectedName), "greeting uses the account on the current Windows device");
+        device.receive(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND);
+        wait(3300);
+        check(!greetingVisible(), "duplicate resume does not prolong the greeting");
+        device.receive(WM_POWERBROADCAST, PBT_APMSUSPEND);
+        device.receive(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND);
+        wait(800);
+        check(greetingVisible(), "user-initiated resume also greets an unlocked session");
+        const auto wakeButton = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : device.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->text() == name || button->accessibleName() == name))
+                    return button;
+            return nullptr;
+        };
+        const auto savedKeys = profile.allKeys();
+        for (int run = 0; run < 2; ++run) {
+            device.toggle();
+            wait(385);
+            auto *all = wakeButton(QStringLiteral("All settings"));
+            check(all, "Control center opens full settings");
+            all->click();
+            wait(390);
+            auto *replay = wakeButton(QStringLiteral("Replay wake greeting"));
+            check(replay && wakeButton(QStringLiteral("Replay welcome animation")), "both replay actions are in Settings");
+            scrollTo(replay);
+            replay->click();
+            wait(790);
+            check(!device.isExpanded() && greetingVisible() && label(expectedName),
+                  "replay closes Settings and shows the current Windows name");
+            check(profile.allKeys() == savedKeys &&
+                  profile.value(QStringLiteral("Island/OnboardingComplete")).toBool(),
+                  "wake replay leaves saved setup alone");
+        }
+        wait(3350);
+        check(!greetingVisible(), "preview expires after its normal display time");
+        std::puts("Wake replay: two user-initiated replays worked.");
+    }
+    std::puts("Windows wake greeting checks passed.");
+    return 0;
+}
+
+#include "youtube_check.moc"

@@ -1,0 +1,6 @@
+html { color-scheme: dark light; }
+body { font: 14px system-ui, sans-serif; margin: 18px; width: 285px; }
+h1 { font-size: 17px; margin: 0 0 12px; }
+form { display: grid; gap: 8px; }
+input, button { font: inherit; padding: 8px; }
+#status { margin-bottom: 0; }

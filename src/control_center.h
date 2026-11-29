@@ -1,0 +1,96 @@
+#pragma once
+
+#include "native_windows.h"
+
+#include <QPoint>
+#include <QWidget>
+#include <memory>
+
+class QSettings;
+class QAction;
+class QShowEvent;
+class QHideEvent;
+class QDragEnterEvent;
+class QDragMoveEvent;
+class QDragLeaveEvent;
+class QDropEvent;
+class BrowserBridge;
+class DesktopLyrics;
+#ifdef WINLOOK_TEST_FIXTURE
+struct WindowsNotification;
+#endif
+
+class ControlCenter : public QWidget {
+    Q_OBJECT
+public:
+    explicit ControlCenter(QSettings &settings);
+    ~ControlCenter() override;
+    void place();
+    void toggle();
+    void setTheme(const QString &theme);
+    void attachBrowserBridge(BrowserBridge *bridge);
+    void attachDesktopLyrics(DesktopLyrics *lyrics);
+    void attachUpdateActions(QAction *automatic, QAction *startup, QAction *unsignedInstallers, QAction *check);
+    void setPlayback(const Playback &playback);
+    void acknowledgeSeek(const QString &identity, qint64 position, bool accepted);
+    void setAudioPeak(float peak);
+    void setSystemStatus(const SystemStatus &status);
+    void setRadioStatus(const SystemStatus &status);
+    void acknowledgeVolume(int requested);
+    void setDisplays(const QVector<DisplayLevel> &displays);
+    void updateDisplayLevels(const QVector<DisplayLevel> &levels);
+    void acknowledgeBrightness(const QString &id, int percent, bool success);
+    void showSources(const QVector<MediaSource> &sources);
+    void tick();
+    bool isExpanded() const;
+    bool isEditingBrightness() const;
+    bool hasPinnedVolume() const;
+    bool hasPinnedBrightness() const;
+    bool wantsBrightnessPins() const;
+    void showAudioOutputs(const QVector<AudioOutput> &outputs);
+    void showStatus(const QString &message);
+#ifdef WINLOOK_TEST_FIXTURE
+    void showWindowsNotificationForTest(WindowsNotification item);
+    int shortcutDropDirectionForTest() const;
+#endif
+    void showStartupGreeting();
+    void showUpdateStatus(const QString &message, bool inProgress = false);
+    void updateAlerts(const SystemStatus &sample);
+signals:
+    void chromeCompanionFolderRequested();
+    void chromeCompanionKeyRequested();
+    void panelOpened();
+    void panelClosed();
+    void audioMeterRequested(const QString &sourceId);
+    void showTrayMenu(const QPoint &point);
+    void playbackCommand(const QString &identity, MediaCommand command, qint64 position);
+    void sourcesRequested();
+    void sourceSelected(const QString &id);
+    void volumeRequested(int percent);
+    void muteRequested();
+    void audioOutputsRequested();
+    void audioOutputSelected(const QString &id);
+    void pinnedControlsChanged();
+    void brightnessRequested(const QString &id, int percent);
+    void radioRequested(RadioControl radio);
+    void focusFinished();
+protected:
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
+    bool eventFilter(QObject *target, QEvent *event) override;
+    void changeEvent(QEvent *event) override;
+    void paintEvent(QPaintEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void enterEvent(QEnterEvent *) override;
+    void leaveEvent(QEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
+    void showEvent(QShowEvent *) override;
+    void hideEvent(QHideEvent *) override;
+    void dragEnterEvent(QDragEnterEvent *) override;
+    void dragMoveEvent(QDragMoveEvent *) override;
+    void dragLeaveEvent(QDragLeaveEvent *) override;
+    void dropEvent(QDropEvent *) override;
+private:
+    struct State;
+    std::unique_ptr<State> state;
+};

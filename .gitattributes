@@ -1,0 +1,21 @@
+* text=auto
+
+*.cpp text eol=lf
+*.h text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+*.txt text eol=lf
+CMakeLists.txt text eol=lf
+LICENSE text eol=lf
+*.iss text eol=crlf
+
+*.exe binary
+*.dll binary
+*.png binary
+*.ttf binary
+*.wav binary
+assets/Nunito-OFL.txt whitespace=-blank-at-eol

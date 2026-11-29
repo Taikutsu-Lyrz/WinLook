@@ -1,0 +1,118 @@
+# WinLook
+
+WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. In **All settings → Pill displays**, choose which monitors show the pill.
+
+## Install
+
+Run `WinLook_0.2_x64-setup.exe` from the [latest GitHub release](https://github.com/Taikutsu-Lyrz/WinLook/releases/latest). Setup uses the WebView2 Runtime already on your PC or downloads it from Microsoft if needed. The installer includes the LanDrop helper and Quick Share runtime. File conversion engines are available separately.
+
+After setup, open **WinLook** from Start. Use the pill or the WinLook tray menu to open the control center. To launch it when you sign in, turn on **All settings → Window and sound → Run at startup**.
+
+WinLook uses a per-user Windows logon task with no configured delay. If it cannot register the task, it uses the Windows Startup folder.
+
+## Pill shortcut and visibility
+
+Press **Ctrl+Alt+Space** to reveal the compact pill. Click or hover to expand it according to your **Window and sound** setting. Change the key combination and visibility in **All settings → Pill shortcut**.
+
+| Pill visibility | Behavior |
+| --- | --- |
+| **Always visible** | The compact pill stays on screen. |
+| **Shortcut · Auto-hide** | The compact pill hides after eight seconds when first revealed or after you collapse the panel. |
+| **Shortcut · Toggle** | Press the shortcut again to hide the compact pill. If you expand and collapse the panel, the compact pill hides after eight seconds. |
+
+The shortcut modes keep the panel visible while it is expanded. **Window and sound** also lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
+
+## Windows notifications
+
+Turn on **All settings → Notifications → Show Windows notifications in the pill** to show new Windows app notifications. The pill expands to fit the text and collapses after a few seconds. If the shortcut had hidden the pill, it retracts after the banner collapses when animations are enabled. WinLook keeps the preview in memory and leaves the original notification in Windows Notification Center.
+
+To silence the bottom-right banners, choose **Set up Do not disturb** and turn it on in Windows. Alarms, calls, reminders, and priority apps follow your Windows notification settings.
+
+## Plugins
+
+Open **All settings → Plugins** to view installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
+
+| Plugin | What it does |
+| --- | --- |
+| **LanDrop** | Shares files with LanDrop, LocalSend, and compatible Quick Share devices. Its details page includes transfer history. |
+| **Desktop Lyrics** | Displays synced lyrics and lets you adjust their appearance, placement, and timing. |
+| **Chrome companion** | Adds YouTube and YouTube Music playback data and controls after pairing. |
+| **File Converter** | Converts dropped files offline through a separate executable. |
+
+## Share files
+
+WinLook uses LanDrop, another project by Taikutsu Lyrz, as its background helper. If you need to restore or replace the helper manually, LanDrop’s plugin details include **Install from file…** for a local ZIP. [LanDrop project](https://github.com/Taikutsu-Lyrz/LanDrop)
+
+1. **Send from Windows.** Drop files onto the WinLook pill and select a device. For Android Quick Share, open **Quick Share > Receive** on the phone so the PC can find it, then accept the transfer on the phone.
+2. **Receive on Windows.** Turn on the **LanDrop** tile in WinLook. On Android, share a file with **Quick Share** and select the PC named **(LanDrop)**. Check that the verification codes match, then select **Accept** in the pill.
+3. **Check progress.** Expand the pill to see the file name, sender or recipient, size, and progress. Select **Cancel** to stop an active transfer.
+
+Open **All settings → Plugins → LanDrop → View details** to see recent LanDrop, LocalSend, and Quick Share transfers. Select **Load more** for older transfers or **Newer** to return to the previous page. Select **Open file location** on a completed receive, or **Retry send** on a failed send with saved retry information. WinLook asks you to select a recipient again when it can restore the files but needs to rediscover the original device.
+
+Quick Share saves received files in **Downloads > LanDrop Quick Share**, with a folder for each transfer. LanDrop and LocalSend can discover devices on the local network. Compatible Android Quick Share devices can also discover over Bluetooth and negotiate a temporary direct Wi-Fi link without joining the same router. Availability depends on the PC’s wireless adapters and the phone’s Quick Share version.
+
+## Convert files
+
+Open **All settings → Plugins → File Converter → View details** and connect an engine:
+
+| Option | Setup and supported conversions |
+| --- | --- |
+| **WinLook converter** | Choose **Connect WinLook converter…** and select `WinLookConverter.exe`. The helper uses WinLook’s installed Qt runtime. It writes PNG, JPEG, BMP, and ICO, exports DOCX text or UTF-8 TXT to PDF or HTML, and extracts DOCX to TXT. It also converts JSON to JSON Lines or YAML 1.2, and JSON Lines to JSON. DOCX export preserves text only. |
+| **ImageMagick** | Choose **Install image converter** for the verified 12.2 MB download. It writes 18 image formats, including WebP, AVIF, TIFF, JPEG XL, and QOI. It can read PSD files. Animated or multipage images use the first frame or page. [ImageMagick release](https://github.com/ImageMagick/ImageMagick/releases/tag/7.1.2-36) |
+| **Filee CLI** | Extract the portable ZIP or use an existing installation. Under **More formats with Filee**, choose **Connect Filee CLI…** and select `filee-cli.exe` beside its companion files. WinLook runs the CLI directly and caches its format list. Available conversions depend on the Filee engines you have. [Official Filee Windows portable ZIP](https://github.com/KnifeLemon/Filee/releases/download/v2.5.0/Filee-2.5.0-win-Portable.zip) |
+
+Use **File drop** in plugin details to choose **Ask every time**, **Left to share, right to convert**, **Share only**, or **Convert only**. Drop files onto the pill, choose an output format, and select **Convert**. Files save next to the originals by default. You can choose another folder before converting.
+
+The converter workflow was inspired by Filee, developed by Myeonggu Kim (KnifeLemon) and contributors. [Filee source](https://github.com/KnifeLemon/Filee)
+
+## Controls
+
+- **Media.** Click the player name in the music card to choose a Windows media session or **Follow active player**. Playback controls, the waveform, and desktop lyrics follow your selection. WinLook automatically builds the full waveform when it finds a matching readable local file, including in Apple Music’s default library, or when the Chrome companion can read the YouTube track. For streams that only expose live levels, the waveform fills in as the selected player plays, and the shape stays available when you replay the track during the same session.
+- **Desktop lyrics.** Open **All settings → Desktop lyrics** to choose a style, animation, monitor, and placement. In the music card, use **Lyrics** to turn lyrics on or off globally or for the current song. WinLook remembers the per-song setting. Smart placement avoids windows and desktop icons and uses a compact caption in tight spaces. **Word lighting** lifts sung words and gives held notes a soft glow. Load a local `.lrc` or `.ttml` file, or enable [LRCLIB](https://lrclib.net/docs) lookup. **Try more lyrics sources** enables fallback lookups with LyricsPlus and Zarz LRC. The fallback sends song details to LyricsPlus and Apple’s public catalog, and a matched track ID to Zarz LRC. WinLook uses word timing when available and falls back to line timing. The timing adjustment is saved per song. The widget and online lookup start off.
+- **Volume and brightness.** Adjust the default audio output and each detected display. Pin volume, brightness, or the focus timer for access while the pill is collapsed. With interface sounds enabled, small slider movements play a short tick and fast sweeps use a longer sound, including on the return pass.
+- **Instrumental countdown.** Three dots fill before the first vocal and during confirmed breaks between lines. They follow the playback position and the song’s timing adjustment.
+- **Focus and weather.** Set a timer up to 25 minutes, or choose a city to show the forecast and the next four hours. Turn hourly weather on or off in **All settings → Panel layout**.
+- **Customize.** In **All settings → Panel layout**, choose one to four columns separately for the control center and settings. Reorder or hide cards, including Desktop Lyrics and Chrome companion. Smaller displays can use fewer columns to fit.
+
+## Optional Chrome companion
+
+1. Open **All settings → Chrome companion → Open extension folder** in WinLook.
+2. In Chrome, go to `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**. Choose the folder WinLook opened.
+3. In WinLook, choose **Copy pairing key**. Open **WinLook Media Bridge** from Chrome’s extensions menu and paste the key.
+4. Refresh any open YouTube or YouTube Music tabs.
+
+The extension shares playback state with WinLook over a local connection after pairing.
+
+## Build from source
+
+Use a Windows x64 development environment with CMake, MSVC, a Windows SDK with C++/WinRT headers, and Qt 6.8 or newer.
+
+```powershell
+cmake -S . -B build -A x64 -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
+cmake --build build --config Release --parallel
+cmake --install build --config Release --prefix dist
+```
+
+Run `dist/WinLook.exe` from the staged folder so Qt can find its DLLs and plugins.
+
+To build the optional converter separately, run `cmake --build build --config Release --target WinLookConverter`. Connect `build/Release/WinLookConverter.exe` from the plugin details. Keep it outside the base installer’s staging directory.
+
+For a complete installer with file transfers:
+
+1. Build the LanDrop source that accompanies the release with `npm ci` and `npm run tauri -- build --bundles nsis`. The helper is `src-tauri/target/release/landrop-desktop.exe`.
+2. Configure WinLook with `-DLANDROP_EXECUTABLE=<path to landrop-desktop.exe>` and `-DQUICK_SHARE_RUNTIME=<path to the x64 embedded Python runtime and Quick Share packages>`. See the [LanDrop build notes](https://github.com/Taikutsu-Lyrz/LanDrop#experimental-quick-share-on-windows) for the Python dependencies.
+3. Install into a fresh staging directory and copy the Visual C++ x64 app-local runtime DLLs into the staging root and its `LanDrop` folder. The staged helper goes at `LanDrop/landrop-desktop.exe`, with the embedded Python runtime under `LanDrop/quick-share`.
+4. Compile `packaging/WinLook.iss` with Inno Setup. Pass `/DPackageDir=<stage>` and `/DWebView2Installer=<Microsoft Evergreen Bootstrapper>`. [Get the bootstrapper from Microsoft](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+
+## License and credits
+
+WinLook and LanDrop are developed by Taikutsu Lyrz. Taikutsu Lyrz also designed WinLook’s interface. The original WinLook code and design assets are available under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE).
+
+- The interface is built with [Qt Widgets](https://doc.qt.io/qt-6.8/qtwidgets-index.html). See [Taikutsu Lyrz’s original control center design](https://www.figma.com/design/UtCQpWnPy6jwsGqiHtaUo/Untitled?node-id=1-20) and [Qt licensing](https://doc.qt.io/qt-6.8/licensing.html).
+- **File conversion.** Myeonggu Kim (KnifeLemon) and the Filee contributors inspired the converter workflow. WinLook supports the optional Filee CLI and can download ImageMagick separately. [Filee](https://github.com/KnifeLemon/Filee) · [ImageMagick](https://imagemagick.org/)
+- **Sound.** The long slider swipe uses an original synthesized cue. Chisper’s *UI Picker Wheel Ticks* was an audio reference and appeared in earlier development builds. [Original sound on Pixabay](https://pixabay.com/sound-effects/film-special-effects-ui-picker-wheel-ticks-634806/) · [Pixabay Content License](https://pixabay.com/service/terms/#license)
+- **Quick Share.** The runtime includes digitaldanis’s MultiDrop, distributed by its authors under GPL-3.0-or-later. [MultiDrop](https://github.com/digitaldanis/multidrop)
+- **Desktop lyrics.** BetterLyrics by jayfunc and contributors served as a reference. Optional online lookups use LRCLIB, LyricsPlus, Apple’s catalog, and Zarz-LRC. [BetterLyrics](https://github.com/jayfunc/BetterLyrics) · [LRCLIB](https://lrclib.net/docs) · [LyricsPlus](https://github.com/ibratabian17/lyricsplus) · [Zarz-LRC](https://lyrics.zarz.moe/)
+- **Weather and typography.** Open-Meteo provides the weather data. The Nunito Project Authors distribute Nunito under the SIL Open Font License. [Open-Meteo](https://open-meteo.com/) · [Nunito](https://github.com/googlefonts/nunito) · [Font license](assets/Nunito-OFL.txt)
+
+Third-party components retain their own licenses. See [third-party notices and source links](THIRD_PARTY.md) and the [release checklist](RELEASING.md).

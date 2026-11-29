@@ -1,0 +1,26 @@
+# Local agent instructions
+AGENTS.md
+AGENTS.override.md
+
+# Build, release staging, and optional local tools
+/build/
+/dist/
+/out/
+/package/
+/release/
+**/CMakeFiles/
+/.local-tools/
+CMakeCache.txt
+CMakeUserPresets.json
+*.exe
+*.exe.bak
+*.exe.sha256
+*.obj
+*.pdb
+*.log
+
+# Editor and Windows metadata
+/.vs/
+*.user
+Thumbs.db
+Desktop.ini

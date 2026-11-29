@@ -1,0 +1,313 @@
+#include "browser_bridge.h"
+
+#include <QDateTime>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QTcpSocket>
+#include <QTimer>
+
+namespace {
+constexpr quint16 port = 47381;
+constexpr int requestLimit = 48 * 1024;
+constexpr qint64 freshness = 12000;
+const QString keySetting = QStringLiteral("Island/BrowserPairingKey");
+
+bool videoId(const QString &value)
+{
+    static const QRegularExpression pattern(QStringLiteral("^[A-Za-z0-9_-]{11}$"));
+    return pattern.match(value).hasMatch();
+}
+
+QString normalizedTitle(QString title)
+{
+    static const QRegularExpression suffix(QStringLiteral("\\s*[-–—|]\\s*YouTube(?: Music)?\\s*$"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return title.remove(suffix).normalized(QString::NormalizationForm_KC).simplified().toCaseFolded();
+}
+
+void sendReply(QTcpSocket *socket, QByteArray status, const QJsonObject &response = {})
+{
+    const auto data = QJsonDocument(response).toJson(QJsonDocument::Compact);
+    socket->write("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                  "Cache-Control: no-store\r\nContent-Length: " + QByteArray::number(data.size())
+                  + "\r\n\r\n" + data);
+    socket->disconnectFromHost();
+}
+}
+
+BrowserBridge::BrowserBridge(QSettings &settings) : settings(settings), key(settings.value(keySetting).toString())
+{
+    server.setMaxPendingConnections(8);
+    connect(&server, &QTcpServer::newConnection, this, &BrowserBridge::accept);
+    if (!key.isEmpty())
+        listen();
+}
+
+void BrowserBridge::setPluginEnabled(bool enabled)
+{
+    if (pluginEnabled == enabled)
+        return;
+    pluginEnabled = enabled;
+    if (enabled) {
+        if (!key.isEmpty())
+            listen();
+    } else {
+        server.close();
+        tracks.clear();
+        commands.clear();
+    }
+    emit trackUpdated();
+    emit pluginAvailabilityChanged(enabled);
+}
+
+bool BrowserBridge::listen()
+{
+    return pluginEnabled && (server.isListening() || server.listen(QHostAddress::LocalHost, port));
+}
+
+QString BrowserBridge::pairingKey()
+{
+    if (!listen())
+        return {};
+    if (key.isEmpty()) {
+        QByteArray bytes;
+        for (int index = 0; index < 8; ++index) {
+            const auto random = QRandomGenerator::system()->generate();
+            bytes.append(reinterpret_cast<const char *>(&random), sizeof(random));
+        }
+        key = QString::fromLatin1(bytes.toHex());
+        settings.setValue(keySetting, key);
+    }
+    return key;
+}
+
+void BrowserBridge::accept()
+{
+    while (auto *socket = server.nextPendingConnection()) {
+        QTimer::singleShot(1800, socket, &QTcpSocket::abort);
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [this, socket, data = QByteArray()]() mutable {
+            if (!pluginEnabled) {
+                sendReply(socket, "503 Plugin Disabled");
+                return;
+            }
+            data += socket->readAll();
+            if (data.size() > requestLimit) {
+                sendReply(socket, "413 Payload Too Large");
+                return;
+            }
+            const auto boundary = data.indexOf("\r\n\r\n");
+            if (boundary < 0)
+                return;
+            const auto lines = data.left(boundary).split('\n');
+            if (lines.isEmpty() || lines.front().trimmed() != "POST /v1/player HTTP/1.1") {
+                sendReply(socket, "404 Not Found");
+                return;
+            }
+            QHash<QByteArray, QByteArray> headers;
+            for (const auto &line : lines) {
+                const auto separator = line.indexOf(':');
+                if (separator > 0)
+                    headers.insert(line.left(separator).trimmed().toLower(), line.mid(separator + 1).trimmed());
+            }
+            if (key.isEmpty() || headers.value("authorization") != "Bearer " + key.toLatin1()) {
+                sendReply(socket, "401 Unauthorized");
+                return;
+            }
+            bool validLength = false;
+            const auto length = headers.value("content-length").toInt(&validLength);
+            if (!validLength || length <= 0 || length > requestLimit) {
+                sendReply(socket, "400 Bad Request");
+                return;
+            }
+            if (data.size() < boundary + 4 + length)
+                return;
+            const auto body = QJsonDocument::fromJson(data.mid(boundary + 4, length));
+            if (!body.isObject()) {
+                sendReply(socket, "400 Bad Request");
+                return;
+            }
+            sendReply(socket, "200 OK", snapshot(body.object()));
+        });
+    }
+}
+
+QJsonObject BrowserBridge::snapshot(const QJsonObject &body)
+{
+    BrowserTrack track;
+    track.tab = body.value(QStringLiteral("tab")).toString().left(80);
+    track.id = body.value(QStringLiteral("id")).toString();
+    track.title = body.value(QStringLiteral("title")).toString().trimmed().left(200);
+    track.provider = body.value(QStringLiteral("provider")).toString();
+    track.songTitle = body.value(QStringLiteral("songTitle")).toString().simplified().left(200);
+    track.artist = body.value(QStringLiteral("artist")).toString().simplified().left(200);
+    track.album = body.value(QStringLiteral("album")).toString().simplified().left(200);
+    track.playing = body.value(QStringLiteral("playing")).toBool();
+    const auto videoDuration = body.value(QStringLiteral("durationMs")).toInteger();
+    if (videoDuration > 0 && videoDuration <= 24 * 60 * 60 * 1000) {
+        track.duration = videoDuration;
+        track.position = qBound<qint64>(0, body.value(QStringLiteral("positionMs")).toInteger(), track.duration);
+    }
+    const auto favorite = body.value(QStringLiteral("favorite"));
+    if (favorite.isBool())
+        track.favorite = favorite.toBool() ? 1 : 0;
+    const auto shuffle = body.value(QStringLiteral("shuffle"));
+    if (shuffle.isBool())
+        track.shuffle = shuffle.toBool() ? 1 : 0;
+    const auto repeat = body.value(QStringLiteral("repeatMode")).toInt(-1);
+    if (repeat >= 0 && repeat <= 2)
+        track.repeatMode = repeat;
+    track.seek = body.value(QStringLiteral("seek")).toBool();
+    track.previous = body.value(QStringLiteral("previous")).toBool();
+    if (track.tab.isEmpty() || !videoId(track.id) || track.title.isEmpty()
+        || (track.provider != QStringLiteral("YouTube") && track.provider != QStringLiteral("YouTube Music")))
+        return {};
+    for (const auto &entry : body.value(QStringLiteral("queue")).toArray()) {
+        const auto item = entry.toObject();
+        const auto id = item.value(QStringLiteral("id")).toString();
+        const auto title = item.value(QStringLiteral("title")).toString().trimmed().left(200);
+        if (videoId(id) && !title.isEmpty() && id != track.id)
+            track.queue.append({id, title});
+        if (track.queue.size() >= 30)
+            break;
+    }
+    track.seen = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = tracks.begin(); it != tracks.end();) {
+        if (track.seen - it->seen > freshness)
+            it = tracks.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = commands.begin(); it != commands.end();) {
+        while (!it->isEmpty() && it->head().until < track.seen)
+            it->dequeue();
+        if (it->isEmpty())
+            it = commands.erase(it);
+        else
+            ++it;
+    }
+    const auto prior = tracks.constFind(track.tab);
+    const auto waveform = body.value(QStringLiteral("waveform")).toObject();
+    const auto samples = waveform.value(QStringLiteral("peaks")).toArray();
+    const auto duration = waveform.value(QStringLiteral("duration")).toInteger();
+    if (samples.size() == 240 && duration > 0 && duration <= 12 * 60 * 1000) {
+        bool valid = true;
+        for (const auto &sample : samples) {
+            const int peak = sample.toInt(-1);
+            if (peak < 0 || peak > 255) {
+                valid = false;
+                break;
+            }
+            track.waveform.append(float(peak) / 255.0f);
+        }
+        if (valid)
+            track.waveformDuration = duration;
+        else
+            track.waveform.clear();
+    }
+    if (track.waveform.isEmpty() && prior != tracks.cend() && prior->id == track.id) {
+        track.waveform = prior->waveform;
+        track.waveformDuration = prior->waveformDuration;
+    }
+    const bool changed = prior == tracks.cend() || prior->id != track.id || prior->title != track.title
+        || prior->provider != track.provider || prior->songTitle != track.songTitle || prior->artist != track.artist
+        || prior->album != track.album || prior->queue != track.queue || prior->favorite != track.favorite
+        || prior->playing != track.playing || prior->shuffle != track.shuffle || prior->repeatMode != track.repeatMode
+        || prior->seek != track.seek || prior->previous != track.previous || prior->waveform != track.waveform
+        || prior->waveformDuration != track.waveformDuration || prior->duration != track.duration
+        || prior->position != track.position;
+    if (tracks.size() < 32 || tracks.contains(track.tab))
+        tracks.insert(track.tab, track);
+    if (body.value(QStringLiteral("commandFailed")).toBool())
+        emit commandFailed(QStringLiteral("The YouTube tab could not apply that action."));
+    if (changed)
+        emit trackUpdated();
+    if (auto pending = commands.find(track.tab); pending != commands.end()) {
+        while (!pending->isEmpty()) {
+            const auto command = pending->dequeue().value;
+            if (command.value(QStringLiteral("track")).toString() == track.id)
+                return command;
+        }
+    }
+    return {};
+}
+
+BrowserTrack BrowserBridge::matching(const Playback &playback) const
+{
+    if (!pluginEnabled)
+        return {};
+    const auto browser = playback.sourceId.toLower() + u' ' + playback.source.toLower();
+    if (!browser.contains(QStringLiteral("chrome")))
+        return {};
+    const auto target = normalizedTitle(playback.title);
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    BrowserTrack best;
+    bool ambiguous = false;
+    for (const auto &track : tracks) {
+        if (now - track.seen > freshness || normalizedTitle(track.title) != target)
+            continue;
+        if (best.tab.isEmpty() || (track.playing && !best.playing)) {
+            best = track;
+            ambiguous = false;
+        } else if (track.playing == best.playing) {
+            ambiguous |= track.id != best.id;
+            if (track.seen > best.seen)
+                best = track;
+        }
+    }
+    return ambiguous ? BrowserTrack{} : best;
+}
+
+Playback BrowserBridge::playbackForLyrics(Playback playback) const
+{
+    const auto track = matching(playback);
+    if (track.id.isEmpty())
+        return playback;
+    if (!track.songTitle.isEmpty())
+        playback.title = track.songTitle;
+    if (!track.artist.isEmpty())
+        playback.artist = track.artist;
+    if (!track.album.isEmpty())
+        playback.album = track.album;
+    playback.source = track.provider;
+    return playback;
+}
+
+void BrowserBridge::enqueue(const BrowserTrack &track, QJsonObject command)
+{
+    if (track.tab.isEmpty())
+        return;
+    command.insert(QStringLiteral("track"), track.id);
+    auto &pending = commands[track.tab];
+    if (pending.size() >= 5)
+        pending.dequeue();
+    pending.enqueue({command, QDateTime::currentMSecsSinceEpoch() + 5500});
+}
+
+void BrowserBridge::favorite(const BrowserTrack &track, bool enabled)
+{
+    enqueue(track, {{QStringLiteral("action"), QStringLiteral("favorite")}, {QStringLiteral("enabled"), enabled}});
+}
+
+void BrowserBridge::play(const BrowserTrack &track, const QString &id)
+{
+    if (videoId(id))
+        enqueue(track, {{QStringLiteral("action"), QStringLiteral("play")}, {QStringLiteral("id"), id}});
+}
+
+void BrowserBridge::control(const BrowserTrack &track, MediaCommand command)
+{
+    QString action;
+    if (command == MediaCommand::Previous)
+        action = QStringLiteral("previous");
+    else if (command == MediaCommand::Shuffle)
+        action = QStringLiteral("shuffle");
+    else if (command == MediaCommand::Repeat)
+        action = QStringLiteral("repeat");
+    if (!action.isEmpty())
+        enqueue(track, {{QStringLiteral("action"), action}});
+}

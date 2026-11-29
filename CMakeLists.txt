@@ -1,0 +1,141 @@
+cmake_minimum_required(VERSION 3.24)
+project(WinLook VERSION 0.2 LANGUAGES C CXX)
+
+set(WINLOOK_UPDATE_REPOSITORY "" CACHE STRING "GitHub owner/repository for WinLook update checks")
+set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
+string(LENGTH "${WINLOOK_UPDATE_SIGNER_SHA256}" winlook_signer_length)
+if(NOT WINLOOK_UPDATE_SIGNER_SHA256 STREQUAL "" AND
+    (NOT winlook_signer_length EQUAL 64 OR NOT WINLOOK_UPDATE_SIGNER_SHA256 MATCHES "^[A-Fa-f0-9]+$"))
+    message(FATAL_ERROR "WINLOOK_UPDATE_SIGNER_SHA256 must be a 64-digit hexadecimal certificate fingerprint.")
+endif()
+if(NOT WINLOOK_UPDATE_REPOSITORY STREQUAL "" AND
+    NOT WINLOOK_UPDATE_REPOSITORY MATCHES "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+    message(FATAL_ERROR "WINLOOK_UPDATE_REPOSITORY must be a GitHub owner/repository, for example owner/WinLook.")
+endif()
+
+if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "WinLook requires Windows and MSVC.")
+endif()
+enable_language(RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Svg Network)
+qt_standard_project_setup()
+
+include(FetchContent)
+FetchContent_Declare(libyaml
+    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.5
+    URL_HASH SHA256=fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR cmake
+)
+FetchContent_MakeAvailable(libyaml)
+add_library(winlook_yaml STATIC)
+foreach(unit api dumper emitter loader parser reader scanner writer)
+    target_sources(winlook_yaml PRIVATE "${libyaml_SOURCE_DIR}/src/${unit}.c")
+endforeach()
+target_include_directories(winlook_yaml SYSTEM PUBLIC "${libyaml_SOURCE_DIR}/include")
+target_compile_definitions(winlook_yaml PUBLIC YAML_DECLARE_STATIC PRIVATE _CRT_SECURE_NO_WARNINGS
+    YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2 YAML_VERSION_PATCH=5 YAML_VERSION_STRING="0.2.5")
+
+option(WINLOOK_TEST_FIXTURE "Build the offscreen UI regression fixture" OFF)
+set(winlook_entry src/main.cpp)
+if(WINLOOK_TEST_FIXTURE)
+    set(winlook_entry src/youtube_check.cpp)
+endif()
+qt_add_executable(WinLook WIN32
+    ${winlook_entry}
+    assets/WinLook.rc
+    src/startup.cpp
+    src/startup.h
+    src/control_center.cpp
+    src/control_center.h
+    src/desktop_lyrics.cpp
+    src/desktop_lyrics.h
+    src/desktop_lyrics_geometry.cpp
+    src/desktop_lyrics_geometry.h
+    src/landrop_bridge.cpp
+    src/landrop_bridge.h
+    src/landrop_plugin.cpp
+    src/landrop_plugin.h
+    src/plugin_catalog.cpp
+    src/plugin_catalog.h
+    src/file_converter.cpp
+    src/file_converter.h
+    src/motion.cpp
+    src/motion.h
+    src/slider_drag_sound.h
+    src/browser_bridge.cpp
+    src/browser_bridge.h
+    src/native_windows.cpp
+    src/native_windows.h
+    src/track_waveform.cpp
+    src/track_waveform.h
+    src/release_updates.cpp
+    src/release_updates.h
+    src/update_installer.cpp
+    src/update_installer.h
+    src/weather.cpp
+    src/weather.h
+    src/windows_notifications.cpp
+    src/windows_notifications.h
+)
+target_compile_options(WinLook PRIVATE /utf-8 /W4)
+if(WINLOOK_TEST_FIXTURE)
+    target_compile_definitions(WinLook PRIVATE WINLOOK_TEST_FIXTURE)
+endif()
+target_compile_definitions(WinLook PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+    WINLOOK_VERSION="${PROJECT_VERSION}" WINLOOK_UPDATE_REPOSITORY="${WINLOOK_UPDATE_REPOSITORY}"
+    WINLOOK_UPDATE_SIGNER_SHA256="${WINLOOK_UPDATE_SIGNER_SHA256}")
+target_link_libraries(WinLook PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network winlook_yaml gdi32
+    crypt32 dwmapi dxva2 imagehlp netapi32 oleacc wbemuuid windowsapp ole32 oleaut32 shell32 taskschd uuid winmm wintrust wtsapi32 xaudio2
+    mfuuid)
+file(GLOB_RECURSE DESIGN_ASSETS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/*.svg")
+qt_add_resources(WinLook "island_design" PREFIX "/" FILES ${DESIGN_ASSETS} assets/Nunito.ttf assets/WinLook.ico)
+qt_add_resources(WinLook "slider_sounds" PREFIX "/" OPTIONS -no-compress
+    FILES assets/slider-tock.wav assets/slider-swipe.wav assets/button-click.wav assets/toggle-on.wav assets/toggle-off.wav
+        assets/transfer-complete.wav assets/transfer-failed.wav assets/transfer-incoming.wav)
+
+# Build the converter separately. The base installer stages only WinLook.
+option(WINLOOK_BUILD_CONVERTER "Build the optional WinLook file converter executable" ON)
+if(WINLOOK_BUILD_CONVERTER)
+    add_executable(WinLookConverter src/converter_main.cpp src/converter_formats.h)
+    target_compile_options(WinLookConverter PRIVATE /utf-8 /W4)
+    target_link_libraries(WinLookConverter PRIVATE Qt6::Widgets)
+endif()
+
+install(TARGETS WinLook RUNTIME DESTINATION .)
+set(LANDROP_EXECUTABLE "" CACHE FILEPATH "LanDrop executable built with the WinLook background bridge")
+if(LANDROP_EXECUTABLE)
+    install(PROGRAMS "${LANDROP_EXECUTABLE}" DESTINATION LanDrop RENAME landrop-desktop.exe)
+    get_filename_component(landrop_bundle_dir "${LANDROP_EXECUTABLE}" DIRECTORY)
+    install(FILES "${landrop_bundle_dir}/plugin-version.txt" "${landrop_bundle_dir}/SOURCE.txt"
+        DESTINATION LanDrop OPTIONAL)
+endif()
+set(QUICK_SHARE_RUNTIME "" CACHE PATH "Directory containing the isolated Quick Share Python runtime")
+if(QUICK_SHARE_RUNTIME)
+    if(NOT LANDROP_EXECUTABLE OR NOT EXISTS "${QUICK_SHARE_RUNTIME}/python.exe")
+        message(FATAL_ERROR "The Quick Share runtime needs a LanDrop helper and its own python.exe.")
+    endif()
+    install(DIRECTORY "${QUICK_SHARE_RUNTIME}/" DESTINATION LanDrop/quick-share
+        PATTERN "__pycache__" EXCLUDE)
+endif()
+install(FILES assets/Nunito-OFL.txt DESTINATION .)
+install(FILES LICENSE THIRD_PARTY.md DESTINATION .)
+install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION . RENAME libyaml-LICENSE.txt)
+install(DIRECTORY chrome-extension DESTINATION .)
+add_custom_command(TARGET WinLook POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/chrome-extension" "$<TARGET_FILE_DIR:WinLook>/chrome-extension"
+    VERBATIM)
+find_program(WINDEPLOYQT_EXECUTABLE windeployqt
+    HINTS "${Qt6_DIR}/../../../bin" REQUIRED)
+install(CODE "
+    execute_process(
+        COMMAND \"${WINDEPLOYQT_EXECUTABLE}\" --no-translations --no-opengl-sw
+                \"\${CMAKE_INSTALL_PREFIX}/WinLook.exe\"
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+")
