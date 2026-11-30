@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.3 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.4 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")

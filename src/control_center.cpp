@@ -3175,6 +3175,8 @@ struct ControlCenter::State {
         });
         QObject::connect(&reveal, &QVariantAnimation::finished, window, [this] {
             clearRevealMasks();
+            if (view == View::Compact)
+                sizeWindow(false);
             clipCompact();
             if (view == View::Compact && shortcutSession && pillVisibility() != PillVisibility::Always)
                 shortcutIdle.start();
@@ -3341,6 +3343,7 @@ struct ControlCenter::State {
         setHidden(window, pillHidden(display, false));
         for (auto it = monitorPills.cbegin(); it != monitorPills.cend(); ++it)
             setHidden(it.value(), pillHidden(it.key(), true));
+        syncAudioMeter();
     }
 
     void syncFullscreenCheck()
@@ -3640,6 +3643,7 @@ struct ControlCenter::State {
         information->addWidget(pill.miniProgress);
         layout->addLayout(information, 1);
         pill.miniMeter = new Meter(theme, true);
+        pill.miniMeter->setObjectName(QStringLiteral("CompactAudioMeter"));
         layout->addWidget(pill.miniMeter);
         pill.miniLyrics = new QWidget(target);
         auto *lyricsEffect = new QGraphicsOpacityEffect(pill.miniLyrics);
@@ -7349,6 +7353,7 @@ struct ControlCenter::State {
                 fullWaveforms.insert(waveformTrack, new QVector<float>(waveformPeaks));
             }
             updateWaveform();
+            syncAudioMeter();
         });
         QPromise<TrackWaveform> promise;
         watcher->setFuture(promise.future());
@@ -7459,11 +7464,22 @@ struct ControlCenter::State {
         updateTime();
     }
 
+    static bool meterVisible(const QWidget *meter)
+    {
+        return meter && meter->isVisible() && meter->window()->windowOpacity() > 0;
+    }
+
     void syncAudioMeter()
     {
         const bool needWaveform = timelineDuration() > 0 && waveformPeaks.isEmpty();
-        const bool needMeter = view == View::Panel || (view != View::Settings && windowsAnimationsEnabled());
-        const auto source = window->isVisible() && playback.playing && (needWaveform || needMeter)
+        bool needMeter = false;
+        if (playback.playing && windowsAnimationsEnabled()) {
+            needMeter = panel && meterVisible(playingMeter);
+            forEachPill([&](PillWidgets &pill) {
+                needMeter = needMeter || meterVisible(pill.miniMeter);
+            });
+        }
+        const auto source = !sessionLocked && window->isVisible() && playback.playing && (needWaveform || needMeter)
             ? playback.sourceId : QString();
         if (meterSource == source)
             return;
@@ -7726,6 +7742,7 @@ struct ControlCenter::State {
         else if (view == View::Compact && reveal.state() != QAbstractAnimation::Running &&
                  shortcutDrop.state() != QAbstractAnimation::Running)
             primaryPill.compact->show();
+        syncAudioMeter();
         if (compactSize == size && !animateNotification) {
             if (notificationVisibilityChanged)
                 applyPillVisibility();
@@ -8215,6 +8232,23 @@ struct ControlCenter::State {
         }
     }
 
+    void sizeWindow(bool expanded)
+    {
+        if (!display)
+            return;
+        const auto available = display->availableGeometry();
+        // Cover the compact banners, spring overshoot and shadow without resizing on each frame.
+        QSize size = QSize(480, 200).expandedTo(compactSize) + QSize(2 * padding, 2 * padding);
+        if (expanded) {
+            size.setWidth(qMax(settingsWidth(qMax(settingsColumns(), settingsPageColumns())),
+                               panelWidthForColumns(availablePanelColumns())) + 2 * padding);
+            size.setHeight(qMin(1100, qMax(160, available.height() - 12)));
+        }
+        size = size.boundedTo(available.size());
+        window->setGeometry(available.center().x() - size.width() / 2 + 1,
+                            available.top() + 12 - padding, size.width(), size.height());
+    }
+
     void place(QScreen *requested = nullptr)
     {
         const auto selected = pillDisplays();
@@ -8230,19 +8264,12 @@ struct ControlCenter::State {
             }
         }
         if (display) {
-            const auto available = display->availableGeometry();
             const int columnCapacity = availablePanelColumns();
             if (panel && packingCapacity != columnCapacity) {
                 packPanelModules(columnCapacity);
                 updateTrack();
             }
-            // The backing window stays in place. Its fully transparent area passes input through.
-            const int width = qMin(available.width(),
-                qMax(settingsWidth(qMax(settingsColumns(), settingsPageColumns())),
-                     panelWidthForColumns(columnCapacity)) + padding * 2);
-            const int height = qMin(1100, qMax(160, available.height() - 12));
-            window->setGeometry(available.center().x() - width / 2 + 1,
-                                available.top() + 12 - padding, width, height);
+            sizeWindow(view != View::Compact || reveal.state() == QAbstractAnimation::Running);
         }
         positionChildren();
         window->update();
@@ -8436,8 +8463,11 @@ struct ControlCenter::State {
             primaryPill.compact->setVisible(reveal.currentValue().toReal() >= 0.98 && incomingOffer.isEmpty());
     }
 
-    void showLiveView(View prior, const QRectF &previousShell, qreal previousOpacity)
+    void showLiveView(View prior, QRectF previousShell, qreal previousOpacity)
     {
+        const auto previousOrigin = window->pos();
+        sizeWindow(true);
+        previousShell.translate(previousOrigin - window->pos());
         reveal.stop();
         finishPageFade();
         compactResize.stop();
@@ -8468,6 +8498,8 @@ struct ControlCenter::State {
         } else if (view != View::Settings && preferences) {
             discardSettings();
         }
+        if (!animated && view == View::Compact)
+            sizeWindow(false);
         if (!animated && view != View::Convert)
             discardConverter();
         window->update(revealDamage);
@@ -8602,6 +8634,7 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
         }
         if (event.message == WM_WTSSESSION_CHANGE && event.wParam == WTS_SESSION_UNLOCK) {
             state->sessionLocked = false;
+            state->syncAudioMeter();
             if (state->windowsNotificationsEnabled())
                 state->windowsNotifications.setEnabled(true);
             state->wakeDelay.start();
@@ -8615,6 +8648,7 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
                    (event.message == WM_POWERBROADCAST && event.wParam == PBT_APMSUSPEND)) {
             if (event.message == WM_WTSSESSION_CHANGE)
                 state->sessionLocked = true;
+            state->syncAudioMeter();
             if (state->windowsNotificationsEnabled())
                 state->windowsNotifications.setEnabled(false);
             state->wakeDelay.stop();
@@ -8736,8 +8770,11 @@ void ControlCenter::setAudioPeak(float peak)
     state->rememberWaveformPeak(peak);
     const bool animate = windowsAnimationsEnabled();
     if (animate)
-        state->forEachPill([peak](PillWidgets &pill) { pill.miniMeter->setPeak(peak); });
-    if (state->panel) {
+        state->forEachPill([peak](PillWidgets &pill) {
+            if (State::meterVisible(pill.miniMeter))
+                pill.miniMeter->setPeak(peak);
+        });
+    if (state->panel && State::meterVisible(state->panel)) {
         if (animate)
             state->playingMeter->setPeak(peak);
         state->timeline->setPeak(peak, animate);
@@ -8809,6 +8846,12 @@ void ControlCenter::showStatus(const QString &message)
 void ControlCenter::showWindowsNotificationForTest(WindowsNotification item)
 {
     state->windowsNotifications.received(std::move(item));
+}
+
+void ControlCenter::setPrimaryFullscreenForTest(bool fullscreen)
+{
+    state->primaryFullscreen = fullscreen;
+    state->applyPillVisibility();
 }
 
 int ControlCenter::shortcutDropDirectionForTest() const

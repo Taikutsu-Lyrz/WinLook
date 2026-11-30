@@ -54,6 +54,7 @@ public:
 #ifdef WINLOOK_TEST_FIXTURE
     void showWindowsNotificationForTest(WindowsNotification item);
     int shortcutDropDirectionForTest() const;
+    void setPrimaryFullscreenForTest(bool fullscreen);
 #endif
     void showStartupGreeting();
     void prepareForUpdate(std::function<void(QString)> done);

@@ -86,6 +86,66 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--compact-resources")) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("pill.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/OpenOnHover"), false);
+        const auto screens = app.screens();
+        check(screens.size() == 2, "supply two offscreen displays");
+        QStringList selected;
+        for (auto *screen : screens)
+            selected.append(screen->name().toCaseFolded());
+        settings.setValue(QStringLiteral("Island/PillDisplays"), selected);
+        ControlCenter pill(settings);
+        QString meterSource;
+        QObject::connect(&pill, &ControlCenter::audioMeterRequested, &app,
+                         [&](const QString &source) { meterSource = source; });
+        pill.show();
+        app.processEvents();
+        const auto compact = pill.geometry();
+        check(compact.width() <= 510 && compact.height() <= 230, "allocate a compact backing window");
+        auto *mirror = static_cast<QWidget *>(nullptr);
+        for (auto *widget : app.topLevelWidgets()) {
+            if (widget->windowTitle().endsWith(QStringLiteral(" Pill")))
+                mirror = widget;
+        }
+        check(mirror && mirror->isVisible(), "show the selected secondary pill");
+        Playback sample;
+        sample.identity = sample.sourceId = QStringLiteral("resource-test");
+        sample.playing = true;
+        pill.setPlayback(sample);
+        pill.setPrimaryFullscreenForTest(true);
+        check(pill.windowOpacity() == 0 && mirror->windowOpacity() == 1 && meterSource == sample.sourceId,
+              "keep the secondary audio source active during primary fullscreen");
+        auto *meter = mirror->findChild<QWidget *>(QStringLiteral("CompactAudioMeter"));
+        check(meter && meter->isVisible(), "show the secondary meter");
+        const auto before = meter->grab().toImage();
+        pill.setAudioPeak(1.0f);
+        check(!windowsAnimationsEnabled() || before != meter->grab().toImage(), "draw live peaks on the visible mirror");
+
+        settings.setValue(QStringLiteral("Island/PillDisplays"), QStringList{app.primaryScreen()->name().toCaseFolded()});
+        pill.place();
+        check(meterSource.isEmpty(), "stop capture when the only meter is hidden");
+        sample.duration = 60000;
+        pill.setPlayback(sample);
+        check(meterSource == sample.sourceId, "retain sampling needed for an unfinished track waveform");
+        pill.setPrimaryFullscreenForTest(false);
+        const auto settle = [&] {
+            QEventLoop loop;
+            QTimer::singleShot(500, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        pill.toggle();
+        settle();
+        check(pill.isExpanded() && pill.height() > compact.height() && pill.geometry().center().x() == compact.center().x(),
+              "expand around the same screen anchor");
+        pill.toggle();
+        settle();
+        check(!pill.isExpanded() && pill.geometry() == compact, "release the expanded surface after collapse");
+        std::puts("Compact surface and two-monitor audio routing passed.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--drop-overlay-text")) {
         QTemporaryDir directory;
         check(directory.isValid(), "create a temporary overlay profile");
