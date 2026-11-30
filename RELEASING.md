@@ -1,5 +1,11 @@
 # Releasing WinLook
 
+GitHub Actions builds and tests the Windows x64 installer on pull requests and pushes to main. Open the run in Actions to download the `WinLook-Windows-x64` artifact.
+
+To publish a release, update the version in `CMakeLists.txt` and `packaging/WinLook.iss`. Add user-facing notes under `docs/release-notes/<version>.md`, then commit and push the matching `v<version>` tag. The workflow runs the updater UI tests and a clean install on a Windows runner. It verifies the uploaded assets before making the release public and visible to WinLook’s updater. The runner builds WinLook from the tagged commit and uses the checksum-pinned LanDrop package and matching source configured in `packaging/build-release.ps1`. When changing the bundled helper, update both pins and the link in `THIRD_PARTY.md`.
+
+## Plugin catalog and manual release checklist
+
 Publish plugin ZIPs and `plugins.json` together on the latest release of [WinLook Plugins](https://github.com/Taikutsu-Lyrz/WinLook-Plugins). The manifest uses `schema: 1` and a `plugins` array. Each entry needs `id`, `name`, `description`, and `version`. Downloadable entries also need `asset` (the ZIP filename) and its hex `sha256`. List Desktop Lyrics with `bundled: true` so WinLook can show its details and restore the local component. WinLook verifies the size and SHA-256 of downloads. The LanDrop ZIP includes its executable, Visual C++ DLLs, Quick Share runtime, and a `plugin-version.txt` package version.
 
 List File Converter with the ID `file-converter` and `provider: "imagemagick"`. WinLook verifies the SHA-256 of the pinned Windows portable archive from [ImageMagick’s official releases](https://github.com/ImageMagick/ImageMagick/releases) before installing the command-line engine.

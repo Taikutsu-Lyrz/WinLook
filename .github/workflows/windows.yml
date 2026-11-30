@@ -1,0 +1,75 @@
+name: Windows build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtbase qtsvg
+      - name: Build, test, and package
+        run: ./packaging/build-release.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: WinLook-Windows-x64
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'Taikutsu-Lyrz/WinLook'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: winlook-publish
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: WinLook-Windows-x64
+          path: release
+      - name: Verify and publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          version=${tag#v}
+          if gh release view "$tag" --json isDraft > release-state.json; then
+            if [[ $(jq -r '.isDraft' release-state.json) != true ]]; then
+              echo "Release $tag is already public."
+              exit 0
+            fi
+            gh release upload "$tag" release/* --clobber
+          else
+            notes="docs/release-notes/$version.md"
+            flags=(--generate-notes)
+            if [[ -f "$notes" ]]; then flags=(--notes-file "$notes"); fi
+            gh release create "$tag" release/* --title "WinLook $version" --draft --verify-tag "${flags[@]}"
+          fi
+          gh release view "$tag" --json assets > release-assets.json
+          for file in release/*; do
+            digest=$(sha256sum "$file" | cut -d ' ' -f 1)
+            jq -e --arg name "${file##*/}" --arg digest "sha256:$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' release-assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --latest

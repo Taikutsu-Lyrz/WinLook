@@ -1,0 +1,88 @@
+# Run from a fresh checkout on the GitHub-hosted Windows runner.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+
+$project = Get-Content CMakeLists.txt -Raw
+if ($project -notmatch '(?m)^project\(WinLook VERSION (\d+\.\d+\.\d+) ') {
+    throw 'Cannot read WinLook version from CMakeLists.txt'
+}
+$version = $Matches[1]
+if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+    throw "Tag must match project version v$version"
+}
+
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+$vs = & $vswhere -latest -version '[17,18)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$vs) { throw 'Visual Studio 2022 C++ tools were not found' }
+Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64'
+
+$cmakeOptions = @('-G', 'Visual Studio 17 2022', '-A', 'x64', "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR")
+cmake -S . -B build/fixture @cmakeOptions -DWINLOOK_TEST_FIXTURE=ON -DWINLOOK_BUILD_CONVERTER=OFF
+cmake --build build/fixture --config Release --parallel 2
+$env:QT_QPA_PLATFORM = 'offscreen'
+foreach ($scale in @('1', '1.5')) {
+    $env:QT_SCALE_FACTOR = $scale
+    $log = "build/fixture/update-actions-$scale"
+    $fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--update-actions' -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+    Get-Content "$log.log", "$log.err"
+    if ($fixture.ExitCode) { throw "Update controls failed at scale $scale" }
+}
+Remove-Item Env:QT_QPA_PLATFORM, Env:QT_SCALE_FACTOR
+
+# Keep the helper binary and corresponding source pinned together.
+New-Item -ItemType Directory -Path build/deps, release -Force | Out-Null
+$base = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.4'
+$package = 'build/deps/LanDrop-WinLook-Plugin_x64.zip'
+$sourceName = 'LanDrop-0.2.11-source.zip'
+$source = "release/$sourceName"
+Invoke-WebRequest "$base/LanDrop-WinLook-Plugin_x64.zip" -OutFile $package
+Invoke-WebRequest "$base/$sourceName" -OutFile $source
+if ((Get-FileHash -LiteralPath $package).Hash -ne 'b45a07b6b7711f26bac625f0fc4f4dbfdcc12d2feb1bbe012482519949632f66' -or
+    (Get-FileHash -LiteralPath $source).Hash -ne '0488d1eb7c13f51a0f028a643304a9abffb1042c6bab593739708625dc3bbf1a') {
+    throw 'LanDrop package or source checksum mismatch'
+}
+Expand-Archive -LiteralPath $package -DestinationPath build/deps
+$helper = Join-Path $PWD 'build/deps/LanDrop'
+
+cmake -S . -B build/app @cmakeOptions "-DLANDROP_EXECUTABLE=$helper/landrop-desktop.exe" "-DQUICK_SHARE_RUNTIME=$helper/quick-share"
+cmake --build build/app --config Release --parallel 2
+cmake --install build/app --config Release --prefix "$PWD/dist"
+Copy-Item "$helper/*.dll" -Destination dist/LanDrop
+$runtime = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+if (!$runtime) { throw 'Visual C++ app-local runtime was not found' }
+Copy-Item "$($runtime.FullName)/*.dll" -Destination dist
+Copy-Item build/app/Release/WinLookConverter.exe -Destination release
+
+$inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+if (!(Test-Path -LiteralPath $inno)) {
+    choco install innosetup --yes --no-progress
+}
+$bootstrapper = Join-Path $PWD 'build/deps/MicrosoftEdgeWebview2Setup.exe'
+Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+$signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(,|$)') {
+    throw 'Microsoft WebView2 bootstrapper signature verification failed'
+}
+& $inno "/O$PWD/release" "/DReleaseVersion=$version" "/DPackageDir=$PWD/dist" "/DWebView2Installer=$bootstrapper" packaging/WinLook.iss
+
+$name = "WinLook_${version}_x64-setup.exe"
+$setup = "release/$name"
+$digest = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
+"$digest  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+
+$target = Join-Path $env:RUNNER_TEMP 'WinLookSmoke'
+$log = Join-Path $env:RUNNER_TEMP 'WinLookSetup.log'
+$setupArguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="{0}"' -f $target), ('/LOG="{0}"' -f $log))
+$result = Start-Process -FilePath $setup -ArgumentList $setupArguments -PassThru -Wait
+if ($result.ExitCode) {
+    Get-Content -LiteralPath $log -Tail 50
+    throw "Setup failed with exit code $($result.ExitCode)"
+}
+foreach ($file in @('WinLook.exe', 'Qt6Widgets.dll', 'platforms/qwindows.dll',
+                    'chrome-extension/manifest.json', 'LanDrop/landrop-desktop.exe',
+                    'LanDrop/quick-share/python.exe')) {
+    if (!(Test-Path -LiteralPath "$target/$file")) { throw "Setup did not install $file" }
+}
+if ((Get-FileHash -LiteralPath "$target/WinLook.exe").Hash -ne
+    (Get-FileHash -LiteralPath 'dist/WinLook.exe').Hash) { throw 'Installed executable mismatch' }
