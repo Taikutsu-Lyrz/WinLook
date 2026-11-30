@@ -1,4 +1,5 @@
 #include "desktop_lyrics.h"
+#include "crisp_text.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -6,7 +7,6 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -124,14 +124,14 @@ public:
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(10, 8, 10, 8);
         layout->setSpacing(4);
-        auto *label = new QLabel(QStringLiteral("Drag to place lyrics"), this);
+        const QColor toolbarInk("#f5f5f2");
+        auto *label = textLabel(QStringLiteral("Drag to place lyrics"), 13, toolbarInk, QFont::Bold);
         label->setAlignment(Qt::AlignCenter);
         label->setAttribute(Qt::WA_TransparentForMouseEvents);
         label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         const auto resizePreview = [this, label, compact](int percent) {
             const auto size = sizedLyricsBox(this->baseSize, this->area.size(), percent);
-            QFont font(QStringLiteral("Nunito"));
-            font.setWeight(QFont::Bold);
+            auto font = uiFont(13, QFont::Bold);
             font.setPixelSize(qMax(1, qRound(activeLyricsPixelSize(this->baseSize.width(), compact)
                                              * qreal(size.width()) / this->baseSize.width())));
             label->setFont(font);
@@ -141,7 +141,8 @@ public:
         auto *toolbar = new QHBoxLayout;
         toolbar->setSpacing(4);
         const auto addMenu = [&](const QString &title) {
-            auto *button = new QToolButton(this);
+            auto *button = new CrispToolButton(toolbarInk);
+            button->setFont(uiFont(11));
             button->setText(title);
             button->setCursor(Qt::ArrowCursor);
             button->setPopupMode(QToolButton::InstantPopup);
@@ -185,13 +186,19 @@ public:
             });
         }
         toolbar->addStretch();
-        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
-        toolbar->addWidget(buttons);
+        auto *save = new CrispToolButton(toolbarInk);
+        auto *cancel = new CrispToolButton(toolbarInk);
+        for (auto *button : {save, cancel}) {
+            button->setFont(uiFont(11));
+            button->setCursor(Qt::ArrowCursor);
+            toolbar->addWidget(button);
+        }
+        save->setText(QStringLiteral("Save"));
+        cancel->setText(QStringLiteral("Cancel"));
+        connect(save, &QAbstractButton::clicked, this, &QDialog::accept);
+        connect(cancel, &QAbstractButton::clicked, this, &QDialog::reject);
         layout->addLayout(toolbar);
-        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         setCursor(Qt::OpenHandCursor);
-        buttons->setCursor(Qt::ArrowCursor);
         resizePreview(sizePercent);
     }
 
@@ -1411,6 +1418,7 @@ void DesktopLyrics::readPlainLyrics()
     reader->resize(460, 560);
     auto *layout = new QVBoxLayout(reader);
     auto *text = new QPlainTextEdit(reader);
+    text->setFont(uiFont(14));
     text->setReadOnly(true);
     text->setPlainText(plainLyrics);
     layout->addWidget(text);
@@ -2101,16 +2109,19 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         painter.drawRoundedRect(rect(), 18, 18);
         const int margin = scaled(14);
         const int availableWidth = width() - 2 * margin;
-        const int alignment = (textAlignment == TextAlignment::Center ? Qt::AlignHCenter : Qt::AlignLeading)
-            | Qt::AlignVCenter | Qt::TextSingleLine;
+        const auto aligned = [this](const QString &text) {
+            if (textAlignment == TextAlignment::Center)
+                return Qt::AlignHCenter;
+            return text.isRightToLeft() ? Qt::AlignRight : Qt::AlignLeft;
+        };
         QFont face(style == Style::Editorial ? QStringLiteral("Georgia") : QStringLiteral("Nunito"));
         face.setPixelSize(scaled(12));
         face.setWeight(QFont::DemiBold);
+        setCrispFontRendering(face);
         painter.setFont(face);
-        painter.setPen(ink);
         painter.setOpacity(.72);
-        painter.drawText(QRect(margin, scaled(7), availableWidth, scaled(17)), alignment,
-                         QStringLiteral("Unsynced lyrics"));
+        const auto caption = QStringLiteral("Unsynced lyrics");
+        drawCrispText(painter, QRect(margin, scaled(7), availableWidth, scaled(17)), aligned(caption), caption, ink);
         face.setPixelSize(scaled(qBound(14, baseWidth / 31, 22)));
         painter.setFont(face);
         painter.setOpacity(1);
@@ -2120,8 +2131,8 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         for (int y = scaled(27); y + lineHeight <= height() - scaled(7) && !remaining.isEmpty(); y += lineHeight) {
             const auto newline = remaining.indexOf(u'\n');
             const auto line = newline < 0 ? remaining : remaining.left(newline);
-            painter.drawText(QRect(margin, y, availableWidth, lineHeight), alignment,
-                             metrics.elidedText(line.toString(), Qt::ElideRight, availableWidth));
+            const auto text = metrics.elidedText(line.toString(), Qt::ElideRight, availableWidth);
+            drawCrispText(painter, QRect(margin, y, availableWidth, lineHeight), aligned(text), text, ink);
             remaining = newline < 0 ? QStringView() : remaining.mid(newline + 1);
         }
         return;
@@ -2185,28 +2196,26 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         QFont face(family);
         face.setWeight(QFont::DemiBold);
         face.setPixelSize(sideSize);
+        setCrispFontRendering(face);
         const auto text = QFontMetrics(face).elidedText(lines[index].text, Qt::ElideRight, int(row.width()));
-        const auto alignment = textAlignment == TextAlignment::Center ? Qt::AlignHCenter : Qt::AlignLeading;
-        const int flags = alignment | Qt::AlignVCenter | Qt::TextSingleLine;
+        const auto alignment = textAlignment == TextAlignment::Center ? Qt::AlignHCenter
+            : text.isRightToLeft() ? Qt::AlignRight : Qt::AlignLeft;
         if (blur) {
             QImage surface(row.size().toSize() * .5, QImage::Format_ARGB32_Premultiplied);
             surface.fill(Qt::transparent);
             QPainter scaledPainter(&surface);
-            scaledPainter.setRenderHint(QPainter::TextAntialiasing);
+            scaledPainter.setRenderHint(QPainter::Antialiasing);
             scaledPainter.scale(.5, .5);
             scaledPainter.setFont(face);
-            scaledPainter.setPen(ink);
-            scaledPainter.drawText(QRectF(QPointF(), row.size()), flags, text);
+            drawCrispText(scaledPainter, QRectF(QPointF(), row.size()), alignment, text, ink);
             scaledPainter.end();
             painter.setOpacity(opacity);
             painter.drawImage(row, surface);
         } else {
             painter.setOpacity(opacity);
             painter.setFont(face);
-            painter.setPen(shadow);
-            painter.drawText(row.translated(0, 1.5), flags, text);
-            painter.setPen(ink);
-            painter.drawText(row, flags, text);
+            drawCrispText(painter, row.translated(0, 1.5), alignment, text, shadow);
+            drawCrispText(painter, row, alignment, text, ink);
         }
         painter.setOpacity(1);
     };
@@ -2218,6 +2227,7 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         QFont face(family);
         face.setBold(!editorial);
         face.setItalic(tilted);
+        setCrispFontRendering(face);
         QTextLayout layout(line.text, face);
         QTextOption textOptions;
         textOptions.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -2246,7 +2256,7 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         painter.rotate(angle);
         painter.scale(scale, scale);
         painter.translate(-pivot);
-        const QPointF origin(row.left(), row.y() + (row.height() - textHeight) / 2);
+        const auto origin = pixelAligned(painter, QPointF(row.left(), row.y() + (row.height() - textHeight) / 2));
         const auto hue = wallpaperColor.hsvHueF();
         const QColor glowInk = QColor::fromHsvF(hue < 0 ? .71f : hue, lightWallpaper ? .48f : .34f,
                                                  lightWallpaper ? .48f : 1.0f);

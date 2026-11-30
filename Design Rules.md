@@ -9,7 +9,7 @@
 ## Theme and controls
 
 - Use the shared `Theme` palette and existing controls in `src/control_center.cpp`. Preserve system, light, and dark modes. Use the shell for the base surface, cards and quick colors for controls, and the foreground and subtle colors for text.
-- Use the shared Nunito font and the existing text roles. Route pill labels and buttons through the shared crisp renderers to avoid colored edges at fractional scaling. Use plain text for filenames and metadata. Show the selected value on its trigger and keep supporting copy brief.
+- Use the shared Nunito font and the existing text roles. Use `src/crisp_text.h` for app-drawn labels and buttons, including drop targets and notification initials. Use the grayscale font settings for editable text and shaped lyrics, and check the settled widgets at 125% and 150% scaling. Use plain text for filenames and metadata. Show the selected value on its trigger and keep supporting copy brief.
 - Use `SelectorPopup` and `SelectorRow` for choice menus. Show the current choice, support keyboard navigation, dismiss on Escape and outside click, and return focus to the trigger where practical.
 - Use the existing action buttons and icon family. Give the primary action stronger contrast, show focus for keyboard input, and keep disabled controls clearly distinguishable.
 

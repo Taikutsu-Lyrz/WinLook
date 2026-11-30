@@ -1,4 +1,5 @@
 #include "control_center.h"
+#include "crisp_text.h"
 #include "desktop_lyrics.h"
 #include "browser_bridge.h"
 #include "file_converter.h"
@@ -169,13 +170,6 @@ bool registerPillShortcut(HWND window, const QKeySequence &sequence)
 }
 enum class Onboarding { Pending, Falling, Welcome, Preview, Complete };
 
-QPointF pixelAligned(const QPainter &painter, const QPointF &point)
-{
-    const auto transform = painter.deviceTransform();
-    const auto device = transform.map(point);
-    return transform.inverted().map(QPointF(qRound(device.x()), qRound(device.y())));
-}
-
 class PageFadeEffect final : public QGraphicsOpacityEffect {
 public:
     explicit PageFadeEffect(QWidget *widget)
@@ -236,29 +230,6 @@ Theme paletteFor(bool dark)
             "#fafaf8", "#a5a59f", "#c0c0c0"};
 }
 
-QFont uiFont(int pixels, QFont::Weight weight = QFont::Normal)
-{
-    QFont font(QStringLiteral("Nunito"));
-    font.setPixelSize(qMax(13, pixels));
-    font.setWeight(pixels <= 11 && weight == QFont::Normal ? QFont::DemiBold : weight);
-    font.setHintingPreference(QFont::PreferFullHinting);
-    font.setStyleStrategy(static_cast<QFont::StyleStrategy>(QFont::PreferAntialias | QFont::NoSubpixelAntialias));
-    return font;
-}
-
-void drawCrispText(QPainter &painter, const QRectF &area, Qt::Alignment alignment,
-                   const QString &text, const QColor &ink)
-{
-    const QFontMetricsF metrics(painter.font());
-    const auto width = metrics.horizontalAdvance(text);
-    const auto x = alignment.testFlag(Qt::AlignHCenter) ? area.center().x() - width / 2
-                   : alignment.testFlag(Qt::AlignRight) ? area.right() - width : area.left();
-    const qreal y = area.center().y() + (metrics.ascent() - metrics.descent()) / 2;
-    QPainterPath glyphs;
-    glyphs.addText(pixelAligned(painter, QPointF(x, y)), painter.font(), text);
-    painter.fillPath(glyphs, ink);
-}
-
 class CrispLineEdit final : public QLineEdit {
 public:
     CrispLineEdit(const QString &text, const QColor &ink, const QColor &muted)
@@ -289,85 +260,6 @@ protected:
 private:
     QColor ink, muted;
 };
-
-class CrispLabel : public QLabel {
-public:
-    CrispLabel(const QString &text, QColor ink) : QLabel(text), ink(std::move(ink)) {}
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setFont(font());
-        const auto area = contentsRect();
-        if (!wordWrap()) {
-            drawCrispText(p, area, alignment(), text(), ink);
-            return;
-        }
-
-        auto content = text();
-        content.replace(u'\n', QChar::LineSeparator);
-        QTextLayout layout(content, font(), this);
-        QTextOption options;
-        options.setWrapMode(QTextOption::WordWrap);
-        layout.setTextOption(options);
-        qreal height = 0;
-        layout.beginLayout();
-        for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
-            line.setLineWidth(area.width());
-            line.setLeadingIncluded(true);
-            line.setPosition(QPointF(0, height));
-            height += line.height();
-        }
-        layout.endLayout();
-
-        const auto align = alignment();
-        const qreal available = qMax(0.0, area.height() - height);
-        const qreal top = area.top() + (align.testFlag(Qt::AlignVCenter) ? available / 2
-                                     : align.testFlag(Qt::AlignBottom) ? available : 0);
-        for (int i = 0; i < layout.lineCount(); ++i) {
-            const auto line = layout.lineAt(i);
-            const auto value = content.mid(line.textStart(), line.textLength()).trimmed();
-            drawCrispText(p, QRectF(area.x(), top + line.y(), area.width(), line.height()), align, value, ink);
-        }
-    }
-private:
-    QColor ink;
-};
-
-class CrispToolButton : public QToolButton {
-public:
-    explicit CrispToolButton(const QColor &ink) : ink(ink) {}
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QStyleOptionToolButton option;
-        initStyleOption(&option);
-        option.text.clear();
-        QStylePainter painter(this);
-        painter.drawComplexControl(QStyle::CC_ToolButton, option);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setFont(font());
-        painter.setOpacity(isEnabled() ? 1.0 : 0.45);
-        const auto labelArea = rect().adjusted(8, 0, -8, 0);
-        painter.setClipRect(labelArea);
-        drawCrispText(painter, labelArea, Qt::AlignCenter,
-                      fontMetrics().elidedText(text(), Qt::ElideRight, labelArea.width()), ink);
-    }
-
-private:
-    QColor ink;
-};
-
-QLabel *textLabel(const QString &value, int pixels, const QColor &ink, QFont::Weight weight = QFont::Normal)
-{
-    auto *label = new CrispLabel(value, ink);
-    label->setTextFormat(Qt::PlainText);
-    label->setFont(uiFont(pixels, weight));
-    return label;
-}
 
 void fitText(QLabel *label, const QString &value, int width)
 {
@@ -1438,8 +1330,7 @@ public:
             painter.setBrush(theme.track);
             painter.drawRoundedRect(badgeArea, 12, 12);
             painter.setFont(uiFont(21, QFont::Bold));
-            painter.setPen(theme.foreground);
-            painter.drawText(badgeArea, Qt::AlignCenter, item.app.left(1).toUpper());
+            drawCrispText(painter, badgeArea, Qt::AlignCenter, item.app.left(1).toUpper(), theme.foreground);
             painter.end();
             art->setPixmap(badge);
         } else {
@@ -2576,6 +2467,7 @@ public:
     explicit FileDropOverlay(QWidget *parent) : QWidget(parent)
     {
         setAttribute(Qt::WA_TransparentForMouseEvents);
+        setObjectName(QStringLiteral("FileDropOverlay"));
     }
 
     static void updateOverlay(FileDropOverlay *&overlay, QWidget *host, const QRectF &shell, const Theme &palette,
@@ -2610,9 +2502,8 @@ protected:
         painter.fillRect(area, theme.shell);
         const auto fillChoice = [&](const QRectF &target, const QString &label, bool active) {
             painter.fillRect(target, active ? theme.inverse : theme.quick);
-            painter.setPen(active ? theme.inverseInk : theme.foreground);
             painter.setFont(uiFont(12, QFont::DemiBold));
-            painter.drawText(target, Qt::AlignCenter, label);
+            drawCrispText(painter, target, Qt::AlignCenter, label, active ? theme.inverseInk : theme.foreground);
         };
         if (dropMode == FileDropMode::Split) {
             const QRectF left(area.topLeft(), QSizeF(area.width() / 2, area.height()));
@@ -4358,7 +4249,7 @@ struct ControlCenter::State {
         sharePairTitle = textLabel({}, 11, theme.foreground, QFont::Bold);
         pair->addWidget(sharePairTitle);
         auto *inputs = row(nullptr, 6);
-        shareCode = new QLineEdit;
+        shareCode = new CrispLineEdit({}, theme.foreground, theme.subtle);
         shareCode->setAccessibleName(QStringLiteral("Receiving device pair code"));
         shareCode->setPlaceholderText(QStringLiteral("Six-digit pair code"));
         shareCode->setMaxLength(6);

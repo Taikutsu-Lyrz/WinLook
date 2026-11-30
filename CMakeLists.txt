@@ -51,6 +51,7 @@ qt_add_executable(WinLook WIN32
     src/startup.h
     src/control_center.cpp
     src/control_center.h
+    src/crisp_text.h
     src/desktop_lyrics.cpp
     src/desktop_lyrics.h
     src/desktop_lyrics_geometry.cpp

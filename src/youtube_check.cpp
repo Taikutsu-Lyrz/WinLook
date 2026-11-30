@@ -18,7 +18,6 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QDir>
 #include <QImage>
 #include <QPushButton>
@@ -87,6 +86,54 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--drop-overlay-text")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create a temporary overlay profile");
+        qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
+        const QDir helper(LanDropBridge::pluginFolder());
+        const auto engine = app.arguments().value(2);
+        check(!FileConverter::nativeExecutable(engine).isEmpty(), "find the converter for the split overlay");
+        check(QDir().mkpath(helper.path()) && QFile::copy(engine, helper.filePath(QStringLiteral("landrop-desktop.exe"))),
+            "mark the helper as installed in the temporary profile");
+        QSettings settings(directory.filePath(QStringLiteral("overlay.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/FileDropMode"), 1);
+        settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
+        settings.setValue(QStringLiteral("Plugins/file-converter/WinLookConverterExecutable"), engine);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter panel(settings);
+        panel.show();
+        app.processEvents();
+
+        QMimeData mime;
+        mime.setUrls({QUrl::fromLocalFile(engine)});
+        const QPoint position(panel.width() / 2 - 10, 27);
+        QDragEnterEvent enter(position, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&panel, &enter);
+        auto *overlay = panel.findChild<QWidget *>(QStringLiteral("FileDropOverlay"));
+        check(enter.isAccepted() && overlay && overlay->isVisible(), "show the split overlay during a drag");
+
+        const auto image = overlay->grab().toImage();
+        check(qAbs(image.devicePixelRatio() - qEnvironmentVariable("QT_SCALE_FACTOR").toDouble()) < 0.01,
+            "render the overlay at the requested display scale");
+        for (const int center : {image.width() / 4, 3 * image.width() / 4}) {
+            int light = 0;
+            int dark = 0;
+            for (int y = image.height() * 3 / 10; y < image.height() * 7 / 10; ++y) {
+                for (int x = center - image.width() / 6; x < center + image.width() / 6; ++x) {
+                    const auto pixel = image.pixelColor(x, y);
+                    const int brightest = std::max({pixel.red(), pixel.green(), pixel.blue()});
+                    const int darkest = std::min({pixel.red(), pixel.green(), pixel.blue()});
+                    check(brightest - darkest <= 5, "draw drag labels without colored subpixel fringes");
+                    light += darkest > 180;
+                    dark += brightest < 100;
+                }
+            }
+            check(light > 20 && dark > 20, "draw a legible label on each side of the overlay");
+        }
+        std::puts("Split file-drop text passed.");
+        return 0;
+    }
     const bool cancelReleaseDownload = app.arguments().value(1) == QStringLiteral("--verify-release-cancel");
     if (cancelReleaseDownload || app.arguments().value(1) == QStringLiteral("--verify-release-upgrade")) {
         const auto version = app.arguments().value(2);
@@ -1478,6 +1525,8 @@ int main(int argc, char **argv)
         const QRect area = screen->availableGeometry().adjusted(16, 16, -16, -16);
         const auto choose = [](QDialog *dialog, const QString &option) {
             for (auto *button : dialog->findChildren<QToolButton *>()) {
+                if (!button->menu())
+                    continue;
                 for (auto *action : button->menu()->actions()) {
                     if (action->text() == option) {
                         action->trigger();
@@ -1498,7 +1547,16 @@ int main(int argc, char **argv)
         choose(preview, QStringLiteral("140%"));
         check(preview->findChild<QLabel *>()->font().pixelSize() > initialFont, "scale increases preview text");
         check(preview->geometry().bottomRight() == area.bottomRight(), "scaling keeps the selected snap edge");
-        preview->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+        const auto clickPreviewButton = [&](QWidget *dialog, const QString &name) {
+            for (auto *button : dialog->findChildren<QAbstractButton *>()) {
+                if (button->text() == name) {
+                    button->click();
+                    return;
+                }
+            }
+            check(false, qPrintable(name));
+        };
+        clickPreviewButton(preview, QStringLiteral("Save"));
         wait(50);
         const auto saved = lyrics.fixedPlacement(*screen);
         check(lyrics.customSize(*screen) == 140 && saved.bounds.width() > original.width() &&
@@ -1515,7 +1573,7 @@ int main(int argc, char **argv)
         check((preview->geometry().center() - area.center()).manhattanLength() <= 2,
               "snap to center also works at a smaller size");
         check(preview->findChild<QLabel *>()->font().pixelSize() < initialFont, "scale decreases preview text");
-        preview->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+        clickPreviewButton(preview, QStringLiteral("Cancel"));
         wait(50);
         check(reopened.fixedPlacement(*screen).bounds == saved.bounds, "cancel leaves saved settings intact");
 
