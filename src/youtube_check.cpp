@@ -1453,6 +1453,7 @@ int main(int argc, char **argv)
               "remove progress and cancel once setup starts");
         panel.toggle();
         wait(380);
+        panel.showUpdateStatus({});
         check(button(QStringLiteral("All settings")), "full settings button present");
         button(QStringLiteral("All settings"))->click();
         wait(440);
@@ -1478,7 +1479,60 @@ int main(int argc, char **argv)
         install.setVisible(false);
         check(!button(QStringLiteral("Install update")), "settings hide install when the update is cleared");
         if (updateActionsOnly) {
-            std::puts("Compact and settings update actions passed.");
+            ReleaseUpdate release;
+            release.version = QStringLiteral("0.3");
+            release.notes = QStringLiteral("### What’s new\n\nImproved playback controls.");
+            install.setVisible(true);
+            panel.setAvailableUpdate(release);
+            panel.showUpdateStatus(QStringLiteral("Update found · WinLook 0.3"), false, true);
+            wait(60);
+            check(label(QStringLiteral("What’s new\nImproved playback controls.")) &&
+                  button(QStringLiteral("Install update")) && !button(checkNow.text()),
+                  "show the changelog and install action in expanded settings instead of update preferences");
+            button(QStringLiteral("Install update"))->click();
+            check(installClicks == 3, "install from the expanded release card");
+            panel.showUpdateStatus(QStringLiteral("Downloading WinLook 0.3…"), true);
+            cancel.setVisible(true);
+            panel.setUpdateDownloadProgress(60);
+            check(button(QStringLiteral("Cancel download")) && !button(QStringLiteral("Install update")),
+                  "switch the expanded release card to download controls");
+            cancel.setVisible(false);
+            install.setVisible(false);
+            panel.setAvailableUpdate({});
+            panel.showUpdateStatus({});
+            check(button(checkNow.text()) && !button(QStringLiteral("Cancel download")),
+                  "restore the update preferences when the release card clears");
+            panel.toggle();
+            wait(420);
+            panel.toggle();
+            wait(420);
+            install.setVisible(true);
+            panel.setAvailableUpdate(release);
+            check(panel.isExpanded() && label(QStringLiteral("Update found · WinLook 0.3")) &&
+                  button(QStringLiteral("Install update")), "show an arriving update in the open control center");
+            install.setVisible(false);
+            panel.setAvailableUpdate({});
+            panel.toggle();
+            wait(420);
+            panel.showUpdatedWelcome(release);
+            wait(275);
+            auto *continueButton = button(QStringLiteral("Continue"));
+            check(label(QStringLiteral("Welcome to WinLook 0.3")) && continueButton,
+                  "click-to-open users get a welcome pill with Continue");
+            continueButton->click();
+            wait(420);
+            check(label(QStringLiteral("What’s new\nImproved playback controls.")) &&
+                  button(QStringLiteral("Done")), "Continue opens the changelog in the expanded control center");
+            button(QStringLiteral("Done"))->click();
+            check(!label(QStringLiteral("Welcome to WinLook 0.3")), "Done dismisses the post-update changelog");
+            panel.toggle();
+            wait(400);
+            settings.setValue(QStringLiteral("Island/OpenOnHover"), true);
+            panel.showUpdatedWelcome(release);
+            wait(260);
+            check(label(QStringLiteral("Hover to see what’s new")) && !button(QStringLiteral("Continue")),
+                  "hover-to-open users get the hover hint");
+            std::puts("Compact and expanded update actions and post-update welcome passed.");
             return 0;
         }
         QList<QWidget *> stacks;

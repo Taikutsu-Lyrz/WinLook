@@ -6,6 +6,7 @@
 #include <QString>
 #include <QTimer>
 #include <QUrl>
+#include <functional>
 
 class QSettings;
 
@@ -15,6 +16,7 @@ struct ReleaseUpdate {
     QUrl installer;
     QByteArray sha256;
     qint64 bytes = 0;
+    QString notes;
 };
 
 enum class UpdateCheckResult { Unavailable, Current, Available };
@@ -29,12 +31,14 @@ public:
     bool startupCheckEnabled() const;
     void setStartupCheckEnabled(bool enabled);
     void check(bool userInitiated);
+    void loadInstalledNotes(const QString &version, std::function<void(QString)> received);
 
 signals:
     void resultReady(UpdateCheckResult result, const ReleaseUpdate &release, bool userInitiated);
 
 private:
     void checkAutomatically();
+    void fetchRelease(const QUrl &endpoint, std::function<void(QByteArray)> received);
     void report(UpdateCheckResult result, const ReleaseUpdate &release = {});
 
     QSettings &settings;

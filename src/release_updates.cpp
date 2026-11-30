@@ -46,6 +46,7 @@ std::pair<UpdateCheckResult, ReleaseUpdate> inspectRelease(const QByteArray &jso
 
     ReleaseUpdate update;
     update.version = version.toString();
+    update.notes = release.value(QStringLiteral("body")).toString().left(12000);
     const auto expectedName = QStringLiteral("WinLook_%1_x64-setup.exe").arg(update.version);
     for (const auto &value : release.value(QStringLiteral("assets")).toArray()) {
         const auto asset = value.toObject();
@@ -127,6 +128,32 @@ void ReleaseUpdates::check(bool userInitiated)
 
     requestPending = true;
     const auto endpoint = QUrl(QStringLiteral("https://api.github.com/repos/%1/releases/latest").arg(repository));
+    fetchRelease(endpoint, [this](QByteArray payload) {
+        requestPending = false;
+        if (automaticChecksEnabled()) {
+            settings.setValue(lastCheckSetting, QDateTime::currentMSecsSinceEpoch());
+            nextCheck.start(checkInterval);
+        }
+        const auto [result, release] = inspectRelease(payload, QCoreApplication::applicationVersion(), repository);
+        report(result, release);
+    });
+}
+
+void ReleaseUpdates::loadInstalledNotes(const QString &version, std::function<void(QString)> received)
+{
+    if (!configured() || stableVersion(version).isNull())
+        return;
+    const auto endpoint = QUrl(QStringLiteral("https://api.github.com/repos/%1/releases/tags/v%2").arg(repository, version));
+    fetchRelease(endpoint, [version, received = std::move(received)](const QByteArray &payload) {
+        const auto release = QJsonDocument::fromJson(payload).object();
+        if (release.value(QStringLiteral("tag_name")).toString() == QStringLiteral("v") + version &&
+            !release.value(QStringLiteral("draft")).toBool(true) && !release.value(QStringLiteral("prerelease")).toBool(true))
+            received(release.value(QStringLiteral("body")).toString().left(12000));
+    });
+}
+
+void ReleaseUpdates::fetchRelease(const QUrl &endpoint, std::function<void(QByteArray)> received)
+{
     QNetworkRequest request(endpoint);
     request.setRawHeader("Accept", "application/vnd.github+json");
     request.setRawHeader("X-GitHub-Api-Version", "2026-03-10");
@@ -147,25 +174,16 @@ void ReleaseUpdates::check(bool userInitiated)
         if (payload->size() > maxResponseBytes)
             reply->abort();
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, endpoint, payload, read] {
-        requestPending = false;
+    connect(reply, &QNetworkReply::finished, this,
+            [reply, endpoint, payload, read, received = std::move(received)] {
         reply->deleteLater();
-        if (automaticChecksEnabled()) {
-            settings.setValue(lastCheckSetting, QDateTime::currentMSecsSinceEpoch());
-            nextCheck.start(checkInterval);
-        }
         if (reply->error() != QNetworkReply::NoError || reply->url() != endpoint ||
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) {
-            report(UpdateCheckResult::Unavailable);
+            received({});
             return;
         }
         read();
-        if (payload->size() > maxResponseBytes) {
-            report(UpdateCheckResult::Unavailable);
-            return;
-        }
-        const auto [result, release] = inspectRelease(*payload, QCoreApplication::applicationVersion(), repository);
-        report(result, release);
+        received(payload->size() <= maxResponseBytes ? *payload : QByteArray());
     });
 }
 

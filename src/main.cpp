@@ -23,6 +23,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QVersionNumber>
 #include <functional>
 #include <string_view>
 #include <utility>
@@ -67,6 +68,13 @@ int main(int argc, char *argv[])
     app.setWindowIcon(QIcon(QStringLiteral(":/assets/WinLook.ico")));
     QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
     QSettings settings;
+    const auto currentVersion = app.applicationVersion();
+    const auto versionKey = QStringLiteral("Updates/LastRunVersion");
+    const auto previousVersion = QVersionNumber::fromString(settings.value(versionKey).toString());
+    const bool upgraded = argument == "--updated" ||
+        (!previousVersion.isNull() && previousVersion.normalized() < QVersionNumber::fromString(currentVersion).normalized());
+    const auto pendingVersionKey = QStringLiteral("Updates/DownloadedVersion");
+    const auto pendingNotesKey = QStringLiteral("Updates/DownloadedNotes");
     BrowserBridge browser(settings);
     DesktopLyrics desktopLyrics(settings);
     ControlCenter island(settings);
@@ -172,6 +180,11 @@ int main(int argc, char *argv[])
             tray.showMessage(QStringLiteral("WinLook"), QStringLiteral("Couldn’t open the GitHub release page."));
     });
     auto *installUpdate = updateMenu->addAction(QStringLiteral("Download and install update…"), &updateInstaller, [&] {
+        if (!updateInstaller.canInstall(latestRelease, unsignedInstallers->isChecked()))
+            return;
+        settings.setValue(pendingVersionKey, latestRelease.version);
+        settings.setValue(pendingNotesKey, latestRelease.notes);
+        settings.sync();
         updateInstaller.install(latestRelease, unsignedInstallers->isChecked());
     });
     auto *cancelUpdate = updateMenu->addAction(QStringLiteral("Cancel update download"), &updateInstaller,
@@ -202,15 +215,18 @@ int main(int argc, char *argv[])
             openRelease->setVisible(true);
             syncInstallAction();
             const auto title = QStringLiteral("Update found · WinLook %1").arg(release.version);
+            island.setAvailableUpdate(release);
             if (!installing)
                 island.showUpdateStatus(title, false, true);
-            tray.showMessage(title, QStringLiteral("Use Install update in WinLook’s Updates settings."));
+            if (!island.isExpanded())
+                tray.showMessage(title, QStringLiteral("Open WinLook to view release notes and install the update."));
         } else if (userInitiated) {
             const auto message = result == UpdateCheckResult::Current ? QStringLiteral("You’re up to date.")
                 : updates.configured() ? QStringLiteral("Couldn’t check GitHub for a WinLook release.")
                                        : QStringLiteral("This build has no GitHub release feed configured.");
             if (result == UpdateCheckResult::Current) {
                 latestRelease = {};
+                island.setAvailableUpdate(latestRelease);
                 openRelease->setVisible(false);
                 syncInstallAction();
             }
@@ -451,7 +467,27 @@ int main(int argc, char *argv[])
     });
     tray.show();
     island.show();
-    island.showStartupGreeting();
+    if (upgraded) {
+        ReleaseUpdate installed;
+        installed.version = currentVersion;
+        if (settings.value(pendingVersionKey).toString() == currentVersion)
+            installed.notes = settings.value(pendingNotesKey).toString();
+        const auto repository = QStringLiteral(WINLOOK_UPDATE_REPOSITORY);
+        if (!repository.isEmpty())
+            installed.page = QUrl(QStringLiteral("https://github.com/%1/releases/tag/v%2").arg(repository, currentVersion));
+        island.showUpdatedWelcome(installed);
+        if (installed.notes.isEmpty())
+            updates.loadInstalledNotes(currentVersion, [&island, currentVersion](const QString &notes) {
+                island.setInstalledReleaseNotes(currentVersion, notes);
+            });
+    } else {
+        island.showStartupGreeting();
+    }
+    if (settings.value(pendingVersionKey).toString() == currentVersion) {
+        settings.remove(pendingVersionKey);
+        settings.remove(pendingNotesKey);
+    }
+    settings.setValue(versionKey, currentVersion);
     alerts.start();
     refreshAlerts();
 

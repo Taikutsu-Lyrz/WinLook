@@ -36,7 +36,7 @@ Name: "{autoprograms}\WinLook"; Filename: "{app}\WinLook.exe"; WorkingDir: "{app
 Name: "{userstartup}\WinLook"; Filename: "{app}\WinLook.exe"; Parameters: "--sign-in"; WorkingDir: "{app}"; Check: ShouldInstallStartupShortcut; Flags: uninsneveruninstall
 
 [Run]
-Filename: "{app}\WinLook.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: IsWinLookUpdate
+Filename: "{app}\WinLook.exe"; Parameters: "--updated"; Flags: nowait skipifnotsilent runasoriginaluser; Check: IsWinLookUpdate
 Filename: "{app}\WinLook.exe"; Description: "Open WinLook"; Flags: nowait postinstall skipifsilent
 
 [Code]

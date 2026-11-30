@@ -8,6 +8,7 @@
 #include <memory>
 
 class QSettings;
+struct ReleaseUpdate;
 class QAction;
 class QShowEvent;
 class QHideEvent;
@@ -59,6 +60,9 @@ public:
     void showStartupGreeting();
     void prepareForUpdate(std::function<void(QString)> done);
     void setUpdateDownloadProgress(int percent);
+    void setAvailableUpdate(const ReleaseUpdate &release);
+    void showUpdatedWelcome(const ReleaseUpdate &release);
+    void setInstalledReleaseNotes(const QString &version, const QString &notes);
     void showUpdateStatus(const QString &message, bool inProgress = false, bool offerInstall = false);
     void updateAlerts(const SystemStatus &sample);
 signals:

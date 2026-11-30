@@ -23,6 +23,8 @@
 #include <QDialog>
 #include <QDir>
 #include <QDesktopServices>
+#include <QTextDocument>
+#include "release_updates.h"
 #include <QDrag>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
@@ -2770,6 +2772,19 @@ struct ControlCenter::State {
     QString transientStatus;
     QString updateStatus;
     bool updateOffered = false;
+    bool updateInProgress = false;
+    ReleaseUpdate offeredRelease, installedRelease;
+    struct UpdateCard {
+        QWidget *root = nullptr;
+        QLabel *title = nullptr;
+        QLabel *notes = nullptr;
+        QProgressBar *progress = nullptr;
+        QToolButton *install = nullptr, *cancel = nullptr, *details = nullptr, *done = nullptr;
+        QWidget *approval = nullptr;
+    };
+    UpdateCard panelUpdate, settingsUpdate;
+    QWidget *updatePreferences = nullptr;
+    QString offeredNotes, installedNotes;
     int updateDownloadPercent = -1;
     QQueue<QString> queuedStatuses;
     QSize compactSize = idlePill;
@@ -3687,12 +3702,20 @@ struct ControlCenter::State {
         pill.miniInstallUpdate = actionButton(QStringLiteral("Install update"), true);
         pill.miniInstallUpdate->hide();
         layout->addWidget(pill.miniInstallUpdate);
-        QObject::connect(pill.miniInstallUpdate, &QAbstractButton::clicked, window, [this] {
+        QObject::connect(pill.miniInstallUpdate, &QAbstractButton::clicked, window, [this, targetScreen = QPointer<QScreen>(screen)] {
             openDelay.stop();
             for (auto *mirror : std::as_const(monitorPills))
                 mirror->stopHoverOpen();
-            if (installUpdate && installUpdate->isVisible() && installUpdate->isEnabled())
+            if (pillShowsUpdatedWelcome()) {
+                if (targetScreen)
+                    activatePillDisplay(targetScreen);
+                clickOpened = true;
+                changeView(View::Panel);
+                if (dismissOnOutsideClick() && !window->isActiveWindow())
+                    window->activateWindow();
+            } else if (installUpdate && installUpdate->isVisible() && installUpdate->isEnabled()) {
                 installUpdate->trigger();
+            }
         });
         pill.miniCancelUpdate = actionButton(QStringLiteral("Cancel"));
         pill.miniCancelUpdate->setAccessibleName(QStringLiteral("Cancel update download"));
@@ -5385,6 +5408,114 @@ struct ControlCenter::State {
         return widget;
     }
 
+    bool pillShowsUpdatedWelcome() const
+    {
+        return !installedRelease.version.isEmpty() && updateStatus.isEmpty() &&
+            offeredRelease.version.isEmpty() && activeTransfer.isEmpty() && incomingOffer.isEmpty();
+    }
+
+    QString updatedWelcomeTitle() const
+    {
+        return QStringLiteral("Welcome to WinLook %1").arg(installedRelease.version);
+    }
+
+    void buildUpdateCard(QVBoxLayout *parent, UpdateCard &card)
+    {
+        auto *surface = new Surface(theme.dark ? QColor("#272729") : theme.card, 20);
+        card.root = surface;
+        auto *layout = column(surface, QMargins(18, 14, 16, 14), 10);
+        card.title = textLabel({}, 16, theme.foreground, QFont::Bold);
+        layout->addWidget(card.title);
+        auto *actions = row(nullptr, 8);
+        card.install = actionButton(QStringLiteral("Install update"), true);
+        card.cancel = actionButton(QStringLiteral("Cancel download"));
+        card.details = actionButton(QStringLiteral("Full release notes"));
+        card.done = actionButton(QStringLiteral("Done"), true);
+        for (auto *button : {card.install, card.cancel, card.done, card.details})
+            actions->addWidget(button);
+        actions->addStretch();
+        QObject::connect(card.install, &QToolButton::clicked, window, [this] {
+            if (installUpdate && installUpdate->isVisible() && installUpdate->isEnabled())
+                installUpdate->trigger();
+        });
+        QObject::connect(card.cancel, &QToolButton::clicked, window, [this] {
+            if (cancelUpdateDownload && cancelUpdateDownload->isVisible())
+                cancelUpdateDownload->trigger();
+        });
+        QObject::connect(card.details, &QToolButton::clicked, window, [this] {
+            const auto &release = offeredRelease.version.isEmpty() ? installedRelease : offeredRelease;
+            if (!release.page.isEmpty())
+                QDesktopServices::openUrl(release.page);
+        });
+        QObject::connect(card.done, &QToolButton::clicked, window, [this] {
+            installedRelease = {};
+            installedNotes.clear();
+            refreshUpdateCards();
+            updateCompactStatus();
+            place();
+        });
+        if (unsignedUpdates) {
+            card.approval = settingsToggle(unsignedUpdates->text(), QStringLiteral("Require the GitHub checksum"),
+                {}, QStringLiteral("EnabledSwitch"), unsignedUpdates->isChecked(), [this](bool checked) {
+                    unsignedUpdates->setChecked(checked);
+                    return true;
+                });
+            auto *toggle = card.approval->findChild<QAbstractButton *>();
+            QObject::connect(unsignedUpdates, &QAction::toggled, toggle, &QAbstractButton::setChecked);
+            layout->addWidget(card.approval);
+        }
+        layout->addLayout(actions);
+        card.progress = new QProgressBar;
+        card.progress->setAccessibleName(QStringLiteral("Update download progress"));
+        card.progress->setFixedHeight(16);
+        card.progress->setStyleSheet(QStringLiteral(
+            "QProgressBar { border: 0; border-radius: 8px; background: %1; color: %2; text-align: center; }"
+            "QProgressBar::chunk { border-radius: 8px; background: %3; }")
+            .arg(theme.quick.name(), theme.foreground.name(), theme.hover.name()));
+        card.progress->setFont(uiFont(11, QFont::Bold));
+        layout->addWidget(card.progress);
+        card.notes = textLabel({}, 12, theme.subtle);
+        card.notes->setWordWrap(true);
+        layout->addWidget(card.notes);
+        parent->addWidget(surface);
+        refreshUpdateCards();
+    }
+
+    void refreshUpdateCards()
+    {
+        const bool offered = !offeredRelease.version.isEmpty();
+        const bool welcomed = !offered && !installedRelease.version.isEmpty();
+        const bool busy = updateInProgress;
+        if (updatePreferences)
+            updatePreferences->setVisible(!offered && !welcomed && !busy);
+        for (const auto &card : {panelUpdate, settingsUpdate}) {
+            if (!card.root)
+                continue;
+            card.root->setVisible(offered || welcomed || busy);
+            card.title->setText(busy ? updateStatus : offered
+                ? QStringLiteral("Update found · WinLook %1").arg(offeredRelease.version) : updatedWelcomeTitle());
+            card.install->setVisible(offered && !busy && installUpdate && installUpdate->isVisible());
+            card.install->setEnabled(installUpdate && installUpdate->isEnabled());
+            card.install->setToolTip(installUpdate ? installUpdate->toolTip() : QString());
+            if (card.approval)
+                card.approval->setVisible(offered && !busy && installUpdate && !installUpdate->isEnabled() &&
+                                          unsignedUpdates && !unsignedUpdates->isChecked());
+            card.cancel->setVisible(busy && cancelUpdateDownload && cancelUpdateDownload->isVisible());
+            card.done->setVisible(welcomed && !busy);
+            const auto &release = offered ? offeredRelease : installedRelease;
+            card.details->setVisible(!busy && !release.page.isEmpty());
+            const auto &notes = offered ? offeredNotes : installedNotes;
+            const auto body = notes.isEmpty() && welcomed
+                ? QStringLiteral("Open the full release notes to see what’s new.") : notes;
+            card.notes->setVisible(!busy && !body.isEmpty());
+            if (card.notes->text() != body)
+                card.notes->setText(body);
+            card.progress->setVisible(busy && updateDownloadPercent >= 0);
+            if (updateDownloadPercent >= 0)
+                card.progress->setValue(updateDownloadPercent);
+        }
+    }
+
     void buildPanel()
     {
         panel = scroller();
@@ -5395,6 +5526,7 @@ struct ControlCenter::State {
         transferCard = new TransferCard(theme);
         QObject::connect(transferCard->cancel, &QAbstractButton::clicked, window, [this] { cancelActiveTransfer(); });
         layout->addWidget(transferCard);
+        buildUpdateCard(layout, panelUpdate);
         auto *columns = row(moduleArea, panelGutter);
         for (int index = 0; index < maxPanelColumns; ++index) {
             auto *moduleColumn = new QWidget(moduleArea);
@@ -6001,6 +6133,8 @@ struct ControlCenter::State {
 
         if (checkUpdates) {
             auto *group = settingsGroup(&cards, QStringLiteral("Updates"), {});
+            updatePreferences = group->parentWidget();
+            refreshUpdateCards();
             const auto addToggle = [this, group](QAction *action, const QString &detail) {
                 auto *line = settingsToggle(action->text(), detail, {}, QStringLiteral("EnabledSwitch"),
                                             action->isChecked(), [action](bool checked) {
@@ -7197,6 +7331,8 @@ struct ControlCenter::State {
 
     void buildSettings()
     {
+        settingsUpdate = {};
+        updatePreferences = nullptr;
         pluginDownloadLabel.clear();
         pluginProgressBar.clear();
         pluginStatusLabel.clear();
@@ -7221,6 +7357,7 @@ struct ControlCenter::State {
             buildPluginDetails(layout);
         } else {
             layout->addWidget(heading(true));
+            buildUpdateCard(layout, settingsUpdate);
             addFullSettingsCards(cards);
         }
         settingsVisualColumns = settingsPageColumns();
@@ -7576,10 +7713,12 @@ struct ControlCenter::State {
         const auto receiptTitle = QStringLiteral("Transfer completed");
         const bool updateAlert = !hasIncoming && !hasTransfer && !updateStatus.isEmpty();
         const bool offerInstall = updateAlert && updateOffered && installUpdate && installUpdate->isVisible();
+        const bool updatedWelcome = pillShowsUpdatedWelcome();
+        const bool continueWelcome = updatedWelcome && !hoverEnabled();
         const bool updating = updateAlert && updateDownloadPercent >= 0;
         const bool offerCancelUpdate = updating && cancelUpdateDownload && cancelUpdateDownload->isVisible();
         const bool wakeGreeting = wakeDuration.isActive() && welcomeUnobstructed();
-        const bool alert = updateAlert || receipt || (!transientStatus.isEmpty() && !hasTransfer);
+        const bool alert = updateAlert || updatedWelcome || receipt || (!transientStatus.isEmpty() && !hasTransfer);
         const bool transfer = hasTransfer;
         const bool canCancel = transfer && canCancelActiveTransfer();
         const bool focus = !welcome && focusClock.isValid();
@@ -7631,6 +7770,9 @@ struct ControlCenter::State {
         } else if (receipt) {
             headline = receiptTitle;
             detail = QStringLiteral("Open file location");
+        } else if (updatedWelcome) {
+            headline = updatedWelcomeTitle();
+            detail = hoverEnabled() ? QStringLiteral("Hover to see what’s new") : QString();
         } else if (alert) {
             headline = updateAlert ? updateStatus : transientStatus;
             if (updating)
@@ -7666,7 +7808,7 @@ struct ControlCenter::State {
         }
         if (panelStatus) {
             const auto greeting = wakeName.isEmpty() ? wakeTitle : QStringLiteral("%1, %2").arg(wakeTitle, wakeName);
-            fitText(panelStatus, updateAlert ? updateStatus : wakeGreeting ? greeting : receipt ? receiptTitle : transientStatus.isEmpty()
+            fitText(panelStatus, updateAlert && !updateOffered && !updateInProgress ? updateStatus : wakeGreeting ? greeting : receipt ? receiptTitle : transientStatus.isEmpty()
                 ? QStringLiteral("A little more in control.") : transientStatus, 310);
         }
         if (settingsStatus)
@@ -7677,7 +7819,7 @@ struct ControlCenter::State {
         if (settingsReceipt)
             settingsReceipt->setVisible(receipt);
         const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
-            - (canCancel ? 70 : 0) - (offerInstall ? primaryPill.miniInstallUpdate->sizeHint().width() + 10 : 0)
+            - (canCancel ? 70 : 0) - (offerInstall || continueWelcome ? 122 : 0)
             - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
         forEachPill([&](PillWidgets &pill) {
             pill.compact->setAccessibleName(receipt ? QStringLiteral("Transfer completed. Open file location")
@@ -7709,10 +7851,13 @@ struct ControlCenter::State {
             pill.miniCancelUpdate->setVisible(offerCancelUpdate);
             if (offerCancelUpdate)
                 pill.miniCancelUpdate->setEnabled(cancelUpdateDownload->isEnabled());
-            pill.miniInstallUpdate->setVisible(offerInstall);
-            if (offerInstall) {
-                pill.miniInstallUpdate->setEnabled(installUpdate->isEnabled());
-                pill.miniInstallUpdate->setToolTip(installUpdate->toolTip());
+            const auto actionText = continueWelcome ? QStringLiteral("Continue") : QStringLiteral("Install update");
+            if (pill.miniInstallUpdate->text() != actionText)
+                pill.miniInstallUpdate->setText(actionText);
+            pill.miniInstallUpdate->setVisible(offerInstall || continueWelcome);
+            if (offerInstall || continueWelcome) {
+                pill.miniInstallUpdate->setEnabled(continueWelcome || installUpdate->isEnabled());
+                pill.miniInstallUpdate->setToolTip(continueWelcome ? QStringLiteral("See what’s new") : installUpdate->toolTip());
             }
             pill.miniCancelTransfer->setVisible(canCancel);
             pill.miniCancelTransfer->setEnabled(!canCancel || cancelingTransfer !=
@@ -8042,6 +8187,8 @@ struct ControlCenter::State {
             }
         }
         preferences = nullptr;
+        settingsUpdate = {};
+        updatePreferences = nullptr;
         settingsFooter = nullptr;
         settingsStatus = nullptr;
         settingsReceipt = nullptr;
@@ -8060,6 +8207,7 @@ struct ControlCenter::State {
         moduleArea = nullptr;
         packedPanelColumns = packingCapacity = 0;
         transferCard = nullptr;
+        panelUpdate = {};
         volume = {};
         focusButton = outputButton = weatherCity = nullptr;
         focusSlider = nullptr;
@@ -8875,7 +9023,10 @@ void ControlCenter::attachUpdateActions(QAction *automatic, QAction *startup, QA
     state->cancelUpdateDownload = cancelDownload;
     for (auto *action : {install, cancelDownload})
         if (action)
-            connect(action, &QAction::changed, this, [this] { state->updateCompactStatus(); });
+            connect(action, &QAction::changed, this, [this] {
+                state->refreshUpdateCards();
+                state->updateCompactStatus();
+            });
 }
 
 void ControlCenter::prepareForUpdate(std::function<void(QString)> done)
@@ -8893,9 +9044,55 @@ void ControlCenter::prepareForUpdate(std::function<void(QString)> done)
     });
 }
 
+namespace {
+QString releaseNotesText(const QString &markdown)
+{
+    QTextDocument notes;
+    notes.setMarkdown(markdown);
+    const auto text = notes.toPlainText().trimmed();
+    return text.size() > 2400 ? text.left(2400) + QStringLiteral("…") : text;
+}
+}
+
+void ControlCenter::setAvailableUpdate(const ReleaseUpdate &release)
+{
+    const bool newOffer = !release.version.isEmpty() && state->offeredRelease.version != release.version;
+    state->offeredRelease = release;
+    state->offeredNotes = releaseNotesText(release.notes);
+    state->refreshUpdateCards();
+    if (isExpanded()) {
+        state->place();
+        if (newOffer && state->view == View::Panel)
+            state->panel->verticalScrollBar()->setValue(0);
+        if (newOffer && state->view == View::Settings && state->settingsUpdate.root)
+            state->preferences->verticalScrollBar()->setValue(0);
+    }
+}
+
+void ControlCenter::showUpdatedWelcome(const ReleaseUpdate &release)
+{
+    state->installedRelease = release;
+    state->installedNotes = releaseNotesText(release.notes);
+    state->refreshUpdateCards();
+    state->updateCompactStatus();
+    if (isExpanded())
+        state->place();
+}
+
+void ControlCenter::setInstalledReleaseNotes(const QString &version, const QString &notes)
+{
+    if (state->installedRelease.version != version)
+        return;
+    state->installedNotes = releaseNotesText(notes);
+    state->refreshUpdateCards();
+    if (isExpanded())
+        state->place();
+}
+
 void ControlCenter::setUpdateDownloadProgress(int percent)
 {
     state->updateDownloadPercent = qBound(0, percent, 100);
+    state->refreshUpdateCards();
     state->updateCompactStatus();
 }
 
@@ -8905,7 +9102,11 @@ void ControlCenter::showUpdateStatus(const QString &message, bool inProgress, bo
     state->updateStatus = message;
     state->updateDownloadPercent = -1;
     state->updateOffered = offerInstall;
+    state->updateInProgress = inProgress;
+    state->refreshUpdateCards();
     state->updateCompactStatus();
+    if (isExpanded())
+        state->place();
     if (!message.isEmpty() && !inProgress)
         state->updateStatusTimer.start(offerInstall ? 10000 : 4100);
 }
