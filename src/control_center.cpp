@@ -2941,6 +2941,7 @@ struct ControlCenter::State {
     bool focusRequiresStart = false;
     QElapsedTimer focusClock;
     bool hoverOpened = false;
+    bool resizingBackingWindow = false;
     bool clickOpened = false;
     bool haveSourceRequest = false;
 
@@ -3153,21 +3154,28 @@ struct ControlCenter::State {
         };
         QObject::connect(&focusTimer, &QTimer::timeout, window, [this] { advanceFocus(); });
         QObject::connect(&openDelay, &QTimer::timeout, window, [this] {
-            if (window->underMouse() && view == View::Compact && incomingOffer.isEmpty() &&
-                !fileDragEntered && shouldOpenOnHover()) {
-                if (primaryPill.protectingCompactAction())
-                    openDelay.start();
-                else
-                    changeView(View::Panel, true);
+            if (!window->underMouse() || view != View::Compact || !incomingOffer.isEmpty() ||
+                fileDragEntered || !shouldOpenOnHover())
+                return;
+            if (!pointerInShell() || reveal.state() == QAbstractAnimation::Running ||
+                primaryPill.protectingCompactAction()) {
+                openDelay.start();
+                return;
             }
+            changeView(View::Panel, true);
         });
         QObject::connect(&closeDelay, &QTimer::timeout, window, [this] {
-            if (!window->underMouse() && !selector && view == View::Panel && hoverOpened
-                && panel && !QApplication::activeModalWidget() && !volume.slider->isSliderDown()
-                && !focusSlider->isSliderDown()
-                && std::none_of(brightnessRows.cbegin(), brightnessRows.cend(),
-                                [](const LevelRow &level) { return level.slider->isSliderDown(); }))
-                changeView(View::Compact);
+            if (!window->isVisible() || view != View::Panel || !hoverOpened)
+                return;
+            if (reveal.state() == QAbstractAnimation::Running || pointerInShell() ||
+                selector || QApplication::activePopupWidget() || QApplication::activeModalWidget() ||
+                (volume.slider && volume.slider->isSliderDown()) || (focusSlider && focusSlider->isSliderDown()) ||
+                std::any_of(brightnessRows.cbegin(), brightnessRows.cend(),
+                            [](const LevelRow &level) { return level.slider->isSliderDown(); })) {
+                closeDelay.start();
+                return;
+            }
+            changeView(View::Compact);
         });
         dropHighlight.setStartValue(0.0);
         dropHighlight.setEndValue(0.0);
@@ -3454,6 +3462,11 @@ struct ControlCenter::State {
     {
         return incomingOffer.isEmpty() && activeTransfer.isEmpty() && transferReceiptFolder.isEmpty() &&
             transientStatus.isEmpty() && updateStatus.isEmpty();
+    }
+
+    bool pointerInShell() const
+    {
+        return paintedShell().contains(window->mapFromGlobal(QCursor::pos()));
     }
 
     bool shouldOpenOnHover() const
@@ -8393,8 +8406,13 @@ struct ControlCenter::State {
             size.setHeight(qMin(1100, qMax(160, available.height() - 12)));
         }
         size = size.boundedTo(available.size());
-        window->setGeometry(available.center().x() - size.width() / 2 + 1,
-                            available.top() + 12 - padding, size.width(), size.height());
+        const QRect bounds(available.left() + (available.width() - size.width()) / 2,
+                           available.top() + 12 - padding, size.width(), size.height());
+        if (window->geometry() == bounds)
+            return;
+        resizingBackingWindow = window->width() != size.width();
+        window->setGeometry(bounds);
+        resizingBackingWindow = false;
     }
 
     void place(QScreen *requested = nullptr)
@@ -8614,6 +8632,8 @@ struct ControlCenter::State {
     void showLiveView(View prior, QRectF previousShell, qreal previousOpacity)
     {
         const auto previousOrigin = window->pos();
+        const bool updatesWereEnabled = window->updatesEnabled();
+        window->setUpdatesEnabled(false);
         sizeWindow(true);
         previousShell.translate(previousOrigin - window->pos());
         reveal.stop();
@@ -8650,8 +8670,13 @@ struct ControlCenter::State {
             sizeWindow(false);
         if (!animated && view != View::Convert)
             discardConverter();
-        window->update(revealDamage);
+        window->setUpdatesEnabled(updatesWereEnabled);
         applyPillVisibility();
+        // Flush the correctly centered first frame after changing the backing window geometry.
+        if (window->isVisible() && updatesWereEnabled)
+            window->repaint();
+        if (view == View::Panel && hoverOpened)
+            closeDelay.start();
         syncAudioMeter();
         syncReceiveRefresh();
         if (view != View::Compact) {
@@ -8773,6 +8798,11 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
 {
     if (eventType == QByteArrayLiteral("windows_generic_MSG")) {
         const auto &event = *static_cast<const MSG *>(message);
+        if (event.message == WM_WINDOWPOSCHANGING && state && state->resizingBackingWindow) {
+            // The previous pixels are centered in a different client rectangle.
+            auto *position = reinterpret_cast<WINDOWPOS *>(event.lParam);
+            position->flags |= SWP_NOCOPYBITS;
+        }
         if (event.message == WM_HOTKEY && event.wParam == pillShortcutId) {
             if (!QApplication::activeModalWidget())
                 state->triggerPillShortcut();
@@ -8994,6 +9024,11 @@ void ControlCenter::showStatus(const QString &message)
 void ControlCenter::showWindowsNotificationForTest(WindowsNotification item)
 {
     state->windowsNotifications.received(std::move(item));
+}
+
+QRectF ControlCenter::paintedShellForTest() const
+{
+    return state->paintedShell().translated(pos());
 }
 
 void ControlCenter::setPrimaryFullscreenForTest(bool fullscreen)
@@ -9344,7 +9379,6 @@ void ControlCenter::enterEvent(QEnterEvent *event)
 {
     QWidget::enterEvent(event);
     state->updateIdlePill();
-    state->closeDelay.stop();
     if (state->view == View::Compact) {
         if (!state->panel) {
             QTimer::singleShot(0, this, [this] {

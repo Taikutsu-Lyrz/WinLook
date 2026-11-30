@@ -1532,6 +1532,30 @@ int main(int argc, char **argv)
             wait(260);
             check(label(QStringLiteral("Hover to see what’s new")) && !button(QStringLiteral("Continue")),
                   "hover-to-open users get the hover hint");
+            const auto startShell = panel.paintedShellForTest();
+            const auto cursor = startShell.center().toPoint();
+            QCursor::setPos(cursor);
+            panel.setAttribute(Qt::WA_UnderMouse, true);
+            QEnterEvent enter(panel.mapFromGlobal(cursor), panel.mapFromGlobal(cursor), cursor);
+            QCoreApplication::sendEvent(&panel, &enter);
+            int opened = 0;
+            QObject::connect(&panel, &ControlCenter::panelOpened, &panel, [&] { ++opened; });
+            for (int frame = 0; frame < 20; ++frame) {
+                wait(25);
+                const auto shell = panel.paintedShellForTest();
+                check(qAbs(shell.center().x() - startShell.center().x()) <= 1.0,
+                      "the shell stays centered as the backing window grows");
+            }
+            check(panel.isExpanded() && opened == 1, "hover opens the welcome changelog once");
+            // Resizing the backing window can deliver Leave even when the pointer is still inside.
+            panel.setAttribute(Qt::WA_UnderMouse, false);
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(&panel, &leave);
+            wait(950);
+            check(panel.isExpanded() && opened == 1, "a synthetic leave cannot collapse the hovered changelog");
+            QCursor::setPos(startShell.topLeft().toPoint() - QPoint(10, 8));
+            wait(900);
+            check(!panel.isExpanded(), "moving away collapses the hovered changelog");
             std::puts("Compact and expanded update actions and post-update welcome passed.");
             return 0;
         }
@@ -2162,6 +2186,7 @@ int main(int argc, char **argv)
         auto *introButton = findVisibleButton(welcome, QStringLiteral("Welcome to WinLook. Open quick setup"));
         check(introButton, "welcome pill is accessible as a button");
         const QPoint introCenter = introButton->geometry().center();
+        QCursor::setPos(welcome.mapToGlobal(introCenter));
         welcome.setAttribute(Qt::WA_UnderMouse, true);
         QEnterEvent enter(introCenter, introCenter, welcome.mapToGlobal(introCenter));
         QCoreApplication::sendEvent(&welcome, &enter);
