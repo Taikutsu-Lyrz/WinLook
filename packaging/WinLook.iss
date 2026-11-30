@@ -5,7 +5,7 @@
   #error WebView2Installer must point to the Microsoft WebView2 Evergreen Bootstrapper
 #endif
 #ifndef ReleaseVersion
-  #define ReleaseVersion "0.2.6"
+  #define ReleaseVersion "0.2.7"
 #endif
 
 [Setup]
