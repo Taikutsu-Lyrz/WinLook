@@ -24,6 +24,7 @@
 #include <QPushButton>
 #include <QPointer>
 #include <QProcess>
+#include <QProgressBar>
 #include <QScreen>
 #include <QToolButton>
 #include <QDragEnterEvent>
@@ -86,7 +87,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
-    if (app.arguments().value(1) == QStringLiteral("--verify-release-upgrade")) {
+    const bool cancelReleaseDownload = app.arguments().value(1) == QStringLiteral("--verify-release-cancel");
+    if (cancelReleaseDownload || app.arguments().value(1) == QStringLiteral("--verify-release-upgrade")) {
         const auto version = app.arguments().value(2);
         const auto target = app.arguments().value(3);
         check(!version.isEmpty() && !target.isEmpty(), "supply the installed and expected GitHub release versions");
@@ -100,6 +102,8 @@ int main(int argc, char **argv)
         QEventLoop loop;
         bool reachedInstallerHandoff = false;
         QString finalStatus;
+        int lastPercent = -1;
+        UpdateInstaller *activeInstaller = nullptr;
         UpdateInstaller installer(&app, [&](const QString &message, bool inProgress) {
             if (!inProgress) {
                 finalStatus = message;
@@ -108,7 +112,13 @@ int main(int argc, char **argv)
         }, [&](auto done) {
             reachedInstallerHandoff = true;
             done(QStringLiteral("Stopped before launching setup"));
+        }, [&](int percent) {
+            check(percent >= lastPercent && percent <= 100, "report monotonic update download progress");
+            lastPercent = percent;
+            if (cancelReleaseDownload && percent > 0)
+                activeInstaller->cancelDownload();
         });
+        activeInstaller = &installer;
         QObject::connect(&updates, &ReleaseUpdates::resultReady, &app,
             [&](UpdateCheckResult result, const ReleaseUpdate &release, bool) {
                 check(result == UpdateCheckResult::Available && release.version == target, "find the published upgrade on GitHub");
@@ -119,6 +129,12 @@ int main(int argc, char **argv)
         QTimer::singleShot(285000, &loop, &QEventLoop::quit);
         updates.check(true);
         loop.exec();
+        if (cancelReleaseDownload) {
+            check(lastPercent > 0 && !reachedInstallerHandoff && !installer.downloading() &&
+                  finalStatus == QStringLiteral("Update download canceled"), "cancel a real GitHub download before launching setup");
+            std::puts("Update download progress and cancellation passed.");
+            return 0;
+        }
         check(reachedInstallerHandoff, qPrintable(finalStatus.isEmpty() ? QStringLiteral("The upgrade verification timed out") : finalStatus));
         std::puts("Verified GitHub update discovery, download and unsigned installer integrity without running setup.");
         return 0;
@@ -1237,7 +1253,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (app.arguments().contains(QStringLiteral("--updates-layout"))) {
+    const bool updateActionsOnly = app.arguments().contains(QStringLiteral("--update-actions"));
+    if (updateActionsOnly || app.arguments().contains(QStringLiteral("--updates-layout"))) {
         QTemporaryDir directory;
         QSettings settings(directory.filePath(QStringLiteral("layout.ini")), QSettings::IniFormat);
         settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
@@ -1250,11 +1267,20 @@ int main(int argc, char **argv)
         QAction startup(QStringLiteral("Check at startup"));
         QAction allowUnsigned(QStringLiteral("Allow unsigned installers"));
         QAction checkNow(QStringLiteral("Check for updates"));
+        QAction install(QStringLiteral("Download and install update…"));
+        install.setVisible(false);
+        install.setEnabled(false);
+        QAction cancel(QStringLiteral("Cancel update download"));
+        cancel.setVisible(false);
+        int cancelClicks = 0;
+        QObject::connect(&cancel, &QAction::triggered, &panel, [&] { ++cancelClicks; });
+        int installClicks = 0;
+        QObject::connect(&install, &QAction::triggered, &panel, [&] { ++installClicks; });
         for (auto *action : {&daily, &startup, &allowUnsigned})
             action->setCheckable(true);
         daily.setChecked(true);
         startup.setChecked(true);
-        panel.attachUpdateActions(&daily, &startup, &allowUnsigned, &checkNow);
+        panel.attachUpdateActions(&daily, &startup, &allowUnsigned, &checkNow, &install, &cancel);
         DesktopLyrics lyrics(settings);
         QMenu lyricsMenu;
         lyrics.addMenu(lyricsMenu);
@@ -1284,12 +1310,40 @@ int main(int argc, char **argv)
         auto *pill = button(QStringLiteral("Open control center"));
         check(pill, "compact pill present");
         const auto idle = pill->size();
-        panel.showUpdateStatus(QStringLiteral("Update found · WinLook 0.3"));
+        check(!button(QStringLiteral("Install update")), "hide install before an update is found");
+        install.setVisible(true);
+        panel.showUpdateStatus(QStringLiteral("Update found · WinLook 0.3"), false, true);
         wait(275);
         check(label(QStringLiteral("Update found · WinLook 0.3")) && pill->width() > idle.width(), "update grows the compact pill");
+        auto *compactInstall = button(QStringLiteral("Install update"));
+        check(compactInstall && !compactInstall->isEnabled(), "offer a disabled button when installer approval is required");
+        install.setEnabled(true);
+        check(compactInstall->isEnabled() &&
+              panel.childAt(compactInstall->mapTo(&panel, compactInstall->rect().center())) == compactInstall,
+              "the compact install button receives pointer input");
+        compactInstall->click();
+        check(installClicks == 1 && !panel.isExpanded(), "the compact install action goes directly to the updater");
+        panel.showUpdateStatus(QStringLiteral("Downloading WinLook 0.3…"), true);
+        panel.setUpdateDownloadProgress(37);
+        cancel.setVisible(true);
+        auto *cancelButton = button(QStringLiteral("Cancel update download"));
+        check(label(QStringLiteral("37%")) && cancelButton &&
+              panel.childAt(cancelButton->mapTo(&panel, cancelButton->rect().center())) == cancelButton,
+              "show the byte percentage and an interactive cancel button in the pill");
+        const auto bars = panel.findChildren<QProgressBar *>();
+        check(std::any_of(bars.cbegin(), bars.cend(), [](const auto *bar) {
+            return bar->isVisible() && bar->accessibleName() == QStringLiteral("Update download progress") && bar->value() == 37;
+        }), "render the measured download progress");
+        cancelButton->click();
+        check(cancelClicks == 1 && !panel.isExpanded(), "cancel directly without opening the panel");
+        cancel.setVisible(false);
         panel.showUpdateStatus(QStringLiteral("Installing WinLook 0.3…"), true);
+        install.setEnabled(false);
         wait(275);
-        check(label(QStringLiteral("Installing WinLook 0.3…")), "the pill replaces update found with installer status");
+        check(label(QStringLiteral("Installing WinLook 0.3…")) && !button(QStringLiteral("Install update")),
+              "the pill clears download controls during installer handoff");
+        check(!button(QStringLiteral("Cancel update download")) && !label(QStringLiteral("37%")),
+              "remove progress and cancel once setup starts");
         panel.toggle();
         wait(380);
         check(button(QStringLiteral("All settings")), "full settings button present");
@@ -1309,6 +1363,17 @@ int main(int argc, char **argv)
         check(manual, "manual update check available");
         manual->click();
         check(checked, "manual update action works with both automatic checks off");
+        auto *settingsInstall = button(QStringLiteral("Install update"));
+        check(settingsInstall && !settingsInstall->isEnabled(), "settings show the update action while keeping it disabled during setup");
+        install.setEnabled(true);
+        settingsInstall->click();
+        check(installClicks == 2, "settings use the same install action as the pill");
+        install.setVisible(false);
+        check(!button(QStringLiteral("Install update")), "settings hide install when the update is cleared");
+        if (updateActionsOnly) {
+            std::puts("Compact and settings update actions passed.");
+            return 0;
+        }
         QList<QWidget *> stacks;
         QList<int> heights;
         for (const auto &title : {QStringLiteral("Quick actions"), QStringLiteral("Panel layout"),

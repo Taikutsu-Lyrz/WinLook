@@ -23,6 +23,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <functional>
 #include <string_view>
 #include <utility>
 
@@ -141,12 +142,17 @@ int main(int argc, char *argv[])
 
     ReleaseUpdates updates(settings);
     bool installing = false;
+    ReleaseUpdate latestRelease;
+    std::function<void()> syncInstallAction;
     UpdateInstaller updateInstaller(&app, [&](const QString &message, bool inProgress) {
         installing = inProgress;
         island.showUpdateStatus(message, inProgress);
+        if (syncInstallAction)
+            syncInstallAction();
         if (!inProgress || !island.isVisible())
             tray.showMessage(QStringLiteral("WinLook updates"), message);
-    }, [&](auto done) { island.prepareForUpdate(std::move(done)); });
+    }, [&](auto done) { island.prepareForUpdate(std::move(done)); },
+       [&](int percent) { island.setUpdateDownloadProgress(percent); });
     auto *updateMenu = menu.addMenu(QStringLiteral("Updates"));
     auto *checkUpdates = updateMenu->addAction(QStringLiteral("Check for updates"), &updates, [&updates] { updates.check(true); });
     auto *automatic = updateMenu->addAction(QStringLiteral("Check automatically"));
@@ -161,8 +167,6 @@ int main(int argc, char *argv[])
     auto *unsignedInstallers = new QAction(QStringLiteral("Allow unsigned installers"), &updates);
     unsignedInstallers->setCheckable(true);
     unsignedInstallers->setChecked(settings.value(unsignedPreference, false).toBool());
-    island.attachUpdateActions(automatic, startupCheck, unsignedInstallers, checkUpdates);
-    ReleaseUpdate latestRelease;
     auto *openRelease = updateMenu->addAction(QStringLiteral("Open release on GitHub"), &tray, [&] {
         if (!latestRelease.page.isEmpty() && !QDesktopServices::openUrl(latestRelease.page))
             tray.showMessage(QStringLiteral("WinLook"), QStringLiteral("Couldn’t open the GitHub release page."));
@@ -170,22 +174,37 @@ int main(int argc, char *argv[])
     auto *installUpdate = updateMenu->addAction(QStringLiteral("Download and install update…"), &updateInstaller, [&] {
         updateInstaller.install(latestRelease, unsignedInstallers->isChecked());
     });
+    auto *cancelUpdate = updateMenu->addAction(QStringLiteral("Cancel update download"), &updateInstaller,
+                                               &UpdateInstaller::cancelDownload);
+    syncInstallAction = [&] {
+        const bool available = !latestRelease.version.isEmpty();
+        const bool canInstall = updateInstaller.canInstall(latestRelease, unsignedInstallers->isChecked());
+        installUpdate->setVisible(available && !updateInstaller.downloading());
+        installUpdate->setEnabled(canInstall && !installing);
+        cancelUpdate->setVisible(updateInstaller.downloading());
+        installUpdate->setToolTip(installing ? QStringLiteral("An update is in progress")
+            : canInstall ? QStringLiteral("Download and install WinLook %1").arg(latestRelease.version)
+            : updateInstaller.canInstall(latestRelease, true)
+                ? QStringLiteral("Enable Allow unsigned installers in Updates to install this release")
+                : QStringLiteral("This release does not have a verified installer"));
+    };
     QObject::connect(unsignedInstallers, &QAction::toggled, &updates, [&](bool allowed) {
         settings.setValue(unsignedPreference, allowed);
-        installUpdate->setVisible(updateInstaller.canInstall(latestRelease, allowed));
+        syncInstallAction();
     });
     openRelease->setVisible(false);
-    installUpdate->setVisible(false);
+    syncInstallAction();
+    island.attachUpdateActions(automatic, startupCheck, unsignedInstallers, checkUpdates, installUpdate, cancelUpdate);
     QObject::connect(&updates, &ReleaseUpdates::resultReady, &tray,
                      [&](UpdateCheckResult result, const ReleaseUpdate &release, bool userInitiated) {
         if (result == UpdateCheckResult::Available) {
             latestRelease = release;
             openRelease->setVisible(true);
-            installUpdate->setVisible(updateInstaller.canInstall(release, unsignedInstallers->isChecked()));
+            syncInstallAction();
             const auto title = QStringLiteral("Update found · WinLook %1").arg(release.version);
             if (!installing)
-                island.showUpdateStatus(title);
-            tray.showMessage(title, QStringLiteral("Open the WinLook tray menu and choose Updates to see the release."));
+                island.showUpdateStatus(title, false, true);
+            tray.showMessage(title, QStringLiteral("Use Install update in WinLook’s Updates settings."));
         } else if (userInitiated) {
             const auto message = result == UpdateCheckResult::Current ? QStringLiteral("You’re up to date.")
                 : updates.configured() ? QStringLiteral("Couldn’t check GitHub for a WinLook release.")
@@ -193,7 +212,7 @@ int main(int argc, char *argv[])
             if (result == UpdateCheckResult::Current) {
                 latestRelease = {};
                 openRelease->setVisible(false);
-                installUpdate->setVisible(false);
+                syncInstallAction();
             }
             if (!installing)
                 island.showUpdateStatus(message);

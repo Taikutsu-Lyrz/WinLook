@@ -34,7 +34,7 @@ The shortcut modes keep the panel visible while it is expanded. **Window and sou
 
 WinLook checks the public GitHub release feed at startup and can check daily. Both checks can be turned off in **All settings → Updates**. Use **Check for updates** there to check immediately.
 
-When an update is available, open **Updates → Download and install update…** in the WinLook tray menu. The updater checks the download against GitHub’s SHA-256 digest and reopens WinLook after setup. Unsigned builds require **Allow unsigned installers** to be enabled. If a LanDrop transfer is active, let it finish before installing.
+When an update is available, choose **Install update** in the pill or under **All settings → Updates**. The pill shows download progress and lets you cancel before verification. The updater checks the download against GitHub’s SHA-256 digest and reopens WinLook after setup. Unsigned builds require **Allow unsigned installers** to be enabled. If a LanDrop transfer is active, let it finish before installing.
 
 ## Windows notifications
 

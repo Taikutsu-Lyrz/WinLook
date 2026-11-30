@@ -2428,13 +2428,20 @@ struct PillWidgets {
     QLabel *miniLyricsStatus = nullptr;
     QProgressBar *miniLyricsProgress = nullptr;
     MotionButton *miniCancelTransfer = nullptr;
+    QToolButton *miniInstallUpdate = nullptr;
+    QToolButton *miniCancelUpdate = nullptr;
 
-    bool protectingCancel() const
+    bool protectingCompactAction() const
     {
-        if (!miniCancelTransfer || !miniCancelTransfer->isVisible())
-            return false;
-        return miniCancelTransfer->isDown() ||
-            miniCancelTransfer->visibleRegion().contains(miniCancelTransfer->mapFromGlobal(QCursor::pos()));
+        const auto cursor = QCursor::pos();
+        for (const auto *button : {static_cast<QAbstractButton *>(miniCancelTransfer),
+                                   static_cast<QAbstractButton *>(miniInstallUpdate),
+                                   static_cast<QAbstractButton *>(miniCancelUpdate)}) {
+            if (button && button->isVisible() &&
+                (button->isDown() || button->visibleRegion().contains(button->mapFromGlobal(cursor))))
+                return true;
+        }
+        return false;
     }
 };
 
@@ -2823,6 +2830,7 @@ struct ControlCenter::State {
     QAction *startupUpdateCheck = nullptr;
     QAction *unsignedUpdates = nullptr;
     QAction *checkUpdates = nullptr;
+    QPointer<QAction> installUpdate, cancelUpdateDownload;
     std::array<QWidget *, maxPanelColumns> moduleColumns{};
     std::array<QVBoxLayout *, maxPanelColumns> moduleLayouts{};
     int packedPanelColumns = 0;
@@ -2870,6 +2878,8 @@ struct ControlCenter::State {
     qreal lyricsOpacity = 1;
     QString transientStatus;
     QString updateStatus;
+    bool updateOffered = false;
+    int updateDownloadPercent = -1;
     QQueue<QString> queuedStatuses;
     QSize compactSize = idlePill;
     QVariantAnimation compactResize;
@@ -3239,7 +3249,7 @@ struct ControlCenter::State {
         QObject::connect(&openDelay, &QTimer::timeout, window, [this] {
             if (window->underMouse() && view == View::Compact && incomingOffer.isEmpty() &&
                 !fileDragEntered && shouldOpenOnHover()) {
-                if (primaryPill.protectingCancel())
+                if (primaryPill.protectingCompactAction())
                     openDelay.start();
                 else
                     changeView(View::Panel, true);
@@ -3767,6 +3777,7 @@ struct ControlCenter::State {
         body->addWidget(pill.miniNotification, 1);
         for (auto *child : target->findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        pill.miniHeader->setAttribute(Qt::WA_TransparentForMouseEvents, false);
         pill.miniCancelTransfer = new MotionButton(theme, QStringLiteral("Cancel transfer"),
                                               QSize(60, 28), {}, theme.quick, {}, 10);
         pill.miniCancelTransfer->setCaption(QStringLiteral("Cancel"));
@@ -3777,6 +3788,27 @@ struct ControlCenter::State {
             for (auto *mirror : std::as_const(monitorPills))
                 mirror->stopHoverOpen();
             cancelActiveTransfer();
+        });
+        pill.miniInstallUpdate = actionButton(QStringLiteral("Install update"), true);
+        pill.miniInstallUpdate->hide();
+        layout->addWidget(pill.miniInstallUpdate);
+        QObject::connect(pill.miniInstallUpdate, &QAbstractButton::clicked, window, [this] {
+            openDelay.stop();
+            for (auto *mirror : std::as_const(monitorPills))
+                mirror->stopHoverOpen();
+            if (installUpdate && installUpdate->isVisible() && installUpdate->isEnabled())
+                installUpdate->trigger();
+        });
+        pill.miniCancelUpdate = actionButton(QStringLiteral("Cancel"));
+        pill.miniCancelUpdate->setAccessibleName(QStringLiteral("Cancel update download"));
+        pill.miniCancelUpdate->hide();
+        layout->addWidget(pill.miniCancelUpdate);
+        QObject::connect(pill.miniCancelUpdate, &QAbstractButton::clicked, window, [this] {
+            openDelay.stop();
+            for (auto *mirror : std::as_const(monitorPills))
+                mirror->stopHoverOpen();
+            if (cancelUpdateDownload && cancelUpdateDownload->isVisible() && cancelUpdateDownload->isEnabled())
+                cancelUpdateDownload->trigger();
         });
         QObject::connect(target, &QAbstractButton::clicked, window, [this, targetScreen = QPointer<QScreen>(screen)] {
             if (showTransferReceipt()) {
@@ -6087,9 +6119,28 @@ struct ControlCenter::State {
             addToggle(automaticUpdates, QStringLiteral("Check GitHub once a day"));
             addToggle(startupUpdateCheck, {});
             addToggle(unsignedUpdates, QStringLiteral("Require the GitHub checksum"));
+            auto *actions = row(nullptr, 8);
             auto *check = actionButton(checkUpdates->text());
-            group->addWidget(check, 0, Qt::AlignLeft);
+            actions->addWidget(check);
             QObject::connect(check, &QToolButton::clicked, checkUpdates, &QAction::trigger);
+            const auto addAction = [&](QAction *action, const QString &caption, bool primary) {
+                if (!action)
+                    return;
+                auto *button = actionButton(caption, primary);
+                const auto sync = [button, action] {
+                    button->setVisible(action->isVisible());
+                    button->setEnabled(action->isEnabled());
+                    button->setToolTip(action->toolTip());
+                };
+                sync();
+                QObject::connect(action, &QAction::changed, button, sync);
+                QObject::connect(button, &QAbstractButton::clicked, action, &QAction::trigger);
+                actions->addWidget(button);
+            };
+            addAction(installUpdate, QStringLiteral("Install update"), true);
+            addAction(cancelUpdateDownload, QStringLiteral("Cancel download"), false);
+            actions->addStretch();
+            group->addLayout(actions);
         }
 
         auto *pillGroup = settingsGroup(&cards, QStringLiteral("Pill displays"),
@@ -7617,6 +7668,9 @@ struct ControlCenter::State {
         const bool receipt = showTransferReceipt();
         const auto receiptTitle = QStringLiteral("Transfer completed");
         const bool updateAlert = !hasIncoming && !hasTransfer && !updateStatus.isEmpty();
+        const bool offerInstall = updateAlert && updateOffered && installUpdate && installUpdate->isVisible();
+        const bool updating = updateAlert && updateDownloadPercent >= 0;
+        const bool offerCancelUpdate = updating && cancelUpdateDownload && cancelUpdateDownload->isVisible();
         const bool wakeGreeting = wakeDuration.isActive() && welcomeUnobstructed();
         const bool alert = updateAlert || receipt || (!transientStatus.isEmpty() && !hasTransfer);
         const bool transfer = hasTransfer;
@@ -7672,7 +7726,9 @@ struct ControlCenter::State {
             detail = QStringLiteral("Open file location");
         } else if (alert) {
             headline = updateAlert ? updateStatus : transientStatus;
-            if (focus)
+            if (updating)
+                detail = QStringLiteral("%1%").arg(updateDownloadPercent);
+            else if (focus)
                 detail = QStringLiteral("Focus · %1").arg(timeText(focusRemaining() + 999));
         } else if (transfer) {
             headline = activeTransfer.value(QStringLiteral("displayName")).toString(QStringLiteral("LanDrop transfer"));
@@ -7713,7 +7769,9 @@ struct ControlCenter::State {
             panelReceipt->setVisible(receipt);
         if (settingsReceipt)
             settingsReceipt->setVisible(receipt);
-        const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31) - (canCancel ? 70 : 0);
+        const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
+            - (canCancel ? 70 : 0) - (offerInstall ? primaryPill.miniInstallUpdate->sizeHint().width() + 10 : 0)
+            - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
         forEachPill([&](PillWidgets &pill) {
             pill.compact->setAccessibleName(receipt ? QStringLiteral("Transfer completed. Open file location")
                 : showNotification ? QStringLiteral("%1. %2. %3").arg(
@@ -7740,11 +7798,23 @@ struct ControlCenter::State {
             pill.miniLyricsProgress->setVisible(showLyrics && searchingLyrics);
             if (showLyrics)
                 fitText(pill.miniLyricsStatus, lyricsLabel, size.width() - (searchingLyrics ? 96 : 32));
-            pill.miniProgress->setVisible(transfer || (focus && !wakeGreeting && !receipt));
+            pill.miniProgress->setVisible(updating || transfer || (focus && !wakeGreeting && !receipt));
+            pill.miniCancelUpdate->setVisible(offerCancelUpdate);
+            if (offerCancelUpdate)
+                pill.miniCancelUpdate->setEnabled(cancelUpdateDownload->isEnabled());
+            pill.miniInstallUpdate->setVisible(offerInstall);
+            if (offerInstall) {
+                pill.miniInstallUpdate->setEnabled(installUpdate->isEnabled());
+                pill.miniInstallUpdate->setToolTip(installUpdate->toolTip());
+            }
             pill.miniCancelTransfer->setVisible(canCancel);
             pill.miniCancelTransfer->setEnabled(!canCancel || cancelingTransfer !=
                 activeTransfer.value(QStringLiteral("transferId")).toString());
-            if (transfer) {
+            if (updating) {
+                pill.miniProgress->setAccessibleName(QStringLiteral("Update download progress"));
+                pill.miniProgress->setRange(0, 100);
+                pill.miniProgress->setValue(updateDownloadPercent);
+            } else if (transfer) {
                 pill.miniProgress->setAccessibleName(detail);
                 pill.miniProgress->setRange(0, 100);
                 pill.miniProgress->setValue(percent);
@@ -8220,7 +8290,7 @@ struct ControlCenter::State {
             mirror->setOledMode(oledMode);
             mirror->hoverOpened = [this, mirror, target = QPointer<QScreen>(screen)] {
                 if (target && shouldOpenOnHover() && view == View::Compact && incomingOffer.isEmpty()) {
-                    if (mirror->controls.protectingCancel()) {
+                    if (mirror->controls.protectingCompactAction()) {
                         mirror->deferHoverOpen();
                         return;
                     }
@@ -8860,12 +8930,18 @@ int ControlCenter::shortcutDropDirectionForTest() const
 }
 #endif
 
-void ControlCenter::attachUpdateActions(QAction *automatic, QAction *startup, QAction *unsignedInstallers, QAction *check)
+void ControlCenter::attachUpdateActions(QAction *automatic, QAction *startup, QAction *unsignedInstallers,
+                                        QAction *check, QAction *install, QAction *cancelDownload)
 {
     state->automaticUpdates = automatic;
     state->startupUpdateCheck = startup;
     state->unsignedUpdates = unsignedInstallers;
     state->checkUpdates = check;
+    state->installUpdate = install;
+    state->cancelUpdateDownload = cancelDownload;
+    for (auto *action : {install, cancelDownload})
+        if (action)
+            connect(action, &QAction::changed, this, [this] { state->updateCompactStatus(); });
 }
 
 void ControlCenter::prepareForUpdate(std::function<void(QString)> done)
@@ -8883,13 +8959,21 @@ void ControlCenter::prepareForUpdate(std::function<void(QString)> done)
     });
 }
 
-void ControlCenter::showUpdateStatus(const QString &message, bool inProgress)
+void ControlCenter::setUpdateDownloadProgress(int percent)
+{
+    state->updateDownloadPercent = qBound(0, percent, 100);
+    state->updateCompactStatus();
+}
+
+void ControlCenter::showUpdateStatus(const QString &message, bool inProgress, bool offerInstall)
 {
     state->updateStatusTimer.stop();
     state->updateStatus = message;
+    state->updateDownloadPercent = -1;
+    state->updateOffered = offerInstall;
     state->updateCompactStatus();
     if (!message.isEmpty() && !inProgress)
-        state->updateStatusTimer.start(4100);
+        state->updateStatusTimer.start(offerInstall ? 10000 : 4100);
 }
 
 void ControlCenter::updateAlerts(const SystemStatus &sample)

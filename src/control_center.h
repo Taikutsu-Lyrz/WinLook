@@ -31,7 +31,8 @@ public:
     void setTheme(const QString &theme);
     void attachBrowserBridge(BrowserBridge *bridge);
     void attachDesktopLyrics(DesktopLyrics *lyrics);
-    void attachUpdateActions(QAction *automatic, QAction *startup, QAction *unsignedInstallers, QAction *check);
+    void attachUpdateActions(QAction *automatic, QAction *startup, QAction *unsignedInstallers, QAction *check, QAction *install = nullptr,
+                             QAction *cancelDownload = nullptr);
     void setPlayback(const Playback &playback);
     void acknowledgeSeek(const QString &identity, qint64 position, bool accepted);
     void setAudioPeak(float peak);
@@ -56,7 +57,8 @@ public:
 #endif
     void showStartupGreeting();
     void prepareForUpdate(std::function<void(QString)> done);
-    void showUpdateStatus(const QString &message, bool inProgress = false);
+    void setUpdateDownloadProgress(int percent);
+    void showUpdateStatus(const QString &message, bool inProgress = false, bool offerInstall = false);
     void updateAlerts(const SystemStatus &sample);
 signals:
     void chromeCompanionFolderRequested();

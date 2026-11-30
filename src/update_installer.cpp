@@ -35,6 +35,7 @@ struct Download {
     QFile file{directory.filePath(QStringLiteral("WinLook-setup.exe"))};
     QCryptographicHash hash{QCryptographicHash::Sha256};
     qint64 bytesWritten = 0;
+    int percent = 0;
     bool failed = false;
 };
 
@@ -103,9 +104,9 @@ std::shared_ptr<void> verifiedInstaller(const QString &path, const QByteArray &e
 }
 }
 
-UpdateInstaller::UpdateInstaller(QObject *parent, Status notify, Prepare beforeInstall)
+UpdateInstaller::UpdateInstaller(QObject *parent, Status notify, Prepare beforeInstall, Progress onProgress)
     : QObject(parent), network(new QNetworkAccessManager(this)), status(std::move(notify)),
-      prepare(std::move(beforeInstall)), signer(QByteArray::fromHex(QByteArrayLiteral(WINLOOK_UPDATE_SIGNER_SHA256)))
+      prepare(std::move(beforeInstall)), progress(std::move(onProgress)), signer(QByteArray::fromHex(QByteArrayLiteral(WINLOOK_UPDATE_SIGNER_SHA256)))
 {
 }
 
@@ -113,6 +114,19 @@ bool UpdateInstaller::canInstall(const ReleaseUpdate &release, bool allowUnsigne
 {
     return (allowUnsigned || signer.size() == 32) && release.sha256.size() == 32 && release.bytes > 0 &&
         release.bytes <= maxInstallerSize && httpsHost(release.installer, QStringLiteral("github.com"));
+}
+
+bool UpdateInstaller::downloading() const
+{
+    return activeDownload && !activeDownload->isFinished();
+}
+
+void UpdateInstaller::cancelDownload()
+{
+    if (downloading()) {
+        canceled = true;
+        activeDownload->abort();
+    }
 }
 
 void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
@@ -125,12 +139,13 @@ void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
         return;
     }
     busy = true;
-    status(QStringLiteral("Downloading WinLook %1…").arg(release.version), true);
+    canceled = false;
     QNetworkRequest request(release.installer);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     request.setMaximumRedirectsAllowed(3);
     request.setTransferTimeout(20000);
     auto *reply = network->get(request);
+    activeDownload = reply;
     reply->setReadBufferSize(256 * 1024);
     QTimer::singleShot(4 * 60 * 1000, reply, &QNetworkReply::abort);
     connect(reply, &QNetworkReply::redirected, reply, [reply](const QUrl &url) {
@@ -141,7 +156,7 @@ void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
             reply->abort();
         }
     });
-    const auto receive = [reply, download, bytes = release.bytes] {
+    const auto receive = [this, reply, download, bytes = release.bytes] {
         const auto chunk = reply->readAll();
         if (download->failed || chunk.size() > bytes - download->bytesWritten ||
             download->file.write(chunk) != chunk.size()) {
@@ -151,10 +166,23 @@ void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
         }
         download->bytesWritten += chunk.size();
         download->hash.addData(chunk);
+        const auto percent = int(download->bytesWritten * 100 / bytes);
+        if (percent != download->percent) {
+            download->percent = percent;
+            if (progress)
+                progress(percent);
+        }
     };
     connect(reply, &QNetworkReply::readyRead, this, receive);
     connect(reply, &QNetworkReply::finished, this, [this, reply, receive, download, release, allowUnsigned] {
+        activeDownload.clear();
         reply->deleteLater();
+        if (canceled) {
+            download->file.close();
+            busy = false;
+            status(QStringLiteral("Update download canceled"), false);
+            return;
+        }
         if (reply->bytesAvailable())
             receive();
         const bool written = download->file.flush();
@@ -204,4 +232,7 @@ void UpdateInstaller::install(const ReleaseUpdate &release, bool allowUnsigned)
             verification->finish();
         });
     });
+    status(QStringLiteral("Downloading WinLook %1…").arg(release.version), true);
+    if (downloading() && progress)
+        progress(0);
 }
