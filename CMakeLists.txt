@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.5 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.6 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -25,7 +25,7 @@ qt_standard_project_setup()
 
 include(FetchContent)
 FetchContent_Declare(libyaml
-    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.5
+    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.6
     URL_HASH SHA256=fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR cmake
@@ -37,7 +37,7 @@ foreach(unit api dumper emitter loader parser reader scanner writer)
 endforeach()
 target_include_directories(winlook_yaml SYSTEM PUBLIC "${libyaml_SOURCE_DIR}/include")
 target_compile_definitions(winlook_yaml PUBLIC YAML_DECLARE_STATIC PRIVATE _CRT_SECURE_NO_WARNINGS
-    YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2 YAML_VERSION_PATCH=5 YAML_VERSION_STRING="0.2.5")
+    YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2 YAML_VERSION_PATCH=5 YAML_VERSION_STRING="0.2.6")
 
 option(WINLOOK_TEST_FIXTURE "Build the offscreen UI regression fixture" OFF)
 set(winlook_entry src/main.cpp)
