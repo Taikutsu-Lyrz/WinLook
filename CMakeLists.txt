@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.7 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.8 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -97,7 +97,8 @@ file(GLOB_RECURSE DESIGN_ASSETS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOUR
 qt_add_resources(WinLook "island_design" PREFIX "/" FILES ${DESIGN_ASSETS} assets/Nunito.ttf assets/WinLook.ico)
 qt_add_resources(WinLook "slider_sounds" PREFIX "/" OPTIONS -no-compress
     FILES assets/slider-tock.wav assets/slider-swipe.wav assets/button-click.wav assets/toggle-on.wav assets/toggle-off.wav
-        assets/transfer-complete.wav assets/transfer-failed.wav assets/transfer-incoming.wav)
+        assets/transfer-complete.wav assets/transfer-failed.wav assets/transfer-incoming.wav
+        assets/notification-chime.wav)
 
 # Build the converter separately. The base installer stages only WinLook.
 option(WINLOOK_BUILD_CONVERTER "Build the optional WinLook file converter executable" ON)

@@ -29,6 +29,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QDragLeaveEvent>
+#include <QElapsedTimer>
 #include <QEnterEvent>
 #include <QMimeData>
 #include <QPixmap>
@@ -45,6 +46,7 @@
 #include <QLocalSocket>
 #include <QMouseEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSlider>
 #include <QLayout>
 #include <QMenu>
@@ -55,6 +57,7 @@
 #include <QTime>
 #include <QTimer>
 #include <QUrl>
+#include <QWheelEvent>
 #include <algorithm>
 #include <windows.h>
 #include <wtsapi32.h>
@@ -80,12 +83,96 @@ public slots:
     void open(const QUrl &url) { requested = url; }
 };
 
+class WindowShowCheck final : public QObject
+{
+public:
+    const QWidget *allowed = nullptr;
+    QStringList unexpected;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::Show) {
+            const auto *widget = qobject_cast<QWidget *>(watched);
+            if (widget && widget != allowed && widget->isWindow()) {
+                const auto *button = qobject_cast<const QAbstractButton *>(widget);
+                unexpected.append(QString::fromLatin1(widget->metaObject()->className()) +
+                    QStringLiteral(" ") + (button ? button->text() : widget->windowTitle()));
+            }
+        }
+        return false;
+    }
+};
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--settings-scroll")) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/SettingsColumns"), 1);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter panel(settings);
+        if (app.platformName() == QStringLiteral("windows"))
+            panel.setAttribute(Qt::WA_DontShowOnScreen);
+        QAction daily(QStringLiteral("Check automatically")), startup(QStringLiteral("Check at startup"));
+        QAction approval(QStringLiteral("Allow unsigned installers")), checkNow(QStringLiteral("Check for updates"));
+        QAction install(QStringLiteral("Install update"));
+        panel.attachUpdateActions(&daily, &startup, &approval, &checkNow, &install);
+        WindowShowCheck windowCheck;
+        windowCheck.allowed = &panel;
+        app.installEventFilter(&windowCheck);
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        panel.show();
+        panel.toggle();
+        wait(430);
+        auto buttons = panel.findChildren<QAbstractButton *>();
+        const auto settingsButton = std::find_if(buttons.cbegin(), buttons.cend(), [](auto *button) {
+            return button->isVisible() && button->accessibleName() == QStringLiteral("All settings");
+        });
+        check(settingsButton != buttons.cend(), "open the normal settings page");
+        (*settingsButton)->click();
+        wait(440);
+        for (const auto &window : std::as_const(windowCheck.unexpected))
+            std::fprintf(stderr, "Unexpected top-level show: %s\n", qPrintable(window));
+        check(windowCheck.unexpected.isEmpty(), "opening the pill and settings never shows an orphan window");
+        buttons = panel.findChildren<QAbstractButton *>();
+        const auto directShortcut = std::find_if(buttons.cbegin(), buttons.cend(), [](auto *button) {
+            return button->isVisible() && button->accessibleName() == QStringLiteral("Open Control center directly");
+        });
+        check(directShortcut != buttons.cend() && !(*directShortcut)->isChecked(), "find the opt-in shortcut setting");
+        (*directShortcut)->click();
+        check(settings.value(QStringLiteral("Island/ShortcutOpensControlCenter")).toBool(),
+              "save the shortcut opens Control center preference");
+        auto areas = panel.findChildren<QScrollArea *>();
+        const auto found = std::find_if(areas.cbegin(), areas.cend(), [](auto *area) {
+            return area->isVisible() && area->verticalScrollBar()->maximum() > 0;
+        });
+        check(found != areas.cend(), "one-column settings can scroll");
+        auto *area = *found;
+        auto *bar = area->verticalScrollBar();
+        QList<int> positions;
+        QObject::connect(bar, &QScrollBar::valueChanged, &panel, [&](int position) { positions.append(position); });
+        QWheelEvent wheel(QPointF(50, 50), area->viewport()->mapToGlobal(QPoint(50, 50)), {}, QPoint(0, -480),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(area->viewport(), &wheel);
+        wait(240);
+        check(bar->value() > 0 && std::is_sorted(positions.cbegin(), positions.cend()),
+              "the settings scroll reaches its target without reversing");
+        if (windowsAnimationsEnabled())
+            check(positions.size() >= 3, "mouse-wheel movement uses intermediate frames");
+        std::printf("Settings opened without a window flash. Scrolling used %lld position updates at a %.0f Hz target.\n",
+                    static_cast<long long>(positions.size()), panel.screen()->refreshRate());
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--compact-resources")) {
         QTemporaryDir directory;
         QSettings settings(directory.filePath(QStringLiteral("pill.ini")), QSettings::IniFormat);
@@ -104,7 +191,7 @@ int main(int argc, char **argv)
         pill.show();
         app.processEvents();
         const auto compact = pill.geometry();
-        check(compact.width() <= 510 && compact.height() <= 230, "allocate a compact backing window");
+        check(compact.height() <= 230, "keep the backing window short while collapsed");
         auto *mirror = static_cast<QWidget *>(nullptr);
         for (auto *widget : app.topLevelWidgets()) {
             if (widget->windowTitle().endsWith(QStringLiteral(" Pill")))
@@ -138,12 +225,38 @@ int main(int argc, char **argv)
         };
         pill.toggle();
         settle();
-        check(pill.isExpanded() && pill.height() > compact.height() && pill.geometry().center().x() == compact.center().x(),
-              "expand around the same screen anchor");
+        check(pill.isExpanded() && pill.height() > compact.height() && pill.x() == compact.x() &&
+              pill.width() == compact.width(), "expand without moving or widening the native window");
         pill.toggle();
         settle();
         check(!pill.isExpanded() && pill.geometry() == compact, "release the expanded surface after collapse");
-        std::puts("Compact surface and two-monitor audio routing passed.");
+        settings.setValue(QStringLiteral("Island/PillDisplays"), selected);
+        pill.place();
+        for (auto *widget : app.topLevelWidgets()) {
+            if (widget->isVisible() && widget->windowTitle().endsWith(QStringLiteral(" Pill")))
+                mirror = widget;
+        }
+        for (const int mode : {2, 1}) {
+            settings.setValue(QStringLiteral("Island/PillVisibility"), mode);
+            pill.setPrimaryFullscreenForTest(true);
+            pill.place();
+            check(pill.windowOpacity() == 0 && mirror->windowOpacity() == 0,
+                  "shortcut modes hide both selected pills before the hotkey");
+            check(pill.sendGlobalShortcutForTest(), "handle the global Windows hotkey");
+            settle();
+            check(!pill.isExpanded() && pill.windowOpacity() == 1 && mirror->windowOpacity() == 1,
+                  "shortcut shows the compact pill on both selected screens even in primary fullscreen");
+            if (mode == 2) {
+                pill.sendGlobalShortcutForTest();
+                settle();
+            } else {
+                for (int attempt = 0; attempt < 18 && pill.windowOpacity() > 0; ++attempt)
+                    settle();
+            }
+            check(pill.windowOpacity() == 0 && mirror->windowOpacity() == 0,
+                  "toggle and auto-hide return both selected pills to hidden");
+        }
+        std::puts("Compact surface, two-monitor audio routing, and global shortcuts passed.");
         return 0;
     }
     if (app.arguments().value(1) == QStringLiteral("--drop-overlay-text")) {
@@ -554,6 +667,51 @@ int main(int argc, char **argv)
                           : "Verified image conversion inside the pill, original preservation and removal.");
         return 0;
     }
+    if (app.arguments().value(1) == QStringLiteral("--notification-visibility")) {
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        for (const bool fullscreen : {false, true}) {
+            QTemporaryDir directory;
+            QSettings settings(directory.filePath(QStringLiteral("notification.ini")), QSettings::IniFormat);
+            settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+            settings.setValue(QStringLiteral("Island/ExcludePillFromCapture"), true);
+            if (!fullscreen)
+                settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+            const auto visibilityKey = fullscreen ? QStringLiteral("Island/NotifyInFullscreen")
+                                                  : QStringLiteral("Island/NotifyWhenPillHidden");
+            settings.setValue(visibilityKey, false);
+            ControlCenter island(settings);
+            island.show();
+            island.setPrimaryFullscreenForTest(fullscreen);
+            app.processEvents();
+            check(island.windowOpacity() == 0 && island.notificationCaptureExcludedForTest(),
+                  "the idle pill honors hidden and capture settings");
+            auto *banner = island.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+            check(banner && !banner->isVisible(), "start with no notification banner");
+            island.showWindowsNotificationForTest({QStringLiteral("Test app"), QStringLiteral("Hidden notification"), {}, {}});
+            check(!banner->isVisible() && island.windowOpacity() == 0,
+                  "notifications do not override visibility without permission");
+            settings.setValue(visibilityKey, true);
+            settings.setValue(QStringLiteral("Island/CaptureNotificationBanners"), fullscreen);
+            const auto idleGeometry = island.geometry();
+            island.showWindowsNotificationForTest({QStringLiteral("Test app"), QStringLiteral("Another notification"), {}, {}});
+            check(banner->isVisible() && island.windowOpacity() > 0, "the allowed notification reveals the pill");
+            check(island.notificationCaptureExcludedForTest() == !fullscreen,
+                  "only the capture opt-in permits recording the notification");
+            QDeadlineTimer timeout(11500);
+            do {
+                check(island.geometry() == idleGeometry, "notification frames keep the backing window in place");
+                wait(30);
+            } while (island.windowOpacity() > 0 && !timeout.hasExpired());
+            check(!banner->isVisible() && island.windowOpacity() == 0 &&
+                  island.notificationCaptureExcludedForTest(), "restore hidden and capture settings after the banners");
+        }
+        std::puts("Notification visibility overrides and capture privacy passed.");
+        return 0;
+    }
     const bool shortcutNotification = app.arguments().value(1) == QStringLiteral("--shortcut-notification");
     if (shortcutNotification || app.arguments().value(1) == QStringLiteral("--notification-pill")) {
         QTemporaryDir directory;
@@ -681,6 +839,45 @@ int main(int argc, char **argv)
         std::puts("Native Windows capture affinity passed.");
         return 0;
     }
+    if (app.arguments().value(1) == QStringLiteral("--native-pill-hotkey")) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("hotkey.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        settings.setValue(QStringLiteral("Island/PillShortcut"), QStringLiteral("Ctrl+Alt+Shift+F10"));
+        settings.setValue(QStringLiteral("Island/AlwaysOnTop"), false);
+        ControlCenter panel(settings);
+        panel.setAttribute(Qt::WA_DontShowOnScreen);
+        panel.show();
+        panel.setPrimaryFullscreenForTest(true);
+        check(panel.windowOpacity() == 0, "WinLook registered the global shortcut and starts hidden");
+        check(panel.sendGlobalShortcutForTest(), "post a Windows hotkey message to the independent receiver");
+        QEventLoop loop;
+        QTimer::singleShot(480, &loop, &QEventLoop::quit);
+        loop.exec();
+        check(panel.windowOpacity() == 1 && !panel.isExpanded(), "the native dispatcher reveals the compact pill");
+        const auto handle = reinterpret_cast<HWND>(panel.winId());
+        check((GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0,
+              "shortcut makes the pill topmost temporarily");
+        check(panel.sendGlobalShortcutForTest(), "toggle off using the registered shortcut");
+        QTimer::singleShot(480, &loop, &QEventLoop::quit);
+        loop.exec();
+        check(panel.windowOpacity() == 0 && !(GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST),
+              "ending the shortcut restores fullscreen hiding and normal stacking");
+        settings.setValue(QStringLiteral("Island/ShortcutOpensControlCenter"), true);
+        check(panel.sendGlobalShortcutForTest(), "post the direct-open shortcut");
+        QTimer::singleShot(480, &loop, &QEventLoop::quit);
+        loop.exec();
+        check(panel.isExpanded() && panel.windowOpacity() == 1 &&
+              (GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST),
+              "the shortcut directly expands Control center above fullscreen");
+        panel.sendGlobalShortcutForTest();
+        QTimer::singleShot(480, &loop, &QEventLoop::quit);
+        loop.exec();
+        check(!panel.isExpanded(), "the next shortcut press collapses the panel");
+        std::puts("Native Windows hotkey registration and dispatch passed.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--shortcut-history")) {
         QTemporaryDir directory;
         check(directory.isValid(), "create a temporary history profile");
@@ -748,11 +945,7 @@ int main(int argc, char **argv)
             using ControlCenter::ControlCenter;
             bool pressPillShortcut()
             {
-                MSG event{};
-                event.message = WM_HOTKEY;
-                event.wParam = 0x574C;
-                qintptr result = 0;
-                return nativeEvent(QByteArrayLiteral("windows_generic_MSG"), &event, &result);
+                return sendGlobalShortcutForTest();
             }
         };
         settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
@@ -1533,6 +1726,7 @@ int main(int argc, char **argv)
             check(label(QStringLiteral("Hover to see what’s new")) && !button(QStringLiteral("Continue")),
                   "hover-to-open users get the hover hint");
             const auto startShell = panel.paintedShellForTest();
+            const auto startGeometry = panel.geometry();
             const auto cursor = startShell.center().toPoint();
             QCursor::setPos(cursor);
             panel.setAttribute(Qt::WA_UnderMouse, true);
@@ -1543,6 +1737,8 @@ int main(int argc, char **argv)
             for (int frame = 0; frame < 20; ++frame) {
                 wait(25);
                 const auto shell = panel.paintedShellForTest();
+                check(panel.x() == startGeometry.x() && panel.width() == startGeometry.width(),
+                      "native window position and width stay fixed throughout expansion");
                 check(qAbs(shell.center().x() - startShell.center().x()) <= 1.0,
                       "the shell stays centered as the backing window grows");
             }
@@ -1560,25 +1756,31 @@ int main(int argc, char **argv)
             return 0;
         }
         QList<QWidget *> stacks;
-        QList<int> heights;
         for (const auto &title : {QStringLiteral("Quick actions"), QStringLiteral("Panel layout"),
                                   QStringLiteral("Window and sound"), QStringLiteral("Updates"),
                                   QStringLiteral("Pill displays"), QStringLiteral("Brightness sliders"),
-                                  QStringLiteral("Plugins")}) {
+                                  QStringLiteral("Plugins"), QStringLiteral("Notifications")}) {
             auto *heading = label(title);
             check(heading, "settings card heading present");
             auto *card = heading->parentWidget();
             auto *stack = card->parentWidget();
-            if (!stacks.contains(stack)) {
+            if (!stacks.contains(stack))
                 stacks.append(stack);
-                heights.append(0);
-            }
-            heights[stacks.indexOf(stack)] += card->height() + 16;
+        }
+        QList<int> heights;
+        for (const auto *stack : std::as_const(stacks)) {
+            int bottom = 0;
+            for (const auto *card : stack->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
+                if (card->isVisible())
+                    bottom = qMax(bottom, card->geometry().bottom());
+            heights.append(bottom);
         }
         check(heights.size() == 3, "settings fill three columns");
         const auto limits = std::minmax_element(heights.cbegin(), heights.cend());
         std::printf("Settings column heights %d, %d, %d.\n", heights[0], heights[1], heights[2]);
-        check(*limits.second - *limits.first < 110, "settings columns finish close together");
+        const int notificationCardHeight = label(QStringLiteral("Notifications"))->parentWidget()->height();
+        check(*limits.second - *limits.first <= qMax(110, notificationCardHeight),
+              "settings column ends are within one notification card height");
         check(!label(QStringLiteral("Installing WinLook 0.3…")) || panel.isExpanded(), "update status survives opening settings");
         auto image = panel.grab(QRect((panel.width() - 1215) / 2, 0, 1215, qMin(930, panel.height())));
         check(image.save(QStringLiteral("update-settings-columns.png")), "capture column layout for review");

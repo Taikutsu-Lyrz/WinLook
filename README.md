@@ -20,7 +20,9 @@ WinLook uses a per-user Windows logon task with no configured delay. If it canno
 
 ## Pill shortcut and visibility
 
-Press **Ctrl+Alt+Space** to reveal the compact pill. Click or hover to expand it according to your **Window and sound** setting. Change the key combination and visibility in **All settings → Pill shortcut**.
+Press **Ctrl+Alt+Space** from any app to reveal the compact pill on the displays selected in **Pill displays**. Click or hover to expand it according to your **Window and sound** setting. Change the key combination and visibility in **All settings → Pill shortcut**.
+
+Enable **Open Control center directly** in **Pill shortcut** to open the expanded panel in one keypress. Press the shortcut again to collapse it.
 
 | Pill visibility | Behavior |
 | --- | --- |
@@ -28,7 +30,7 @@ Press **Ctrl+Alt+Space** to reveal the compact pill. Click or hover to expand it
 | **Shortcut · Auto-hide** | The compact pill hides after eight seconds when first revealed or after you collapse the panel. |
 | **Shortcut · Toggle** | Press the shortcut again to hide the compact pill. If you expand and collapse the panel, the compact pill hides after eight seconds. |
 
-The shortcut modes keep the panel visible while it is expanded. **Window and sound** also lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
+The shortcut modes keep the panel visible while it is expanded. The shortcut can also bring the pill above fullscreen apps on the selected displays. **Window and sound** lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
 
 ## Updates
 
@@ -39,6 +41,8 @@ When an update is available, choose **Install update** in the pill or under **Al
 ## Windows notifications
 
 Turn on **All settings → Notifications → Show Windows notifications in the pill** to show new Windows app notifications. The pill expands to fit the text and collapses after a few seconds. If the shortcut had hidden the pill, it retracts after the banner collapses when animations are enabled. WinLook keeps the preview in memory and leaves the original notification in Windows Notification Center.
+
+In the same settings card, **Show when the pill is hidden** allows banners in shortcut modes. **Show in fullscreen** lets banners appear even when fullscreen normally hides the pill. **Include in screenshots and recordings** allows the notification banner to be captured when the pill itself is excluded. It applies to Windows capture tools that honor the pill’s exclusion setting.
 
 To silence the bottom-right banners, choose **Set up Do not disturb** and turn it on in Windows. Alarms, calls, reminders, and priority apps follow your Windows notification settings.
 

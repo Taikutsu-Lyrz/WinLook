@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QCache>
 #include <QFontMetrics>
 #include <QLabel>
 #include <QPainterPath>
@@ -34,14 +35,40 @@ inline QFont uiFont(int pixels, QFont::Weight weight = QFont::Normal)
 inline void drawCrispText(QPainter &painter, const QRectF &area, Qt::Alignment alignment,
                           const QString &text, const QColor &ink)
 {
-    const QFontMetricsF metrics(painter.font());
-    const auto width = metrics.horizontalAdvance(text);
-    const auto x = alignment.testFlag(Qt::AlignHCenter) ? area.center().x() - width / 2
-                   : alignment.testFlag(Qt::AlignRight) ? area.right() - width : area.left();
-    const qreal y = area.center().y() + (metrics.ascent() - metrics.descent()) / 2;
-    QPainterPath glyphs;
-    glyphs.addText(pixelAligned(painter, QPointF(x, y)), painter.font(), text);
-    painter.fillPath(glyphs, ink);
+    if (text.isEmpty())
+        return;
+    struct GlyphRun {
+        QPainterPath path;
+        qreal width;
+        qreal baseline;
+    };
+    // Reuse shaped outlines when scrolling repaints the same text at another position.
+    using CacheKey = std::pair<QFont, QString>;
+    static QCache<CacheKey, GlyphRun> runs(1024 * 1024);
+    const CacheKey key(painter.font(), text);
+    const auto *run = runs.object(key);
+    GlyphRun uncached;
+    if (!run) {
+        const auto &font = key.first;
+        const QFontMetricsF metrics(font);
+        uncached = {{}, metrics.horizontalAdvance(text), (metrics.ascent() - metrics.descent()) / 2};
+        uncached.path.addText(QPointF(), font, text);
+        const auto cost = 128 + uncached.path.elementCount() * qsizetype(sizeof(QPainterPath::Element));
+        if (cost <= runs.maxCost()) {
+            auto *cached = new GlyphRun(uncached);
+            runs.insert(key, cached, cost);
+            run = cached;
+        } else {
+            run = &uncached;
+        }
+    }
+    const auto x = alignment.testFlag(Qt::AlignHCenter) ? area.center().x() - run->width / 2
+                   : alignment.testFlag(Qt::AlignRight) ? area.right() - run->width : area.left();
+    const auto origin = pixelAligned(painter, QPointF(x, area.center().y() + run->baseline));
+    painter.save();
+    painter.translate(origin);
+    painter.fillPath(run->path, ink);
+    painter.restore();
 }
 
 class CrispLabel : public QLabel {

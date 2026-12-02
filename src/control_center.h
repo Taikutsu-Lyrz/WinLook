@@ -57,6 +57,8 @@ public:
     int shortcutDropDirectionForTest() const;
     void setPrimaryFullscreenForTest(bool fullscreen);
     QRectF paintedShellForTest() const;
+    bool notificationCaptureExcludedForTest() const;
+    bool sendGlobalShortcutForTest();
 #endif
     void showStartupGreeting();
     void prepareForUpdate(std::function<void(QString)> done);

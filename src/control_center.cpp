@@ -17,6 +17,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QCache>
+#include <QChronoTimer>
 #include <QCursor>
 #include <QDateTime>
 #include <QDeadlineTimer>
@@ -127,7 +128,7 @@ enum class SettingsPage { Overview, Plugins, PluginDetails };
 enum class PillVisibility { Always, ShortcutAutoHide, ShortcutToggle };
 constexpr int pillShortcutId = 0x574C;
 
-bool registerPillShortcut(HWND window, const QKeySequence &sequence)
+bool registerPillShortcut(HWND receiver, const QKeySequence &sequence)
 {
     if (sequence.count() != 1)
         return false;
@@ -168,7 +169,7 @@ bool registerPillShortcut(HWND window, const QKeySequence &sequence)
             break;
         }
     }
-    return virtualKey && RegisterHotKey(window, pillShortcutId, flags, virtualKey);
+    return virtualKey && RegisterHotKey(receiver, pillShortcutId, flags, virtualKey);
 }
 enum class Onboarding { Pending, Falling, Welcome, Preview, Complete };
 
@@ -1969,8 +1970,8 @@ private:
 
 class OverlayScrollArea : public QScrollArea {
 public:
-    explicit OverlayScrollArea(const Theme &theme, QWidget *parent)
-        : QScrollArea(parent), rail(new QScrollBar(Qt::Vertical, this))
+    explicit OverlayScrollArea(const Theme &theme, QWidget *parent, bool smoothWheel)
+        : QScrollArea(parent), rail(new QScrollBar(Qt::Vertical, this)), smoothWheel(smoothWheel)
     {
         setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         rail->setFocusPolicy(Qt::NoFocus);
@@ -1988,9 +1989,53 @@ public:
         connect(scroll, &QScrollBar::valueChanged, rail, &QScrollBar::setValue);
         connect(rail, &QScrollBar::valueChanged, scroll, &QScrollBar::setValue);
         rail->hide();
+        scrollFrames.setTimerType(Qt::PreciseTimer);
+        connect(&scrollFrames, &QChronoTimer::timeout, this, [this] { advanceWheel(); });
+        connect(scroll, &QScrollBar::valueChanged, this, [this] {
+            if (!applyingFrame)
+                scrollFrames.stop();
+        });
     }
 
 protected:
+    void wheelEvent(QWheelEvent *event) override
+    {
+        if (!smoothWheel || !windowsAnimationsEnabled() || !event->pixelDelta().isNull() ||
+            event->phase() != Qt::NoScrollPhase || event->modifiers() != Qt::NoModifier ||
+            event->angleDelta().y() == 0) {
+            scrollFrames.stop();
+            QScrollArea::wheelEvent(event);
+            return;
+        }
+        auto *bar = verticalScrollBar();
+        const int step = qMin(bar->pageStep(), bar->singleStep() * QApplication::wheelScrollLines());
+        const qreal base = scrollFrames.isActive() ? wheelTarget : bar->value();
+        wheelTarget = qBound(qreal(bar->minimum()), base - event->angleDelta().y() * step / 120.0,
+                             qreal(bar->maximum()));
+        wheelStart = bar->value();
+        if (qRound(wheelTarget) == wheelStart) {
+            scrollFrames.stop();
+            event->ignore();
+            return;
+        }
+
+        const auto *screen = window()->screen();
+        const auto hz = qBound(60.0, screen ? screen->refreshRate() : 60.0, 240.0);
+        const auto interval = std::chrono::nanoseconds(qRound64(1'000'000'000 / hz));
+        wheelClock.restart();
+        if (!scrollFrames.isActive() || scrollFrames.interval() != interval)
+            scrollFrames.setInterval(interval);
+        if (!scrollFrames.isActive())
+            scrollFrames.start();
+        event->accept();
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        scrollFrames.stop();
+        QScrollArea::hideEvent(event);
+    }
+
     void resizeEvent(QResizeEvent *event) override
     {
         QScrollArea::resizeEvent(event);
@@ -1998,6 +2043,17 @@ protected:
     }
 
 private:
+    void advanceWheel()
+    {
+        const auto progress = qBound(0.0, wheelClock.elapsed() / 128.0, 1.0);
+        const auto eased = QEasingCurve(QEasingCurve::OutCubic).valueForProgress(progress);
+        applyingFrame = true;
+        verticalScrollBar()->setValue(qRound(std::lerp(qreal(wheelStart), wheelTarget, eased)));
+        applyingFrame = false;
+        if (progress >= 1)
+            scrollFrames.stop();
+    }
+
     void updateRail()
     {
         const auto *scroll = verticalScrollBar();
@@ -2016,6 +2072,12 @@ private:
     }
 
     QScrollBar *rail;
+    const bool smoothWheel;
+    QChronoTimer scrollFrames;
+    QElapsedTimer wheelClock;
+    int wheelStart = 0;
+    qreal wheelTarget = 0;
+    bool applyingFrame = false;
 };
 
 class DisplayDimming {
@@ -2561,12 +2623,12 @@ public:
             return;
         layoutSize = pillSize;
         const auto area = display->availableGeometry();
-        setGeometry(area.center().x() - pillSize.width() / 2 + 1 - padding,
-                    area.top() + 12 - padding, pillSize.width() + padding * 2,
-                    pillSize.height() + padding * 2);
-        box = QRect(QPoint(padding, padding), pillSize);
+        const auto width = qMin(area.width(), 480 + padding * 2);
+        setGeometry(area.left() + (area.width() - width) / 2, area.top() + 12 - padding,
+                    width, 200 + padding * 2);
+        box = QRect(QPoint((width - pillSize.width()) / 2, padding), pillSize);
         const auto content = contentSize.isValid() ? contentSize : pillSize;
-        controls.compact->setGeometry(padding + (pillSize.width() - content.width()) / 2, padding,
+        controls.compact->setGeometry((width - content.width()) / 2, padding,
                                       content.width(), content.height());
         controls.incomingCard->setGeometry(box);
         update();
@@ -2576,6 +2638,7 @@ public:
     QPixmap closingNotification;
     qreal closingOpacity = 0;
     qreal retractProgress = -1;
+    qreal shortcutProgress = -1;
     std::function<void()> hoverOpened;
     std::function<bool()> canDrop;
     std::function<std::optional<FileDropMode>()> dropMode;
@@ -2585,8 +2648,8 @@ protected:
     void paintEvent(QPaintEvent *event) override
     {
         QPainter painter(this);
-        if (retractProgress >= 0) {
-            paintShortcutDrop(painter, event->rect(), box, theme, retractProgress);
+        if (shortcutProgress >= 0 || retractProgress >= 0) {
+            paintShortcutDrop(painter, event->rect(), box, theme, qMax(shortcutProgress, retractProgress));
             return;
         }
         if (oledMode && layoutSize == idlePill && !hoveringPill(*this, box) && !dragEntered) {
@@ -2818,7 +2881,7 @@ struct ControlCenter::State {
     QTimer shortcutIdle, fullscreenCheck;
     QVariantAnimation shortcutDrop;
     QKeySequence registeredShortcut;
-    HWND shortcutWindow = nullptr;
+    HWND shortcutReceiver = nullptr;
     bool shortcutSession = false;
     bool primaryFullscreen = false;
     bool lanDropChanging = false;
@@ -3113,12 +3176,24 @@ struct ControlCenter::State {
         shortcutIdle.setTimerType(Qt::PreciseTimer);
         shortcutIdle.setInterval(8000);
         QObject::connect(&shortcutIdle, &QTimer::timeout, window, [this] {
-            if (shortcutSession && view == View::Compact)
+            if (!shortcutSession || view != View::Compact)
+                return;
+            if (pillVisibility() == PillVisibility::Always) {
+                stopShortcutSession();
+                applyPillVisibility();
+            } else {
                 hideShortcutPill();
+            }
         });
         shortcutDrop.setStartValue(0.0);
         shortcutDrop.setEndValue(1.0);
-        QObject::connect(&shortcutDrop, &QVariantAnimation::valueChanged, window, [this] { window->update(); });
+        QObject::connect(&shortcutDrop, &QVariantAnimation::valueChanged, window, [this] {
+            syncMirrorShortcutAnimation();
+            window->update();
+        });
+        QObject::connect(&shortcutDrop, &QVariantAnimation::stateChanged, window, [this] {
+            syncMirrorShortcutAnimation();
+        });
         QObject::connect(&shortcutDrop, &QVariantAnimation::finished, window, [this] {
             if (shortcutDrop.direction() == QAbstractAnimation::Backward)
                 stopShortcutSession();
@@ -3131,6 +3206,7 @@ struct ControlCenter::State {
             const bool fullscreen = foregroundFullscreenOnPrimary();
             if (primaryFullscreen != fullscreen) {
                 primaryFullscreen = fullscreen;
+                updateCompactStatus();
                 applyPillVisibility();
             }
         });
@@ -3201,7 +3277,7 @@ struct ControlCenter::State {
             if (view == View::Compact)
                 sizeWindow(false);
             clipCompact();
-            if (view == View::Compact && shortcutSession && pillVisibility() != PillVisibility::Always)
+            if (view == View::Compact && shortcutSession)
                 shortcutIdle.start();
             setPageVisibility(view);
             finishPageFade();
@@ -3270,6 +3346,26 @@ struct ControlCenter::State {
                 syncNotificationSettings();
                 return true;
             }));
+        const auto addVisibility = [this, group](const QString &label, const QString &detail,
+                                                const QString &key, bool fallback) {
+            group->addWidget(settingsToggle(label, detail, {}, QStringLiteral("EnabledSwitch"),
+                option(key, fallback).toBool(), [this, key](bool enabled) {
+                    store(key, enabled);
+                    updateCompactStatus();
+                    applyPillVisibility();
+                    applyCapturePreference();
+                    return true;
+                }));
+        };
+        addVisibility(QStringLiteral("Show when the pill is hidden"),
+            QStringLiteral("Reveals the pill in shortcut modes"),
+            QStringLiteral("NotifyWhenPillHidden"), true);
+        addVisibility(QStringLiteral("Show in fullscreen"),
+            QStringLiteral("Overrides the fullscreen hide setting"),
+            QStringLiteral("NotifyInFullscreen"), false);
+        addVisibility(QStringLiteral("Include in screenshots and recordings"),
+            QStringLiteral("Overrides the pill’s capture exclusion"),
+            QStringLiteral("CaptureNotificationBanners"), false);
         notificationPermission = textLabel({}, 11, theme.subtle);
         notificationPermission->setWordWrap(true);
         group->addWidget(notificationPermission);
@@ -3310,21 +3406,44 @@ struct ControlCenter::State {
     {
         if (QGuiApplication::platformName() != QStringLiteral("windows"))
             return false;
-        const auto handle = reinterpret_cast<HWND>(window->winId());
-        if (handle == shortcutWindow && registeredShortcut == shortcut)
+        if (!shortcutReceiver) {
+            const auto instance = GetModuleHandleW(nullptr);
+            WNDCLASSW receiverClass{};
+            receiverClass.hInstance = instance;
+            receiverClass.lpszClassName = L"WinLook.PillShortcutReceiver";
+            receiverClass.lpfnWndProc = shortcutWindowProc;
+            if (!RegisterClassW(&receiverClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                return false;
+            shortcutReceiver = CreateWindowExW(0, receiverClass.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                               HWND_MESSAGE, nullptr, instance, this);
+            if (!shortcutReceiver)
+                return false;
+        }
+        if (!registeredShortcut.isEmpty() && registeredShortcut == shortcut)
             return true;
-        if (shortcutWindow)
-            UnregisterHotKey(shortcutWindow, pillShortcutId);
-        if (!registerPillShortcut(handle, shortcut)) {
-            if (!shortcutWindow || !registerPillShortcut(shortcutWindow, registeredShortcut)) {
-                shortcutWindow = nullptr;
+        if (!registeredShortcut.isEmpty())
+            UnregisterHotKey(shortcutReceiver, pillShortcutId);
+        if (!registerPillShortcut(shortcutReceiver, shortcut)) {
+            if (!registeredShortcut.isEmpty() && !registerPillShortcut(shortcutReceiver, registeredShortcut))
                 registeredShortcut = {};
-            }
             return false;
         }
-        shortcutWindow = handle;
         registeredShortcut = shortcut;
         return true;
+    }
+
+    static LRESULT CALLBACK shortcutWindowProc(HWND handle, UINT message, WPARAM key, LPARAM data)
+    {
+        if (message == WM_NCCREATE) {
+            const auto *creation = reinterpret_cast<const CREATESTRUCTW *>(data);
+            SetWindowLongPtrW(handle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+        } else if (message == WM_HOTKEY && key == pillShortcutId) {
+            auto *state = reinterpret_cast<State *>(GetWindowLongPtrW(handle, GWLP_USERDATA));
+            if (state && !state->sessionLocked && !QApplication::activeModalWidget())
+                state->triggerPillShortcut();
+            return 0;
+        }
+        return DefWindowProcW(handle, message, key, data);
     }
 
     PillVisibility pillVisibility() const
@@ -3336,7 +3455,7 @@ struct ControlCenter::State {
 
     bool hidesWithoutShortcutSession() const
     {
-        bool shortcutRegistered = shortcutWindow != nullptr;
+        bool shortcutRegistered = !registeredShortcut.isEmpty();
 #ifdef WINLOOK_TEST_FIXTURE
         // The offscreen fixture delivers WM_HOTKEY directly without a native window.
         shortcutRegistered = shortcutRegistered || QGuiApplication::platformName() == QStringLiteral("offscreen");
@@ -3344,14 +3463,30 @@ struct ControlCenter::State {
         return shortcutRegistered && pillVisibility() != PillVisibility::Always;
     }
 
-    bool pillHidden(QScreen *screen, bool mirror) const
+    bool pillHidden(QScreen *screen, bool mirror, bool forNotification) const
     {
-        const bool animatingShortcut = !mirror && shortcutDrop.state() == QAbstractAnimation::Running;
-        const bool shortcutOnly = !notificationShowing && !notificationClosing && hidesWithoutShortcutSession() &&
-            !animatingShortcut && (mirror || (!shortcutSession && view == View::Compact && reveal.state() != QAbstractAnimation::Running));
+        const bool animatingShortcut = shortcutDrop.state() == QAbstractAnimation::Running;
+        const bool shortcutOnly = hidesWithoutShortcutSession() && !shortcutSession &&
+            (mirror || view == View::Compact) &&
+            (forNotification || (!animatingShortcut && (mirror || reveal.state() != QAbstractAnimation::Running)));
         const bool fullscreen = screen && screen == QGuiApplication::primaryScreen() && primaryFullscreen &&
-            (mirror || (!shortcutSession && !animatingShortcut));
-        return shortcutOnly || fullscreen;
+            !shortcutSession && (forNotification || !animatingShortcut);
+        const bool showInShortcutMode = forNotification && option(QStringLiteral("NotifyWhenPillHidden"), true).toBool();
+        const bool showInFullscreen = forNotification && option(QStringLiteral("NotifyInFullscreen"), false).toBool();
+        return (shortcutOnly && !showInShortcutMode) || (fullscreen && !showInFullscreen);
+    }
+
+    bool notificationCanReachDisplay() const
+    {
+        return !pillHidden(display, false, true) ||
+            std::any_of(monitorPills.keyBegin(), monitorPills.keyEnd(),
+                [this](QScreen *screen) { return !pillHidden(screen, true, true); });
+    }
+
+    bool pillCaptureExcluded() const
+    {
+        return captureExcluded() && (!(notificationShowing || notificationClosing) ||
+            !option(QStringLiteral("CaptureNotificationBanners"), false).toBool());
     }
 
     void applyPillVisibility()
@@ -3363,9 +3498,10 @@ struct ControlCenter::State {
             pill->setAttribute(Qt::WA_TransparentForMouseEvents, hidden);
             pill->setWindowOpacity(opacity);
         };
-        setHidden(window, pillHidden(display, false));
+        const bool banner = notificationShowing || notificationClosing;
+        setHidden(window, pillHidden(display, false, banner));
         for (auto it = monitorPills.cbegin(); it != monitorPills.cend(); ++it)
-            setHidden(it.value(), pillHidden(it.key(), true));
+            setHidden(it.value(), pillHidden(it.key(), true, banner));
         syncAudioMeter();
     }
 
@@ -3373,6 +3509,7 @@ struct ControlCenter::State {
     {
         const bool enabled = option(QStringLiteral("HidePillFullscreen"), false).toBool();
         primaryFullscreen = enabled && foregroundFullscreenOnPrimary();
+        updateCompactStatus();
         if (enabled)
             fullscreenCheck.start();
         else
@@ -3383,18 +3520,41 @@ struct ControlCenter::State {
     void applyCapturePreference()
     {
         if (window->internalWinId())
-            setPillCaptureExcluded(window->internalWinId(), captureExcluded());
+            setPillCaptureExcluded(window->internalWinId(), pillCaptureExcluded());
         for (auto *mirror : std::as_const(monitorPills))
             if (mirror->internalWinId())
-                setPillCaptureExcluded(mirror->internalWinId(), captureExcluded());
+                setPillCaptureExcluded(mirror->internalWinId(), pillCaptureExcluded());
         if (selector && selector->internalWinId())
             setPillCaptureExcluded(selector->internalWinId(), captureExcluded());
     }
 
+    void syncMirrorShortcutAnimation()
+    {
+        const bool animating = shortcutDrop.state() == QAbstractAnimation::Running;
+        for (auto *mirror : std::as_const(monitorPills)) {
+            mirror->shortcutProgress = animating ? shortcutDrop.currentValue().toReal() : -1;
+            mirror->controls.compact->setVisible(!animating && !notificationClosing && incomingOffer.isEmpty());
+            mirror->update();
+        }
+    }
+
     void stopShortcutSession()
     {
+        const bool wasActive = shortcutSession;
         shortcutSession = false;
         shortcutIdle.stop();
+        if (wasActive)
+            applyPillStacking();
+    }
+
+    void applyPillStacking()
+    {
+        const bool topmost = shortcutSession || alwaysOnTop();
+        if (window->internalWinId())
+            setWindowAlwaysOnTop(window->internalWinId(), topmost);
+        for (auto *mirror : std::as_const(monitorPills))
+            if (mirror->internalWinId())
+                setWindowAlwaysOnTop(mirror->internalWinId(), topmost);
     }
 
     void startShortcutDrop(QAbstractAnimation::Direction direction)
@@ -3426,13 +3586,14 @@ struct ControlCenter::State {
     void triggerPillShortcut()
     {
         const auto mode = pillVisibility();
+        const bool openPanel = option(QStringLiteral("ShortcutOpensControlCenter"), false).toBool();
         if (view != View::Compact) {
             changeView(View::Compact);
             return;
         }
         const bool retracting = shortcutDrop.state() == QAbstractAnimation::Running &&
             shortcutDrop.direction() == QAbstractAnimation::Backward;
-        if (mode == PillVisibility::ShortcutToggle && shortcutSession && !retracting) {
+        if (!openPanel && mode == PillVisibility::ShortcutToggle && shortcutSession && !retracting) {
             hideShortcutPill();
             return;
         }
@@ -3442,12 +3603,17 @@ struct ControlCenter::State {
         shortcutSession = true;
         if (!window->isVisible())
             window->show();
+        // Raise the shortcut reveal above other topmost windows without taking focus.
+        applyPillStacking();
+        if (openPanel) {
+            changeView(View::Panel);
+            return;
+        }
         if (dropIn)
             startShortcutDrop(QAbstractAnimation::Forward);
-        if (mode == PillVisibility::ShortcutAutoHide)
+        if (mode != PillVisibility::ShortcutToggle)
             shortcutIdle.start();
         applyPillVisibility();
-        window->raise();
     }
 
     bool oledIdle() const { return oledMode && view == View::Compact && compactSize == idlePill; }
@@ -3619,9 +3785,9 @@ struct ControlCenter::State {
         place();
     }
 
-    QScrollArea *scroller()
+    QScrollArea *scroller(bool smoothWheel = false)
     {
-        auto *scroll = new OverlayScrollArea(theme, window);
+        auto *scroll = new OverlayScrollArea(theme, window, smoothWheel);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setFocusPolicy(Qt::NoFocus);
         scroll->setWidgetResizable(true);
@@ -6015,6 +6181,12 @@ struct ControlCenter::State {
         modeRow->addWidget(textLabel(QStringLiteral("Pill visibility"), 12, theme.foreground), 1);
         modeRow->addWidget(mode);
         layout->addLayout(modeRow);
+        const auto directKey = QStringLiteral("ShortcutOpensControlCenter");
+        layout->addWidget(settingsToggle(QStringLiteral("Open Control center directly"), {}, {},
+            QStringLiteral("EnabledSwitch"), option(directKey, false).toBool(), [this, directKey](bool enabled) {
+                store(directKey, enabled);
+                return true;
+            }));
         auto *hint = textLabel({}, 11, theme.subtle);
         hint->setWordWrap(true);
         layout->addWidget(hint);
@@ -6023,8 +6195,8 @@ struct ControlCenter::State {
             hint->setText(visibility == PillVisibility::Always
                 ? QStringLiteral("The pill stays visible.")
                 : visibility == PillVisibility::ShortcutAutoHide
-                    ? QStringLiteral("The shortcut shows the compact pill. It hides after 8 seconds in compact view.")
-                    : QStringLiteral("Press the shortcut again to hide the compact pill. After collapsing, it hides in 8 seconds."));
+                    ? QStringLiteral("The pill hides after 8 seconds in compact view.")
+                    : QStringLiteral("The shortcut toggles visibility. After collapsing, the pill hides in 8 seconds."));
         };
         updateHint();
         QObject::connect(mode, &QToolButton::clicked, window, [this, mode, updateHint] {
@@ -6085,9 +6257,7 @@ struct ControlCenter::State {
                 }));
             opening->addWidget(settingsToggle(QStringLiteral("Always on top"), {}, {}, QStringLiteral("EnabledSwitch"),
                 QStringLiteral("AlwaysOnTop"), [this] {
-                    setWindowAlwaysOnTop(window->winId(), alwaysOnTop());
-                    for (auto *mirror : std::as_const(monitorPills))
-                        setWindowAlwaysOnTop(mirror->winId(), alwaysOnTop());
+                    applyPillStacking();
                     updatePinnedWindows();
                 }));
             opening->addWidget(settingsToggle(QStringLiteral("OLED mode"), QStringLiteral("Point at the top-center pill to reveal it"),
@@ -6147,7 +6317,6 @@ struct ControlCenter::State {
         if (checkUpdates) {
             auto *group = settingsGroup(&cards, QStringLiteral("Updates"), {});
             updatePreferences = group->parentWidget();
-            refreshUpdateCards();
             const auto addToggle = [this, group](QAction *action, const QString &detail) {
                 auto *line = settingsToggle(action->text(), detail, {}, QStringLiteral("EnabledSwitch"),
                                             action->isChecked(), [action](bool checked) {
@@ -6162,6 +6331,7 @@ struct ControlCenter::State {
             addToggle(startupUpdateCheck, {});
             addToggle(unsignedUpdates, QStringLiteral("Require the GitHub checksum"));
             auto *actions = row(nullptr, 8);
+            group->addLayout(actions);
             auto *check = actionButton(checkUpdates->text());
             actions->addWidget(check);
             QObject::connect(check, &QToolButton::clicked, checkUpdates, &QAction::trigger);
@@ -6169,6 +6339,7 @@ struct ControlCenter::State {
                 if (!action)
                     return;
                 auto *button = actionButton(caption, primary);
+                actions->addWidget(button);
                 const auto sync = [button, action] {
                     button->setVisible(action->isVisible());
                     button->setEnabled(action->isEnabled());
@@ -6177,12 +6348,10 @@ struct ControlCenter::State {
                 sync();
                 QObject::connect(action, &QAction::changed, button, sync);
                 QObject::connect(button, &QAbstractButton::clicked, action, &QAction::trigger);
-                actions->addWidget(button);
             };
             addAction(installUpdate, QStringLiteral("Install update"), true);
             addAction(cancelUpdateDownload, QStringLiteral("Cancel download"), false);
             actions->addStretch();
-            group->addLayout(actions);
         }
 
         auto *pillGroup = settingsGroup(&cards, QStringLiteral("Pill displays"),
@@ -7351,7 +7520,7 @@ struct ControlCenter::State {
         pluginStatusLabel.clear();
         displayDescriptions.clear();
         if (!preferences)
-            preferences = scroller();
+            preferences = scroller(true);
         if (auto *prior = preferences->takeWidget()) {
             prior->hide();
             prior->deleteLater();
@@ -7378,6 +7547,7 @@ struct ControlCenter::State {
             layout->addWidget(settingsCardGrid(cards, settingsVisualColumns));
         preferences->setWidget(content);
         content->setAutoFillBackground(false);
+        refreshUpdateCards();
         if (!settingsFooter) {
             settingsFooter = new QWidget(window);
             settingsFooter->setFixedHeight(70);
@@ -7735,14 +7905,21 @@ struct ControlCenter::State {
         const bool transfer = hasTransfer;
         const bool canCancel = transfer && canCancelActiveTransfer();
         const bool focus = !welcome && focusClock.isValid();
-        const bool canShowNotification = view == View::Compact && !sessionLocked && !hasIncoming &&
-            !transfer && !alert && !welcome && !wakeGreeting;
+        const bool canShowNotification = view == View::Compact && window->isVisible() &&
+            !sessionLocked && !hasIncoming && !transfer && !alert && !welcome && !wakeGreeting &&
+            notificationCanReachDisplay();
+        if (!canShowNotification && !currentNotification.app.isEmpty()) {
+            currentNotification = {};
+            notificationDuration.stop();
+        }
         if (canShowNotification && currentNotification.app.isEmpty()) {
             while (!notificationQueue.isEmpty() && notificationQueue.head().expires.hasExpired())
                 notificationQueue.dequeue();
             if (!notificationQueue.isEmpty()) {
                 currentNotification = notificationQueue.dequeue().content;
                 ++notificationRevision;
+                static const QResource chime(QStringLiteral(":/assets/notification-chime.wav"));
+                playUiSound(chime);
                 notificationDuration.start(qBound(4200, 3200 + 14 *
                     int(currentNotification.title.size() + currentNotification.body.size()), 8500));
             }
@@ -7891,8 +8068,9 @@ struct ControlCenter::State {
             pill.incomingCard->setVisible(hasIncoming);
         });
         for (auto *mirror : std::as_const(monitorPills)) {
-            mirror->controls.compact->setVisible(!hasIncoming && !notificationClosing);
-            if (!notificationResize && !animateNotification && mirror->size() != size + QSize(padding * 2, padding * 2))
+            mirror->controls.compact->setVisible(!hasIncoming && !notificationClosing &&
+                shortcutDrop.state() != QAbstractAnimation::Running);
+            if (!notificationResize && !animateNotification && compactSize != size)
                 mirror->place(size);
         }
         if (hasIncoming || falling || (notificationClosing && !notificationVisibilityChanged))
@@ -7902,8 +8080,10 @@ struct ControlCenter::State {
             primaryPill.compact->show();
         syncAudioMeter();
         if (compactSize == size && !animateNotification) {
-            if (notificationVisibilityChanged)
+            if (notificationVisibilityChanged) {
+                applyCapturePreference();
                 applyPillVisibility();
+            }
             return;
         }
         const auto from = view == View::Compact ? paintedShell().size().toSize() : compactSize;
@@ -7936,8 +8116,10 @@ struct ControlCenter::State {
             if (animateNotification)
                 applyNotificationOpacity();
         }
-        if (notificationVisibilityChanged)
+        if (notificationVisibilityChanged) {
+            applyCapturePreference();
             applyPillVisibility();
+        }
         clipCompact();
         const auto damage = oldBounds.united(shell).adjusted(-padding, -padding, padding, padding);
         if (incomingLayoutChanged && reveal.state() == QAbstractAnimation::Running) {
@@ -8001,6 +8183,7 @@ struct ControlCenter::State {
             mirror->controls.compact->setVisible(incomingOffer.isEmpty());
             mirror->place(compactSize);
         }
+        applyCapturePreference();
         applyPillVisibility();
         window->update();
     }
@@ -8381,13 +8564,15 @@ struct ControlCenter::State {
             monitorPills.insert(screen, mirror);
             created = true;
         }
-        if (created)
+        if (created) {
             updateTrack();
+            syncMirrorShortcutAnimation();
+        }
         for (auto *mirror : std::as_const(monitorPills)) {
             if (!mirror->isVisible()) {
                 mirror->show();
-                setWindowAlwaysOnTop(mirror->winId(), alwaysOnTop());
-                if (captureExcluded())
+                setWindowAlwaysOnTop(mirror->winId(), shortcutSession || alwaysOnTop());
+                if (pillCaptureExcluded())
                     setPillCaptureExcluded(mirror->winId(), true);
             }
         }
@@ -8398,14 +8583,13 @@ struct ControlCenter::State {
         if (!display)
             return;
         const auto available = display->availableGeometry();
-        // Cover the compact banners, spring overshoot and shadow without resizing on each frame.
-        QSize size = QSize(480, 200).expandedTo(compactSize) + QSize(2 * padding, 2 * padding);
-        if (expanded) {
-            size.setWidth(qMax(settingsWidth(qMax(settingsColumns(), settingsPageColumns())),
-                               panelWidthForColumns(availablePanelColumns())) + 2 * padding);
-            size.setHeight(qMin(1100, qMax(160, available.height() - 12)));
-        }
-        size = size.boundedTo(available.size());
+        // Keep the native left edge fixed throughout a reveal. Only the tall part of
+        // the backing surface is allocated on demand.
+        const int settingsCapacity = qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
+        const int contentWidth = std::max({480, settingsWidth(settingsCapacity),
+                                          panelWidthForColumns(availablePanelColumns())});
+        const int height = expanded ? qMin(1100, qMax(160, available.height() - 12)) : 200 + 2 * padding;
+        const auto size = QSize(contentWidth + 2 * padding, height).boundedTo(available.size());
         const QRect bounds(available.left() + (available.width() - size.width()) / 2,
                            available.top() + 12 - padding, size.width(), size.height());
         if (window->geometry() == bounds)
@@ -8672,9 +8856,7 @@ struct ControlCenter::State {
             discardConverter();
         window->setUpdatesEnabled(updatesWereEnabled);
         applyPillVisibility();
-        // Flush the correctly centered first frame after changing the backing window geometry.
-        if (window->isVisible() && updatesWereEnabled)
-            window->repaint();
+        window->update(revealDamage);
         if (view == View::Panel && hoverOpened)
             closeDelay.start();
         syncAudioMeter();
@@ -8730,12 +8912,8 @@ struct ControlCenter::State {
             settingsPage = SettingsPage::Overview;
         view = target;
         shortcutIdle.stop();
-        if (target == View::Compact && shortcutSession) {
-            if (pillVisibility() == PillVisibility::Always)
-                stopShortcutSession();
-            else if (!window->isVisible() || !windowsAnimationsEnabled())
-                shortcutIdle.start();
-        }
+        if (target == View::Compact && shortcutSession && (!window->isVisible() || !windowsAnimationsEnabled()))
+            shortcutIdle.start();
         hoverOpened = onHover;
         if (target == View::Compact || target == View::Share || onHover)
             clickOpened = false;
@@ -8786,8 +8964,11 @@ ControlCenter::~ControlCenter()
     if (auto *watcher = std::exchange(state->waveformLoader, nullptr))
         watcher->cancel();
     state->stopShortcutSession();
-    if (state->shortcutWindow)
-        UnregisterHotKey(state->shortcutWindow, pillShortcutId);
+    if (state->shortcutReceiver) {
+        if (!state->registeredShortcut.isEmpty())
+            UnregisterHotKey(state->shortcutReceiver, pillShortcutId);
+        DestroyWindow(state->shortcutReceiver);
+    }
     if (state->sessionWindow)
         WTSUnRegisterSessionNotification(state->sessionWindow);
     if (state->selector)
@@ -8802,13 +8983,6 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
             // The previous pixels are centered in a different client rectangle.
             auto *position = reinterpret_cast<WINDOWPOS *>(event.lParam);
             position->flags |= SWP_NOCOPYBITS;
-        }
-        if (event.message == WM_HOTKEY && event.wParam == pillShortcutId) {
-            if (!QApplication::activeModalWidget())
-                state->triggerPillShortcut();
-            if (result)
-                *result = 0;
-            return true;
         }
         if (event.message == WM_WTSSESSION_CHANGE && event.wParam == WTS_SESSION_UNLOCK) {
             state->sessionLocked = false;
@@ -9034,7 +9208,21 @@ QRectF ControlCenter::paintedShellForTest() const
 void ControlCenter::setPrimaryFullscreenForTest(bool fullscreen)
 {
     state->primaryFullscreen = fullscreen;
+    state->updateCompactStatus();
     state->applyPillVisibility();
+}
+
+bool ControlCenter::sendGlobalShortcutForTest()
+{
+    if (state->shortcutReceiver)
+        return PostMessageW(state->shortcutReceiver, WM_HOTKEY, pillShortcutId, 0);
+    state->triggerPillShortcut();
+    return true;
+}
+
+bool ControlCenter::notificationCaptureExcludedForTest() const
+{
+    return state->pillCaptureExcluded();
 }
 
 int ControlCenter::shortcutDropDirectionForTest() const
@@ -9487,8 +9675,10 @@ void ControlCenter::keyPressEvent(QKeyEvent *event)
 void ControlCenter::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
-    setWindowAlwaysOnTop(winId(), state->alwaysOnTop());
-    state->setPillShortcut(state->pillShortcut());
+    state->applyPillStacking();
+    if (QGuiApplication::platformName() == QStringLiteral("windows") &&
+        !state->setPillShortcut(state->pillShortcut()))
+        showStatus(QStringLiteral("Pill shortcut unavailable. Choose another in Settings."));
     if (!state->sessionWindow) {
         const auto handle = reinterpret_cast<HWND>(internalWinId());
         if (WTSRegisterSessionNotification(handle, NOTIFY_FOR_THIS_SESSION))
