@@ -24,6 +24,7 @@ struct MonitorIdentity {
 };
 
 QHash<QString, MonitorIdentity> connectedMonitorIdentities();
+bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle);
 
 struct Playback {
     QString identity;

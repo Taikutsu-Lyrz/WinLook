@@ -10,6 +10,7 @@ struct WindowsNotification {
     QString title;
     QString body;
     QImage icon;
+    QString appId;
 };
 
 class WindowsNotifications {
@@ -20,6 +21,7 @@ public:
     ~WindowsNotifications();
     void setEnabled(bool enabled, bool prompt = false);
     Access access() const;
+    static bool openSender(const QString &appId);
 #ifdef WINLOOK_TEST_FIXTURE
     static QImage appIconForTest(const QString &appId);
 #endif

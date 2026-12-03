@@ -6,7 +6,7 @@ To publish a release, update the version in `CMakeLists.txt` and `packaging/WinL
 
 ## Plugin catalog and manual release checklist
 
-Publish plugin ZIPs and `plugins.json` together on the latest release of [WinLook Plugins](https://github.com/Taikutsu-Lyrz/WinLook-Plugins). The manifest uses `schema: 1` and a `plugins` array. Each entry needs `id`, `name`, `description`, and `version`. Downloadable entries also need `asset` (the ZIP filename) and its hex `sha256`. List Desktop Lyrics with `bundled: true` so WinLook can show its details and restore the local component. WinLook verifies the size and SHA-256 of downloads. The LanDrop ZIP includes its executable, Visual C++ DLLs, Quick Share runtime, and a `plugin-version.txt` package version.
+Publish plugin ZIPs and `plugins.json` together on the latest release of [WinLook Plugins](https://github.com/Taikutsu-Lyrz/WinLook-Plugins). The manifest uses `schema: 1` and a `plugins` array. Each entry needs `id`, `name`, `description`, and `version`. Downloadable entries also need `asset` (the ZIP filename) and its hex `sha256`. List Desktop Lyrics and Agent Status with `bundled: true` so WinLook can show their details and restore the local components. WinLook verifies the size and SHA-256 of downloads. The LanDrop ZIP includes its executable, Visual C++ DLLs, Quick Share runtime, and a `plugin-version.txt` package version.
 
 List File Converter with the ID `file-converter` and `provider: "imagemagick"`. WinLook verifies the SHA-256 of the pinned Windows portable archive from [ImageMagick’s official releases](https://github.com/ImageMagick/ImageMagick/releases) before installing the command-line engine.
 

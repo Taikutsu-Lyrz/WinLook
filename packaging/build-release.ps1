@@ -28,6 +28,11 @@ foreach ($scale in @('1', '1.5')) {
     Get-Content "$log.log", "$log.err"
     if ($fixture.ExitCode) { throw "Update controls failed at scale $scale" }
 }
+$env:QT_SCALE_FACTOR = '1'
+$log = 'build/fixture/agent-status'
+$fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--agent-status' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+Get-Content "$log.log", "$log.err"
+if ($fixture.ExitCode) { throw 'Agent Status verification failed' }
 Remove-Item Env:QT_QPA_PLATFORM, Env:QT_SCALE_FACTOR
 
 # Keep the helper binary and corresponding source pinned together.
@@ -80,7 +85,8 @@ if ($result.ExitCode) {
     throw "Setup failed with exit code $($result.ExitCode)"
 }
 foreach ($file in @('WinLook.exe', 'Qt6Widgets.dll', 'platforms/qwindows.dll',
-                    'chrome-extension/manifest.json', 'LanDrop/landrop-desktop.exe',
+                    'chrome-extension/manifest.json', 'agent-status/setup.mjs', 'agent-status/status.cjs',
+                    'agent-status/hook.cjs', 'agent-status/opencode.mjs', 'agent-status/deepseek.mjs', 'LanDrop/landrop-desktop.exe',
                     'LanDrop/quick-share/python.exe')) {
     if (!(Test-Path -LiteralPath "$target/$file")) { throw "Setup did not install $file" }
 }

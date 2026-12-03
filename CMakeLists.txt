@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.8 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.9 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -50,6 +50,8 @@ qt_add_executable(WinLook WIN32
     src/startup.cpp
     src/startup.h
     src/control_center.cpp
+    src/agent_status.cpp
+    src/agent_status.h
     src/control_center.h
     src/crisp_text.h
     src/desktop_lyrics.cpp
@@ -127,10 +129,12 @@ endif()
 install(FILES assets/Nunito-OFL.txt DESTINATION .)
 install(FILES LICENSE THIRD_PARTY.md DESTINATION .)
 install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION . RENAME libyaml-LICENSE.txt)
-install(DIRECTORY chrome-extension DESTINATION .)
+install(DIRECTORY chrome-extension agent-status DESTINATION .)
 add_custom_command(TARGET WinLook POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/chrome-extension" "$<TARGET_FILE_DIR:WinLook>/chrome-extension"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/agent-status" "$<TARGET_FILE_DIR:WinLook>/agent-status"
     VERBATIM)
 find_program(WINDEPLOYQT_EXECUTABLE windeployqt
     HINTS "${Qt6_DIR}/../../../bin" REQUIRED)

@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QStringList>
 #include <QPointer>
+#include <QSet>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <appmodel.h>
@@ -45,6 +47,118 @@
 
 using namespace std::chrono_literals;
 using namespace winrt::Windows::Media::Control;
+
+bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle)
+{
+    QString caption;
+    QStringList executables;
+    if (client == QStringLiteral("Codex")) {
+        caption = client;
+        executables = {QStringLiteral("codex.exe")};
+    } else if (client == QStringLiteral("OpenCode")) {
+        caption = client;
+        executables = {QStringLiteral("opencode.exe"), QStringLiteral("opencode-desktop.exe")};
+    } else if (client == QStringLiteral("Claude Code")) {
+        caption = QStringLiteral("Claude");
+        executables = {QStringLiteral("claude.exe")};
+    } else if (client == QStringLiteral("DeepSeek Harness")) {
+        caption = QStringLiteral("DeepSeek");
+        executables = {QStringLiteral("dsh.exe"), QStringLiteral("deepseek-harness.exe"), QStringLiteral("deepseek harness.exe")};
+    } else {
+        return false;
+    }
+    struct Process { DWORD parent; QString name; };
+    QHash<DWORD, Process> processes;
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return false;
+    PROCESSENTRY32W process{};
+    process.dwSize = sizeof(process);
+    for (bool more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process))
+        processes.insert(process.th32ProcessID, {process.th32ParentProcessID,
+            QString::fromWCharArray(process.szExeFile).toLower()});
+    CloseHandle(snapshot);
+
+    QSet<DWORD> agents;
+    if (processId) {
+        const auto name = processes.value(processId).name;
+        if (!executables.contains(name) && name != QStringLiteral("node.exe") && name != QStringLiteral("bun.exe"))
+            return false;
+        agents.insert(processId);
+    } else {
+        for (auto it = processes.cbegin(); it != processes.cend(); ++it) {
+            if (executables.contains(it->name))
+                agents.insert(it.key());
+        }
+    }
+
+    QSet<DWORD> hosts;
+    for (const auto agent : agents) {
+        for (auto pid = agent; pid && !hosts.contains(pid); pid = processes.value(pid).parent) {
+            const auto name = processes.value(pid).name;
+            if (name.isEmpty() || name == QStringLiteral("explorer.exe") || name == QStringLiteral("svchost.exe") ||
+                name == QStringLiteral("services.exe") || name == QStringLiteral("wininit.exe"))
+                break;
+            hosts.insert(pid);
+        }
+    }
+    struct Windows {
+        const QHash<DWORD, Process> &processes;
+        const QSet<DWORD> &hosts;
+        const QSet<DWORD> &agents;
+        const QString &caption;
+        QString title;
+        HWND best = nullptr;
+        int score = 0;
+        bool tied = false;
+        bool terminal;
+    } windows{processes, hosts, agents, caption, sessionTitle, nullptr, 0, false, windowsTerminal};
+    EnumWindows([](HWND hwnd, LPARAM context) -> BOOL {
+        if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER))
+            return TRUE;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+            return TRUE;
+        auto &choices = *reinterpret_cast<Windows *>(context);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        const auto owner = choices.processes.value(pid);
+        int score = 0;
+        if (choices.agents.contains(pid))
+            score = 5;
+        else if (choices.hosts.contains(pid))
+            score = 4;
+        else if (owner.name == QStringLiteral("conhost.exe") && choices.hosts.contains(owner.parent))
+            score = 3;
+        else if (owner.name == QStringLiteral("windowsterminal.exe")) {
+            wchar_t caption[256]{};
+            GetWindowTextW(hwnd, caption, int(std::size(caption)));
+            const auto title = QString::fromWCharArray(caption);
+            if (!choices.title.isEmpty() && choices.title != QStringLiteral("New session") &&
+                title.contains(choices.title, Qt::CaseInsensitive))
+                score = 3;
+            else if (title.contains(choices.caption, Qt::CaseInsensitive))
+                score = 2;
+            else if (choices.terminal)
+                score = 1;
+        }
+        if (score && score >= choices.score) {
+            choices.tied = score == choices.score;
+            choices.score = score;
+            choices.best = hwnd;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&windows));
+    if (!windows.best || windows.tied)
+        return false;
+    if (IsIconic(windows.best))
+        ShowWindowAsync(windows.best, SW_RESTORE);
+    if (SetForegroundWindow(windows.best))
+        return true;
+    FLASHWINFO flash{sizeof(flash), windows.best, FLASHW_TRAY, 3, 0};
+    FlashWindowEx(&flash);
+    return true;
+}
 
 namespace {
 struct Target {

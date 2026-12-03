@@ -1,4 +1,5 @@
 #include "browser_bridge.h"
+#include "agent_status.h"
 #include "control_center.h"
 #include "desktop_lyrics.h"
 #include "file_converter.h"
@@ -13,6 +14,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDateTime>
@@ -47,6 +49,7 @@
 #include <QMouseEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSaveFile>
 #include <QSlider>
 #include <QLayout>
 #include <QMenu>
@@ -110,6 +113,239 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--agent-status")) {
+        QTemporaryDir directory;
+        qputenv("LOCALAPPDATA", directory.path().toUtf8());
+        const auto save = [](const QString &key, const QJsonObject &event) {
+            QSaveFile file(AgentStatus::folder() + u'/' + key + QStringLiteral(".json"));
+            const auto body = QJsonDocument(event).toJson();
+            check(file.open(QIODevice::WriteOnly) && file.write(body) == body.size() && file.commit(),
+                  "publish a local agent status");
+        };
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        QSettings settings(directory.filePath(QStringLiteral("agent.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Plugins/agent-status/Removed"), false);
+        settings.setValue(QStringLiteral("Island/AgentStatusReplies"), true);
+        ControlCenter panel(settings);
+        panel.show();
+        const auto key = QString(64, u'a');
+        const auto token = QString(32, u'b');
+        save(key, {{QStringLiteral("client"), QStringLiteral("OpenCode")},
+                   {QStringLiteral("project"), QStringLiteral("Test project")},
+                   {QStringLiteral("state"), QStringLiteral("approval")},
+                   {QStringLiteral("token"), token}, {QStringLiteral("detail"), QStringLiteral("Read report.txt")}});
+        wait(300);
+        const auto visible = [&](const QString &caption) {
+            const auto labels = panel.findChildren<QLabel *>();
+            return std::any_of(labels.begin(), labels.end(), [&](const QLabel *label) {
+                return label->isVisible() && label->text() == caption;
+            });
+        };
+        check(visible(QStringLiteral("Permission needed")), "surface the pending request in the compact pill");
+        panel.toggle();
+        wait(430);
+        check(visible(QStringLiteral("Agent sessions")) &&
+              visible(QStringLiteral("Permission needed · Test project")), "show the session card in Control center");
+        AgentStatus reader(nullptr);
+        reader.setEnabled(true);
+        check(reader.sessions().size() == 1 && reader.sessions().front().token == token,
+              "read a live request token");
+        const auto session = reader.sessions().front();
+        check(reader.sendReply(session, QStringLiteral("once")) && !reader.sendReply(session, QStringLiteral("once")),
+              "enqueue one explicit reply per request");
+        save(key, {{QStringLiteral("client"), QStringLiteral("OpenCode")},
+                   {QStringLiteral("state"), QStringLiteral("working")}});
+        wait(300);
+        check(visible(QStringLiteral("Working")) && !reader.sendReply(session, QStringLiteral("once")),
+              "observe the replacement status and reject stale requests");
+        const auto questionToken = QString(32, u'c');
+        const QJsonObject question{{QStringLiteral("question"), QStringLiteral("What should be included?")},
+            {QStringLiteral("options"), QJsonArray{QStringLiteral("Logs"), QStringLiteral("Readme")}},
+            {QStringLiteral("multiple"), true}, {QStringLiteral("custom"), true}};
+        save(key, {{QStringLiteral("client"), QStringLiteral("OpenCode")},
+                   {QStringLiteral("state"), QStringLiteral("question")}, {QStringLiteral("token"), questionToken},
+                   {QStringLiteral("questions"), QJsonArray{question}}});
+        wait(300);
+        const auto buttons = panel.findChildren<QAbstractButton *>();
+        const auto answerButton = std::find_if(buttons.cbegin(), buttons.cend(), [](const QAbstractButton *button) {
+            return button->isVisible() && button->text() == QStringLiteral("Answer");
+        });
+        check(answerButton != buttons.cend(), "show the OpenCode answer action");
+        QTimer::singleShot(0, &panel, [&] {
+            auto *dialog = panel.findChild<QDialog *>(QStringLiteral("AgentQuestion"));
+            check(dialog, "find the OpenCode answer form");
+            const auto options = dialog->findChildren<QCheckBox *>();
+            check(options.size() == 3, "display both choices and the custom answer option");
+            for (auto *option : options)
+                option->setChecked(true);
+            auto *typed = dialog->findChild<QLineEdit *>(QStringLiteral("AgentCustomAnswer"));
+            check(typed && typed->isEnabled(), "enable the custom answer field");
+            typed->setText(QStringLiteral("Add screenshots"));
+            for (auto *button : dialog->findChildren<QAbstractButton *>())
+                if (button->text() == QStringLiteral("Send answer") && button->isEnabled()) {
+                    button->click();
+                    return;
+                }
+            check(false, "send the combined answer from the form");
+        });
+        (*answerButton)->click();
+        QFile reply(AgentStatus::folder() + QStringLiteral("/replies/") + questionToken + QStringLiteral(".json"));
+        const QJsonArray expected{QJsonValue(QJsonArray{
+            QStringLiteral("Logs"), QStringLiteral("Readme"), QStringLiteral("Add screenshots")})};
+        check(reply.open(QIODevice::ReadOnly) &&
+              QJsonDocument::fromJson(reply.readAll()).object().value(QStringLiteral("answers")).toArray() == expected,
+              "deliver the selected and typed answers together");
+        check(QFile::remove(AgentStatus::folder() + u'/' + key + QStringLiteral(".json")),
+              "clear the answered request");
+        QJsonObject codex{{QStringLiteral("client"), QStringLiteral("Codex")},
+                          {QStringLiteral("title"), QStringLiteral("Test chat")},
+                          {QStringLiteral("activity"), QStringLiteral("Editing files")},
+                          {QStringLiteral("state"), QStringLiteral("working")}};
+        const auto started = QDateTime::currentMSecsSinceEpoch() - 20000;
+        codex.insert(QStringLiteral("started"), started);
+        save(key, codex);
+        wait(350);
+        check(visible(QStringLiteral("Codex · Test chat")) && visible(QStringLiteral("Working · 0:20 · Editing files")),
+              "show the Codex chat name, elapsed time, and current activity");
+        wait(1250);
+        check(!visible(QStringLiteral("Working · 0:20 · Editing files")), "advance the Codex timer between hooks");
+        codex.insert(QStringLiteral("state"), QStringLiteral("done"));
+        codex.insert(QStringLiteral("preview"), QStringLiteral("The report is ready."));
+        codex.insert(QStringLiteral("finished"), started + 23000);
+        save(key, codex);
+        wait(300);
+        check(visible(QStringLiteral("Task finished · 0:23")) && visible(QStringLiteral("The report is ready.")),
+              "show the completed turn and its reply preview in the expanded pill");
+        codex.insert(QStringLiteral("client"), QStringLiteral("OpenCode"));
+        codex.insert(QStringLiteral("title"), QStringLiteral("OpenCode test chat"));
+        save(key, codex);
+        wait(300);
+        check(visible(QStringLiteral("OpenCode test chat")) &&
+              visible(QStringLiteral("OpenCode · Task finished · 0:23")) && visible(QStringLiteral("The report is ready.")),
+              "lead with the OpenCode chat name above the client and elapsed time");
+        panel.toggle();
+        wait(2500); // Let the earlier "Reply sent" status clear before checking the compact pill.
+        check(!panel.isExpanded(), "collapse to the compact pill");
+        const auto finished = QDateTime::currentMSecsSinceEpoch() - 8500;
+        codex.insert(QStringLiteral("title"), QStringLiteral("New session - 2026-12-03T17:04:53.740Z"));
+        codex.insert(QStringLiteral("finished"), finished);
+        codex.insert(QStringLiteral("started"), finished - 2000);
+        save(key, codex);
+        wait(350);
+        check(visible(QStringLiteral("New session")), "hide the autogenerated timestamp in the compact pill");
+        const auto summary = QStringLiteral("OpenCode · Task finished · 0:02 · The report is ready.");
+        const auto compact = panel.findChildren<QLabel *>();
+        check(std::any_of(compact.cbegin(), compact.cend(), [&](const QLabel *label) {
+            return label->isVisible() && (label->text() == summary || label->toolTip() == summary);
+        }), "keep the client, elapsed time, and preview on the second line");
+        const auto compactAction = [&](const QString &client = QStringLiteral("OpenCode")) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>())
+                if (button->isVisible() && button->accessibleName() == QStringLiteral("Open %1").arg(client))
+                    return button;
+            return nullptr;
+        };
+        check(compactAction() && compactAction()->width() >= 430 && compactAction()->height() >= 80,
+              "give the OpenCode preview a larger compact pill and a focus action");
+        wait(1450);
+        check(!visible(QStringLiteral("New session")), "expire the notice ten seconds after the OpenCode turn finished");
+        const auto longReply = QStringLiteral("The work is finished and all the checks passed. ").repeated(13);
+        QSize longPill;
+        for (const auto &client : {QStringLiteral("Codex"), QStringLiteral("OpenCode")}) {
+            codex.insert(QStringLiteral("client"), client);
+            codex.insert(QStringLiteral("finished"), QDateTime::currentMSecsSinceEpoch());
+            codex.insert(QStringLiteral("preview"), longReply);
+            save(key, codex);
+            wait(450);
+            const auto *action = compactAction(client);
+            check(action && action->width() > 432 && action->height() > 82,
+                  "expand the compact pill slightly for a long agent reply");
+            check(!longPill.isValid() || longPill == action->size(),
+                  "use the same long reply size in Codex and OpenCode");
+            longPill = action->size();
+        }
+        panel.toggle();
+        wait(900);
+        const auto previews = panel.findChildren<QLabel *>();
+        const auto shown = std::find_if(previews.cbegin(), previews.cend(), [](const QLabel *label) {
+            return label->isVisible() && label->text().startsWith(QStringLiteral("The work is finished"));
+        });
+        check(shown != previews.cend(), "show the reply inside the expanded card");
+        check(!(*shown)->text().isEmpty() && (*shown)->text().count(u'\n') <= 1 &&
+              (*shown)->toolTip() == longReply.trimmed(), "keep long replies to two lines in the expanded card");
+        panel.toggle();
+        wait(650);
+        codex.insert(QStringLiteral("state"), QStringLiteral("working"));
+        codex.insert(QStringLiteral("processId"), qint64(4294967294));
+        codex.remove(QStringLiteral("finished"));
+        save(key, codex);
+        wait(330);
+        check(compactAction(), "keep the focus action while OpenCode is working");
+        compactAction()->click();
+        wait(700);
+        check(!panel.isExpanded(), "handle the click in the compact pill");
+        const auto message = QStringLiteral("Couldn’t find the OpenCode window");
+        const auto afterClick = panel.findChildren<QLabel *>();
+        check(std::any_of(afterClick.cbegin(), afterClick.cend(), [&](const QLabel *label) {
+            return label->text() == message || label->toolTip() == message;
+        }), "report a closed OpenCode host window");
+        panel.toggle();
+        wait(650);
+        for (const auto &client : {QStringLiteral("Claude Code"), QStringLiteral("DeepSeek Harness")}) {
+            save(key, {{QStringLiteral("client"), client}, {QStringLiteral("state"), QStringLiteral("working")}});
+            wait(300);
+            const auto actions = panel.findChildren<QAbstractButton *>();
+            check(std::any_of(actions.cbegin(), actions.cend(), [&](const QAbstractButton *button) {
+                return button->isVisible() && button->text() == QStringLiteral("Open %1").arg(client);
+            }), "show a window action for each supported harness");
+        }
+        save(key, {{QStringLiteral("client"), QStringLiteral("DeepSeek Harness")},
+                   {QStringLiteral("state"), QStringLiteral("working")},
+                   {QStringLiteral("title"), QStringLiteral("Review project files")},
+                   {QStringLiteral("started"), QDateTime::currentMSecsSinceEpoch() - 8000},
+                   {QStringLiteral("activity"), QStringLiteral("Reading files · Step 2")}});
+        wait(350);
+        const auto details = panel.findChildren<QLabel *>();
+        check(visible(QStringLiteral("DeepSeek Harness · Review project files")) &&
+              std::any_of(details.cbegin(), details.cend(), [](const QLabel *label) {
+                  return label->isVisible() && label->text().startsWith(QStringLiteral("Working · 0:")) &&
+                      label->text().endsWith(QStringLiteral(" · Reading files · Step 2"));
+              }), "show the DeepSeek title, elapsed time, and current activity together");
+        const auto deepSeekFinished = QDateTime::currentMSecsSinceEpoch();
+        save(key, {{QStringLiteral("client"), QStringLiteral("DeepSeek Harness")},
+                   {QStringLiteral("state"), QStringLiteral("done")},
+                   {QStringLiteral("title"), QStringLiteral("Review project files")},
+                   {QStringLiteral("started"), deepSeekFinished - 8000},
+                   {QStringLiteral("finished"), deepSeekFinished},
+                   {QStringLiteral("preview"), QStringLiteral("The project files are ready.")}});
+        wait(350);
+        check(visible(QStringLiteral("Task finished · 0:08")) &&
+              visible(QStringLiteral("The project files are ready.")),
+              "show the finished DeepSeek timer and final answer preview");
+        check(QFile::remove(AgentStatus::folder() + u'/' + key + QStringLiteral(".json")), "clear the working fixture");
+        const auto expiryStart = QDateTime::currentMSecsSinceEpoch() - 8750;
+        const QStringList harnesses{QStringLiteral("Codex"), QStringLiteral("OpenCode"),
+            QStringLiteral("Claude Code"), QStringLiteral("DeepSeek Harness")};
+        const QStringList outcomes{QStringLiteral("done"), QStringLiteral("interrupted"),
+            QStringLiteral("error"), QStringLiteral("done")};
+        for (qsizetype i = 0; i < harnesses.size(); ++i)
+            save(QString(64, QChar(char16_t(u'c' + i))), {{QStringLiteral("client"), harnesses.at(i)},
+                {QStringLiteral("state"), outcomes.at(i)}, {QStringLiteral("finished"), expiryStart}});
+        save(key, {{QStringLiteral("client"), QStringLiteral("OpenCode")}, {QStringLiteral("state"), QStringLiteral("question")},
+                   {QStringLiteral("finished"), expiryStart}});
+        wait(330);
+        check(reader.sessions().size() == 5, "keep fresh agent outcomes and the pending request");
+        wait(1150);
+        check(reader.sessions().size() == 1 && reader.sessions().front().state == QStringLiteral("question"),
+              "expire each harness outcome after ten seconds and keep pending requests");
+        std::puts("Agent Status requests, ten-second notices, chat timers, and reply previews passed.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--settings-scroll")) {
         QTemporaryDir directory;
         QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
@@ -778,6 +1014,17 @@ int main(int argc, char **argv)
         check(island.windowOpacity() == (shortcutNotification ? 0 : 1), "restore visibility after the final notification");
         check(sawRetraction == (shortcutNotification && windowsAnimationsEnabled()),
             "play the final droplet only when returning to shortcut-hidden mode");
+        island.showWindowsNotificationForTest({QStringLiteral("Test app"), QStringLiteral("Clickable alert"),
+            {}, {}, QStringLiteral("WinLook.Fixture.UnregisteredSender")});
+        wait(500);
+        const auto buttons = island.findChildren<QAbstractButton *>();
+        const auto sender = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto *button) {
+            return button->isVisible() && button->accessibleName().contains(QStringLiteral("Open sending app"));
+        });
+        check(sender != buttons.cend(), "expose the sender launch action on the notification");
+        (*sender)->click();
+        wait(500);
+        check(!banner->isVisible(), "dismiss the notification when clicking to open its sender");
         std::puts("Windows notification pill verified");
         return 0;
     }

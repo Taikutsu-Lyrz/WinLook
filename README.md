@@ -56,6 +56,7 @@ Open **All settings → Plugins** to view installed and available add-ons. WinLo
 | **Desktop Lyrics** | Displays synced lyrics and lets you adjust their appearance, placement, and timing. |
 | **Chrome companion** | Adds YouTube and YouTube Music playback data and controls after pairing. |
 | **File Converter** | Converts dropped files offline through a separate executable. |
+| **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
 
 ## Share files
 
@@ -134,3 +135,5 @@ WinLook and LanDrop are developed by Taikutsu Lyrz. Taikutsu Lyrz also designed 
 - **Weather and typography.** Open-Meteo provides the weather data. The Nunito Project Authors distribute Nunito under the SIL Open Font License. [Open-Meteo](https://open-meteo.com/) · [Nunito](https://github.com/googlefonts/nunito) · [Font license](assets/Nunito-OFL.txt)
 
 Third-party components retain their own licenses. See [third-party notices and source links](THIRD_PARTY.md) and the [release checklist](RELEASING.md).
+
+The Agent Status plugin was inspired by [OpenBar](https://github.com/wrr-studio/OpenBar).

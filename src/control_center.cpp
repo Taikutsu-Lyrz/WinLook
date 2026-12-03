@@ -1,4 +1,5 @@
 #include "control_center.h"
+#include "agent_status.h"
 #include "crisp_text.h"
 #include "desktop_lyrics.h"
 #include "browser_bridge.h"
@@ -18,6 +19,9 @@
 #include <QBuffer>
 #include <QCache>
 #include <QChronoTimer>
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QClipboard>
 #include <QCursor>
 #include <QDateTime>
 #include <QDeadlineTimer>
@@ -50,6 +54,7 @@
 #include <QLinearGradient>
 #include <QMimeData>
 #include <QHideEvent>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
@@ -57,6 +62,8 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QProcess>
+#include <QRadioButton>
 #include <QPromise>
 #include <QQueue>
 #include <QRegularExpression>
@@ -93,6 +100,7 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <windows.h>
 #include <lm.h>
@@ -110,6 +118,8 @@ constexpr int lyricsStatusHeight = 26;
 constexpr QSize lyricsStatusPill(playingPill.width(), playingPill.height() + lyricsStatusHeight);
 constexpr QSize focusPill(210, 54);
 constexpr QSize alertPill(388, 74);
+constexpr QSize agentPill(432, 82);
+const auto agentStatusPluginId = QStringLiteral("agent-status");
 constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 392;
 constexpr int quickColumns = 3;
@@ -269,6 +279,52 @@ void fitText(QLabel *label, const QString &value, int width)
     label->setText(label->fontMetrics().elidedText(value, Qt::ElideRight, width));
     label->setToolTip(label->text() == value ? QString() : value);
 }
+
+QStringList previewLines(const QString &text, const QFont &font, int width, int maximumLines)
+{
+    QTextLayout layout(text, font);
+    QTextOption options;
+    options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    layout.setTextOption(options);
+    QStringList lines;
+    layout.beginLayout();
+    for (int index = 0; index < maximumLines; ++index) {
+        auto line = layout.createLine();
+        if (!line.isValid())
+            break;
+        line.setLineWidth(qMax(1, width));
+        const bool truncated = index + 1 == maximumLines && line.textStart() + line.textLength() < text.size();
+        lines.append(truncated ? QFontMetrics(font).elidedText(text.sliced(line.textStart()), Qt::ElideRight, width)
+                               : text.mid(line.textStart(), line.textLength()).trimmed());
+    }
+    layout.endLayout();
+    return lines;
+}
+
+class AgentReplyLabel final : public CrispLabel {
+public:
+    AgentReplyLabel(QString text, const QColor &ink) : CrispLabel({}, ink), reply(std::move(text))
+    {
+        setObjectName(QStringLiteral("AgentReplyPreview"));
+        setFont(uiFont(11));
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setWordWrap(true);
+        setFixedHeight(2 * (fontMetrics().height() + 1));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        CrispLabel::resizeEvent(event);
+        const auto lines = previewLines(reply, font(), contentsRect().width(), 2);
+        setText(lines.join(u'\n'));
+        setToolTip(text() == reply ? QString() : reply);
+    }
+
+private:
+    QString reply;
+};
 
 QString timeText(qint64 milliseconds)
 {
@@ -789,6 +845,59 @@ private:
 
     Theme theme;
     QString title;
+};
+
+template<class Button>
+class ThemedChoice final : public Button {
+public:
+    ThemedChoice(const Theme &theme, const QString &label, QWidget *parent)
+        : Button(label, parent), theme(theme)
+    {
+        this->setAccessibleName(label);
+        this->setToolTip(label);
+        this->setFont(uiFont(13, QFont::DemiBold));
+        this->setFixedHeight(36);
+        this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        this->setCursor(Qt::PointingHandCursor);
+        this->setAttribute(Qt::WA_Hover);
+        enableClickSound(this);
+    }
+
+protected:
+    bool hitButton(const QPoint &position) const override { return this->rect().contains(position); }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setFont(this->font());
+        const QRectF area(this->rect());
+        const bool checked = this->isChecked();
+        const bool focused = this->hasFocus();
+        const auto fill = checked ? theme.hover : this->underMouse() ? theme.quick : theme.card;
+        roundRect(painter, area, fill, 9, focused ? theme.subtle : QColor());
+
+        constexpr bool single = std::is_same_v<Button, QRadioButton>;
+        const QRectF mark(10, area.center().y() - 8, 16, 16);
+        roundRect(painter, mark, checked ? theme.inverse : theme.shell,
+                  single ? 8 : 4, checked ? QColor() : theme.subtle);
+        const auto center = mark.center();
+        if (checked && single) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(theme.inverseInk);
+            painter.drawEllipse(center, 3.5, 3.5);
+        } else if (checked) {
+            painter.setPen(QPen(theme.inverseInk, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPolyline(QPolygonF({center + QPointF(-4, 0), center + QPointF(-1, 3), center + QPointF(4, -3)}));
+        }
+        const auto label = area.adjusted(35, 0, -10, 0);
+        drawCrispText(painter, label, Qt::AlignLeft,
+            painter.fontMetrics().elidedText(this->text(), Qt::ElideRight, int(label.width())),
+            this->isEnabled() ? theme.foreground : theme.subtle);
+    }
+
+private:
+    Theme theme;
 };
 
 class SelectorRow : public QAbstractButton {
@@ -2846,6 +2955,12 @@ struct ControlCenter::State {
         QWidget *approval = nullptr;
     };
     UpdateCard panelUpdate, settingsUpdate;
+    AgentStatus agentStatus{window};
+    std::optional<AgentSession> compactAgent;
+    QTimer agentClock;
+    QList<QPair<QPointer<QLabel>, AgentSession>> agentTimes;
+    QPointer<QWidget> agentCard;
+    QPointer<QVBoxLayout> agentRows;
     QWidget *updatePreferences = nullptr;
     QString offeredNotes, installedNotes;
     int updateDownloadPercent = -1;
@@ -3637,7 +3752,8 @@ struct ControlCenter::State {
 
     bool shouldOpenOnHover() const
     {
-        return !showTransferReceipt() && onboarding != Onboarding::Falling && (hoverEnabled() ||
+        return !(notificationShowing && !currentNotification.appId.isEmpty()) &&
+            !showTransferReceipt() && onboarding != Onboarding::Falling && (hoverEnabled() ||
             (onboarding == Onboarding::Welcome && welcomeUnobstructed()));
     }
 
@@ -3908,6 +4024,23 @@ struct ControlCenter::State {
                 cancelUpdateDownload->trigger();
         });
         QObject::connect(target, &QAbstractButton::clicked, window, [this, targetScreen = QPointer<QScreen>(screen)] {
+            if (notificationShowing && !currentNotification.appId.isEmpty()) {
+                openDelay.stop();
+                const auto appId = currentNotification.appId;
+                currentNotification = {};
+                notificationDuration.stop();
+                updateCompactStatus();
+                if (!WindowsNotifications::openSender(appId))
+                    window->showStatus(QStringLiteral("Couldn’t open the sending app"));
+                return;
+            }
+            if (compactAgent) {
+                openDelay.stop();
+                for (auto *mirror : std::as_const(monitorPills))
+                    mirror->stopHoverOpen();
+                openAgent(*compactAgent);
+                return;
+            }
             if (showTransferReceipt()) {
                 openTransferReceipt();
                 return;
@@ -5695,6 +5828,384 @@ struct ControlCenter::State {
         }
     }
 
+    void styleAgentDialog(QDialog &dialog) const
+    {
+        auto palette = dialog.palette();
+        palette.setColor(QPalette::Window, theme.shell);
+        palette.setColor(QPalette::Base, theme.card);
+        palette.setColor(QPalette::WindowText, theme.foreground);
+        palette.setColor(QPalette::Text, theme.foreground);
+        dialog.setPalette(palette);
+        dialog.setAutoFillBackground(true);
+    }
+
+    std::optional<QJsonArray> answerAgentQuestion(const QJsonObject &question, bool last)
+    {
+        QDialog prompt(window);
+        styleAgentDialog(prompt);
+        prompt.setWindowTitle(QStringLiteral("OpenCode question"));
+        prompt.setObjectName(QStringLiteral("AgentQuestion"));
+        auto *layout = column(&prompt, QMargins(18, 18, 18, 18), 12);
+        auto *title = textLabel(question.value(QStringLiteral("question")).toString(), 13, theme.foreground, QFont::Bold);
+        title->setWordWrap(true);
+        layout->addWidget(title);
+        auto *scroll = new QScrollArea(&prompt);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        auto *body = new QWidget(scroll->viewport());
+        auto *choices = column(body, QMargins(8, 8, 8, 8), 6);
+        auto *group = new QButtonGroup(&prompt);
+        const bool multiple = question.value(QStringLiteral("multiple")).toBool();
+        group->setExclusive(!multiple);
+        QList<QPair<QAbstractButton *, QString>> options;
+        const auto addChoice = [&](const QString &value) {
+            QAbstractButton *choice = multiple ? static_cast<QAbstractButton *>(new ThemedChoice<QCheckBox>(theme, value, body))
+                                               : static_cast<QAbstractButton *>(new ThemedChoice<QRadioButton>(theme, value, body));
+            choices->addWidget(choice);
+            group->addButton(choice);
+            return choice;
+        };
+        for (const auto &item : question.value(QStringLiteral("options")).toArray()) {
+            const auto value = item.toString();
+            options.append({addChoice(value), value});
+        }
+        QAbstractButton *custom = nullptr;
+        QLineEdit *typed = nullptr;
+        if (question.value(QStringLiteral("custom")).toBool()) {
+            custom = addChoice(QStringLiteral("Type your own answer"));
+            typed = settingsField({}, QStringLiteral("Your answer"));
+            typed->setObjectName(QStringLiteral("AgentCustomAnswer"));
+            typed->setAccessibleName(QStringLiteral("Your answer"));
+            typed->setMaxLength(1000);
+            typed->setEnabled(false);
+            choices->addWidget(typed);
+            QObject::connect(custom, &QAbstractButton::toggled, typed, [typed](bool checked) {
+                typed->setEnabled(checked);
+                if (checked)
+                    typed->setFocus();
+            });
+            if (options.isEmpty())
+                custom->setChecked(true);
+        }
+        choices->addStretch();
+        scroll->setWidget(body);
+        layout->addWidget(scroll, 1);
+        auto *buttons = row(nullptr, 8);
+        buttons->addStretch();
+        auto *cancel = actionButton(QStringLiteral("Cancel"));
+        auto *submit = actionButton(last ? QStringLiteral("Send answer") : QStringLiteral("Next"), true);
+        buttons->addWidget(cancel);
+        buttons->addWidget(submit);
+        layout->addLayout(buttons);
+        const auto selection = [&] {
+            QJsonArray answers;
+            for (const auto &[choice, value] : options)
+                if (choice->isChecked())
+                    answers.append(value);
+            if (custom && custom->isChecked()) {
+                const auto value = typed->text().trimmed();
+                if (value.isEmpty())
+                    return QJsonArray();
+                if (!answers.contains(value))
+                    answers.append(value);
+            }
+            return answers;
+        };
+        const auto validate = [&] { submit->setEnabled(!selection().isEmpty()); };
+        QObject::connect(group, &QButtonGroup::buttonToggled, &prompt, validate);
+        if (typed)
+            QObject::connect(typed, &QLineEdit::textChanged, &prompt, validate);
+        QObject::connect(cancel, &QToolButton::clicked, &prompt, &QDialog::reject);
+        QObject::connect(submit, &QToolButton::clicked, &prompt, &QDialog::accept);
+        validate();
+        prompt.resize(480, 370);
+        if (prompt.exec() != QDialog::Accepted)
+            return std::nullopt;
+        return selection();
+    }
+
+    void replyToAgent(const AgentSession &session)
+    {
+        if (!pluginEnabled(agentStatusPluginId) ||
+            !option(QStringLiteral("AgentStatusReplies"), false).toBool())
+            return;
+        QString decision;
+        QJsonArray answers;
+        if (session.state == QStringLiteral("approval")) {
+            QMessageBox prompt(QMessageBox::Question, QStringLiteral("OpenCode permission"), session.detail,
+                               QMessageBox::NoButton, window);
+            prompt.setTextFormat(Qt::PlainText);
+            auto *allow = prompt.addButton(QStringLiteral("Allow once"), QMessageBox::AcceptRole);
+            auto *deny = prompt.addButton(QStringLiteral("Deny"), QMessageBox::DestructiveRole);
+            prompt.setDefaultButton(prompt.addButton(QMessageBox::Cancel));
+            prompt.exec();
+            if (prompt.clickedButton() == allow)
+                decision = QStringLiteral("once");
+            else if (prompt.clickedButton() == deny)
+                decision = QStringLiteral("reject");
+        } else {
+            for (qsizetype index = 0; index < session.questions.size(); ++index) {
+                const auto answer = answerAgentQuestion(session.questions.at(index).toObject(),
+                                                        index + 1 == session.questions.size());
+                if (!answer || answer->isEmpty())
+                    return;
+                answers.append(*answer);
+            }
+            if (!answers.isEmpty())
+                decision = QStringLiteral("answer");
+        }
+        if (!decision.isEmpty()) {
+            const bool sent = pluginEnabled(agentStatusPluginId) &&
+                option(QStringLiteral("AgentStatusReplies"), false).toBool() &&
+                agentStatus.sendReply(session, decision, answers);
+            window->showStatus(sent ? QStringLiteral("Reply sent to OpenCode")
+                                     : QStringLiteral("This OpenCode request is no longer available"));
+        }
+    }
+
+    void connectAgentClients()
+    {
+        if (!pluginEnabled(agentStatusPluginId))
+            return;
+        QDialog dialog(window);
+        styleAgentDialog(dialog);
+        dialog.setWindowTitle(QStringLiteral("Connect agent clients"));
+        dialog.setObjectName(QStringLiteral("AgentClientSetup"));
+        auto *layout = column(&dialog, QMargins(18, 18, 18, 18), 10);
+        auto *intro = textLabel(QStringLiteral("Select the clients you want WinLook to connect."), 13, theme.foreground);
+        intro->setWordWrap(true);
+        layout->addWidget(intro);
+        const QList<QPair<QString, QString>> clients{
+            {QStringLiteral("codex"), QStringLiteral("Codex")},
+            {QStringLiteral("claude"), QStringLiteral("Claude Code")},
+            {QStringLiteral("opencode"), QStringLiteral("OpenCode")},
+            {QStringLiteral("deepseek"), QStringLiteral("DeepSeek Harness")}};
+        QList<QCheckBox *> picks;
+        const auto saved = option(QStringLiteral("AgentStatusClients"), {}).toStringList();
+        for (const auto &[id, name] : clients) {
+            auto *pick = new ThemedChoice<QCheckBox>(theme, name, &dialog);
+            pick->setChecked(saved.contains(id));
+            layout->addWidget(pick);
+            picks.append(pick);
+        }
+        auto *profile = settingsField(option(QStringLiteral("AgentStatusDeepSeekProfile"), QStringLiteral("auto")).toString(),
+                                      QStringLiteral("auto"));
+        profile->setAccessibleName(QStringLiteral("DeepSeek profile"));
+        profile->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[a-zA-Z0-9_-]{1,48}")), profile));
+        auto *profileRow = new QWidget(&dialog);
+        auto *profileLayout = row(profileRow, 8);
+        profileLayout->addWidget(textLabel(QStringLiteral("DeepSeek profile"), 12, theme.foreground));
+        profileLayout->addWidget(profile, 1);
+        layout->addWidget(profileRow);
+        auto *result = textLabel({}, 11, theme.subtle);
+        result->setWordWrap(true);
+        result->setObjectName(QStringLiteral("AgentSetupResult"));
+        layout->addWidget(result);
+        auto *buttons = row(nullptr, 8);
+        auto *copy = actionButton(QStringLiteral("Copy setup instructions"));
+        auto *verify = actionButton(QStringLiteral("Verify setup"));
+        auto *connectButton = actionButton(QStringLiteral("Connect selected"), true);
+        buttons->addWidget(copy);
+        buttons->addStretch();
+        buttons->addWidget(verify);
+        buttons->addWidget(connectButton);
+        layout->addLayout(buttons);
+
+        const auto chosen = [&] {
+            QStringList ids;
+            for (qsizetype i = 0; i < clients.size(); ++i)
+                if (picks.at(i)->isChecked())
+                    ids.append(clients.at(i).first);
+            return ids;
+        };
+        QProcess process(&dialog);
+        process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+            args->flags |= CREATE_NO_WINDOW;
+        });
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &dialog, [&] { process.kill(); });
+        const auto script = QCoreApplication::applicationDirPath() + QStringLiteral("/agent-status/setup.mjs");
+        const auto checkReady = [&] {
+            const bool available = process.state() == QProcess::NotRunning && !chosen().isEmpty() &&
+                (!picks.back()->isChecked() || profile->hasAcceptableInput());
+            profileRow->setVisible(picks.back()->isChecked());
+            connectButton->setEnabled(available);
+            verify->setEnabled(available);
+            copy->setEnabled(available);
+        };
+        for (auto *pick : picks)
+            QObject::connect(pick, &QCheckBox::toggled, &dialog, checkReady);
+        QObject::connect(profile, &QLineEdit::textChanged, &dialog, checkReady);
+        QObject::connect(&process, &QProcess::stateChanged, &dialog, checkReady);
+        QObject::connect(&process, &QProcess::errorOccurred, &dialog, [&](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+                result->setText(QStringLiteral("Couldn’t run setup. Copy the instructions for manual setup."));
+        });
+        QJsonArray setupRows;
+        const auto showResults = [&] {
+            QStringList lines;
+            for (const auto &row : setupRows) {
+                const auto entry = row.toObject();
+                const auto id = entry.value(QStringLiteral("client")).toString();
+                const auto client = std::find_if(clients.cbegin(), clients.cend(), [&](const auto &pair) { return pair.first == id; });
+                if (client == clients.cend())
+                    continue;
+                const bool configured = entry.value(QStringLiteral("ok")).toBool();
+                const auto folder = AgentStatus::folder();
+                const auto seen = folder.isEmpty() ? QDateTime() :
+                    QFileInfo(QDir(folder).filePath(id + QStringLiteral(".connected"))).lastModified();
+                const auto message = configured && seen.isValid()
+                    ? QStringLiteral("Adapter reported in at %1.").arg(seen.toLocalTime().toString(QStringLiteral("MMM d, HH:mm")))
+                    : entry.value(QStringLiteral("message")).toString().left(300);
+                lines.append(QStringLiteral("%1 · %2").arg(client->second, message));
+            }
+            const auto message = lines.isEmpty() ? QStringLiteral("Setup did not finish. Copy the instructions to continue.")
+                                                : lines.join(u'\n');
+            if (result->text() != message)
+                result->setText(message);
+        };
+        QTimer liveCheck;
+        liveCheck.setInterval(1000);
+        QObject::connect(&liveCheck, &QTimer::timeout, &dialog, showResults);
+        QObject::connect(&process, &QProcess::finished, &dialog, [&](int, QProcess::ExitStatus) {
+            timeout.stop();
+            setupRows = QJsonDocument::fromJson(process.readAllStandardOutput()).array();
+            showResults();
+            if (!setupRows.isEmpty())
+                liveCheck.start();
+        });
+        const auto run = [&](const QString &action) {
+            liveCheck.stop();
+            const auto node = QStandardPaths::findExecutable(QStringLiteral("node.exe"));
+            if (node.isEmpty() || !QFileInfo::exists(script)) {
+                result->setText(QStringLiteral("Node.js or the setup adapter is missing. Copy the instructions to continue."));
+                return;
+            }
+            store(QStringLiteral("AgentStatusClients"), chosen());
+            store(QStringLiteral("AgentStatusDeepSeekProfile"), profile->text());
+            result->setText(QStringLiteral("Checking selected clients…"));
+            process.start(node, {script, action, chosen().join(u','), profile->text()});
+            timeout.start(85000);
+        };
+        QObject::connect(connectButton, &QToolButton::clicked, &dialog, [&] { run(QStringLiteral("connect")); });
+        QObject::connect(verify, &QToolButton::clicked, &dialog, [&] { run(QStringLiteral("verify")); });
+        QObject::connect(copy, &QToolButton::clicked, &dialog, [&] {
+            liveCheck.stop();
+            const auto powerShellQuote = [](QString value) {
+                return value.replace(u'\'', QStringLiteral("''"));
+            };
+            const auto ids = chosen().join(u',');
+            const auto instructions = QStringLiteral(
+                "Connect these WinLook Agent Status clients only: %1. Run these PowerShell commands:\n"
+                "& node.exe '%2' connect '%1' '%3'\n"
+                "& node.exe '%2' verify '%1' '%3'\n"
+                "If setup reports a conflict, read README.md beside setup.mjs and merge only the WinLook entries "
+                "into the existing config. Preserve all existing hooks, plugins, and credentials. If Node.js is missing, "
+                "install Node.js before running the commands. "
+                "Restart the selected clients. In Codex, open Settings → Hooks (or /hooks in the CLI) and review the WinLook hooks. "
+                "Send a short test prompt in each client "
+                "and verify that WinLook receives a fresh signal.").arg(ids, powerShellQuote(script),
+                    powerShellQuote(picks.back()->isChecked() ? profile->text() : QStringLiteral("auto")));
+            QApplication::clipboard()->setText(instructions);
+            result->setText(QStringLiteral("Setup and verification instructions copied."));
+        });
+        checkReady();
+        dialog.resize(575, 340);
+        dialog.exec();
+        QObject::disconnect(&process, nullptr, &dialog, nullptr);
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(1000);
+        }
+    }
+
+    QString agentSessionStatus(const AgentSession &session) const
+    {
+        auto label = AgentStatus::label(session.state);
+        if ((session.started > 0 || session.client == QStringLiteral("Codex")) && session.state == QStringLiteral("done"))
+            label = QStringLiteral("Task finished");
+        if (session.started > 0) {
+            const auto end = session.finished > 0 ? session.finished : QDateTime::currentMSecsSinceEpoch();
+            if (end >= session.started)
+                label += QStringLiteral(" · %1").arg(timeText(end - session.started));
+        }
+        if (!session.activity.isEmpty())
+            label += QStringLiteral(" · ") + session.activity;
+        return label;
+    }
+
+    QString agentCardStatus(const AgentSession &session) const
+    {
+        const auto label = agentSessionStatus(session);
+        if (session.client == QStringLiteral("OpenCode") && (!session.title.isEmpty() ||
+            (session.started > 0 && !session.project.isEmpty())))
+            return QStringLiteral("%1 · %2").arg(session.client, label);
+        if (session.client != QStringLiteral("Codex") && !session.started && !session.project.isEmpty())
+            return QStringLiteral("%1 · %2").arg(label, session.project);
+        return label;
+    }
+
+    void openAgent(const AgentSession &session)
+    {
+        if (!focusAgentWindow(session.client, session.processId, session.windowsTerminal, session.title))
+            window->showStatus(QStringLiteral("Couldn’t find the %1 window").arg(session.client));
+    }
+
+    void refreshAgentCard()
+    {
+        if (!agentRows || !agentCard)
+            return;
+        agentTimes.clear();
+        while (auto *item = agentRows->takeAt(0)) {
+            if (auto *widget = item->widget()) {
+                widget->hide();
+                widget->deleteLater();
+            }
+            delete item;
+        }
+        const auto &sessions = agentStatus.sessions();
+        for (const auto &session : sessions.first(qMin<qsizetype>(6, sessions.size()))) {
+            auto *entry = new QWidget(agentCard);
+            auto *line = row(entry, 10);
+            auto *copy = column(nullptr, {}, 2);
+            const bool hasChatDetails = session.started > 0 || session.client == QStringLiteral("Codex");
+            const auto name = hasChatDetails
+                ? (session.title.isEmpty() ? session.project : session.title) : QString();
+            const bool openCodeTitle = session.client == QStringLiteral("OpenCode") && !name.isEmpty();
+            auto *heading = textLabel(name.isEmpty() ? session.client : openCodeTitle ? name
+                : QStringLiteral("%1 · %2").arg(session.client, name),
+                                      13, theme.foreground, QFont::Bold);
+            heading->setWordWrap(true);
+            copy->addWidget(heading);
+            auto *stateLabel = textLabel(agentCardStatus(session), 11, theme.subtle);
+            stateLabel->setWordWrap(true);
+            copy->addWidget(stateLabel);
+            if (session.started > 0 && !session.finished)
+                agentTimes.append({stateLabel, session});
+            if (!session.preview.isEmpty())
+                copy->addWidget(new AgentReplyLabel(session.preview.simplified(), theme.subtle));
+            if (session.replyFailed)
+                copy->addWidget(textLabel(QStringLiteral("OpenCode couldn’t deliver the reply"), 11, theme.subtle));
+            line->addLayout(copy, 1);
+            if (!session.token.isEmpty() && option(QStringLiteral("AgentStatusReplies"), false).toBool()) {
+                auto *reply = actionButton(session.state == QStringLiteral("approval")
+                                           ? QStringLiteral("Review") : QStringLiteral("Answer"), true);
+                line->addWidget(reply);
+                QObject::connect(reply, &QToolButton::clicked, window, [this, session] { replyToAgent(session); });
+            }
+            auto *open = actionButton(QStringLiteral("Open %1").arg(session.client));
+            line->addWidget(open);
+            QObject::connect(open, &QToolButton::clicked, window, [this, session] { openAgent(session); });
+            agentRows->addWidget(entry);
+        }
+        agentCard->setVisible(!sessions.isEmpty());
+        if (view == View::Panel && panel && panel->widget()) {
+            positionChildren();
+            window->update();
+        }
+    }
+
     void buildPanel()
     {
         panel = scroller();
@@ -5706,6 +6217,12 @@ struct ControlCenter::State {
         QObject::connect(transferCard->cancel, &QAbstractButton::clicked, window, [this] { cancelActiveTransfer(); });
         layout->addWidget(transferCard);
         buildUpdateCard(layout, panelUpdate);
+        auto *agents = settingsGroup(layout, QStringLiteral("Agent sessions"), {});
+        agentCard = agents->parentWidget();
+        auto *entries = new QWidget(agentCard);
+        agentRows = column(entries, {}, 8);
+        agents->addWidget(entries);
+        refreshAgentCard();
         auto *columns = row(moduleArea, panelGutter);
         for (int index = 0; index < maxPanelColumns; ++index) {
             auto *moduleColumn = new QWidget(moduleArea);
@@ -6452,18 +6969,18 @@ struct ControlCenter::State {
             return QFileInfo(appDir + QStringLiteral("/LanDrop/landrop-desktop.exe")).isExecutable();
         if (id == QStringLiteral("chrome-companion"))
             return QFileInfo(appDir + QStringLiteral("/chrome-extension/manifest.json")).isFile();
-        return id == QStringLiteral("desktop-lyrics");
+        return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId;
     }
 
     bool managedPlugin(const QString &id) const
     {
         return id == QStringLiteral("landrop") || id == QStringLiteral("desktop-lyrics") ||
-            id == QStringLiteral("chrome-companion") || id == converterPluginId;
+            id == QStringLiteral("chrome-companion") || id == converterPluginId || id == agentStatusPluginId;
     }
 
     bool pluginInstalled(const QString &id) const
     {
-        return !settings.value(pluginKey(id, QStringLiteral("Removed")), false).toBool() &&
+        return !settings.value(pluginKey(id, QStringLiteral("Removed")), id == agentStatusPluginId).toBool() &&
             (bundledPlugin(id) || (id == QStringLiteral("landrop") && LanDropBridge::installed()) ||
                 (id == converterPluginId && (!converterExecutable().isEmpty() || !nativeConverterExecutable().isEmpty())));
     }
@@ -6477,6 +6994,8 @@ struct ControlCenter::State {
     {
         settings.setValue(pluginKey(id, QStringLiteral("Removed")), !installed);
         settings.setValue(pluginKey(id, QStringLiteral("Enabled")), enabled);
+        if (id == agentStatusPluginId)
+            agentStatus.setEnabled(installed && enabled);
         if (id == QStringLiteral("desktop-lyrics") && desktopLyrics)
             desktopLyrics->setPluginEnabled(enabled);
         if (id == QStringLiteral("chrome-companion") && browser)
@@ -6514,7 +7033,10 @@ struct ControlCenter::State {
             return;
         }
         if (id != QStringLiteral("landrop") || enabled) {
+            const bool promptForClients = id == agentStatusPluginId && installed && enabled && !pluginInstalled(id);
             applyPluginState(id, installed, enabled);
+            if (promptForClients)
+                QTimer::singleShot(0, window, [this] { connectAgentClients(); });
             return;
         }
         if (lanDropChanging || lanDropPlugin.busy())
@@ -6829,6 +7351,9 @@ struct ControlCenter::State {
         if (id == QStringLiteral("chrome-companion"))
             return {id, QStringLiteral("Chrome companion"), QStringLiteral("Add YouTube and YouTube Music metadata and playback controls to WinLook."),
                     {}, {}, {}, {}, 0};
+        if (id == agentStatusPluginId)
+            return {id, QStringLiteral("Agent Status"), QStringLiteral("See coding agent activity and requests for attention in the pill."),
+                    {}, {}, {}, {}, 0};
         if (id == converterPluginId)
             return {id, QStringLiteral("File Converter"), QStringLiteral("Convert images, documents, and other files offline with a connected converter."),
                     {}, {}, {}, {}, 0};
@@ -6949,7 +7474,7 @@ struct ControlCenter::State {
     {
         if (id == QStringLiteral("landrop"))
             return LanDropBridge::installedVersion();
-        if (id == QStringLiteral("desktop-lyrics"))
+        if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId)
             return QStringLiteral(WINLOOK_VERSION);
         if (id == converterPluginId)
             return !FileConverter::lightweightExecutable().isEmpty() ? QStringLiteral("Image converter installed")
@@ -6966,7 +7491,7 @@ struct ControlCenter::State {
         layout->addWidget(pluginPageHeading(QStringLiteral("Plugins")));
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
-                               QStringLiteral("desktop-lyrics"), converterPluginId}) {
+                               QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId}) {
             entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
@@ -7292,6 +7817,27 @@ struct ControlCenter::State {
         }
         addPluginActivity(package, entry.id);
         if (!landDropEntry) {
+            if (entry.id == agentStatusPluginId) {
+                addPluginDescription(package, QStringLiteral("Connect your clients using the included local adapters. "
+                    "WinLook receives active session states and pending OpenCode requests."));
+                auto *setup = actionButton(QStringLiteral("Open adapter folder"));
+                package->addWidget(setup, 0, Qt::AlignLeft);
+                QObject::connect(setup, &QToolButton::clicked, window, [] {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(QCoreApplication::applicationDirPath() + QStringLiteral("/agent-status")));
+                });
+                if (enabled) {
+                    auto *connectClients = actionButton(QStringLiteral("Connect clients"), true);
+                    package->addWidget(connectClients, 0, Qt::AlignLeft);
+                    QObject::connect(connectClients, &QToolButton::clicked, window, [this] { connectAgentClients(); });
+                    package->addWidget(settingsToggle(QStringLiteral("Allow OpenCode replies"), {}, {},
+                        QStringLiteral("EnabledSwitch"), option(QStringLiteral("AgentStatusReplies"), false).toBool(),
+                        [this](bool checked) {
+                            store(QStringLiteral("AgentStatusReplies"), checked);
+                            refreshAgentCard();
+                            return true;
+                        }));
+                }
+            }
             if (entry.id == QStringLiteral("chrome-companion"))
                 addPluginDescription(package, QStringLiteral("Extract the ZIP and load the extension folder in Chrome."));
             if (sideCards && entry.id == QStringLiteral("desktop-lyrics"))
@@ -7936,7 +8482,17 @@ struct ControlCenter::State {
         const auto closingImage = animateNotification && !showNotification ? primaryPill.miniNotification->grab() : QPixmap{};
         const auto *screen = display ? display.data() : QGuiApplication::primaryScreen();
         const auto notificationWidth = screen ? qMax(80, screen->availableGeometry().width() - padding * 2) : 460;
-        const bool showMusic = !showNotification && !wakeGreeting && !welcome && !alert && !transfer && !focus && playback.playing;
+        const auto &agents = agentStatus.sessions();
+        const bool showAgent = !sessionLocked && !agents.isEmpty() && !showNotification && !wakeGreeting &&
+            !welcome && !alert && !transfer && !focus && (!playback.playing ||
+                agents.front().started > 0 || agents.front().client == QStringLiteral("Codex") ||
+                agents.front().client == QStringLiteral("DeepSeek Harness") ||
+                agents.front().state == QStringLiteral("approval") || agents.front().state == QStringLiteral("question"));
+        const bool showMusic = !showAgent && !showNotification && !wakeGreeting && !welcome && !alert && !transfer && !focus && playback.playing;
+        compactAgent.reset();
+        if (showAgent && !hasIncoming && agents.front().state != QStringLiteral("approval") &&
+            agents.front().state != QStringLiteral("question"))
+            compactAgent = agents.front();
         using LyricState = DesktopLyrics::LookupFeedback;
         const bool showLyrics = showMusic && !hasIncoming && lyricsFeedback != LyricState::Idle;
         const bool searchingLyrics = lyricsFeedback == LyricState::Searching;
@@ -7944,10 +8500,10 @@ struct ControlCenter::State {
             : lyricsFeedback == LyricState::Found ? QStringLiteral("Lyrics found · Placing on desktop…")
             : lyricsFeedback == LyricState::Missing ? QStringLiteral("No timed lyrics found")
             : QStringLiteral("Lyrics search couldn’t finish");
-        const QSize size = hasIncoming ? incomingPill : wakeGreeting ? wakePill : welcome ? welcomePill
+        QSize size = hasIncoming ? incomingPill : wakeGreeting ? wakePill : welcome ? welcomePill
             : alert ? alertPill : transfer ? playingPill
             : showNotification ? primaryPill.miniNotification->setNotification(currentNotification, notificationRevision, notificationWidth)
-            : focus ? focusPill : showLyrics ? lyricsStatusPill
+            : showAgent ? agentPill : focus ? focusPill : showLyrics ? lyricsStatusPill
             : showMusic ? playingPill : idlePill;
         QString headline, detail;
         int percent = 0;
@@ -7986,6 +8542,17 @@ struct ControlCenter::State {
                 detail = QStringLiteral("Connecting to device…");
             else if (!code.isEmpty() && status == QStringLiteral("awaiting_accept"))
                 detail = QStringLiteral("Match Quick Share code %1").arg(code);
+        } else if (showAgent) {
+            const auto &session = agents.front();
+            const bool hasChatDetails = session.started > 0 || session.client == QStringLiteral("Codex");
+            const auto title = session.title.isEmpty() && hasChatDetails ? session.project : session.title;
+            const bool openCodeTitle = session.client == QStringLiteral("OpenCode") && !title.isEmpty();
+            headline = title.isEmpty() ? session.client : openCodeTitle ? title : QStringLiteral("%1 · %2").arg(session.client, title);
+            detail = agentSessionStatus(session);
+            if (openCodeTitle)
+                detail.prepend(session.client + QStringLiteral(" · "));
+            if (!session.preview.isEmpty())
+                detail += QStringLiteral(" · ") + session.preview.simplified();
         } else if (focus) {
             headline = timeText(focusRemaining() + 999);
             detail = QStringLiteral("Focus timer");
@@ -8008,13 +8575,25 @@ struct ControlCenter::State {
             panelReceipt->setVisible(receipt);
         if (settingsReceipt)
             settingsReceipt->setVisible(receipt);
+        QStringList agentReplyLines;
+        if (showAgent && !hasIncoming && !agents.front().preview.isEmpty()) {
+            constexpr int textMargins = 31;
+            const auto *label = primaryPill.miniArtist;
+            size.setWidth(qMin(notificationWidth, qBound(agentPill.width(),
+                label->fontMetrics().horizontalAdvance(detail) + textMargins, 480)));
+            agentReplyLines = previewLines(detail, label->font(), size.width() - textMargins, 2);
+            if (agentReplyLines.size() > 1)
+                size.rheight() += label->fontMetrics().height() + 1;
+        }
         const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
             - (canCancel ? 70 : 0) - (offerInstall || continueWelcome ? 122 : 0)
             - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
         forEachPill([&](PillWidgets &pill) {
             pill.compact->setAccessibleName(receipt ? QStringLiteral("Transfer completed. Open file location")
-                : showNotification ? QStringLiteral("%1. %2. %3").arg(
-                    currentNotification.app, currentNotification.title, currentNotification.body)
+                : showNotification ? QStringLiteral("%1. %2. %3 %4").arg(
+                    currentNotification.app, currentNotification.title, currentNotification.body,
+                    currentNotification.appId.isEmpty() ? QString() : QStringLiteral("Open sending app"))
+                : compactAgent ? QStringLiteral("Open %1").arg(compactAgent->client)
                 : welcome ? QStringLiteral("Welcome to WinLook. Open quick setup") : QStringLiteral("Open control center"));
             pill.miniHeader->setVisible(!showNotification);
             pill.miniNotification->setVisible(showNotification);
@@ -8024,7 +8603,15 @@ struct ControlCenter::State {
             pill.miniTitle->setAlignment(alignment);
             pill.miniArtist->setAlignment(alignment);
             fitText(pill.miniTitle, headline, textWidth);
-            fitText(pill.miniArtist, detail, textWidth);
+            const bool wrapReply = agentReplyLines.size() > 1;
+            pill.miniArtist->setWordWrap(wrapReply);
+            pill.miniArtist->setMinimumHeight(wrapReply ? 2 * (pill.miniArtist->fontMetrics().height() + 1) : 0);
+            if (wrapReply) {
+                pill.miniArtist->setText(agentReplyLines.join(u'\n'));
+                pill.miniArtist->setToolTip(detail);
+            } else {
+                fitText(pill.miniArtist, detail, textWidth);
+            }
             pill.miniTitle->setVisible(!headline.isEmpty());
             pill.miniArtist->setVisible(!detail.isEmpty());
             // Keep the music row centered within its original height while the background grows below it.
@@ -8404,6 +8991,9 @@ struct ControlCenter::State {
         packedPanelColumns = packingCapacity = 0;
         transferCard = nullptr;
         panelUpdate = {};
+        agentTimes.clear();
+        agentCard.clear();
+        agentRows.clear();
         volume = {};
         focusButton = outputButton = weatherCity = nullptr;
         focusSlider = nullptr;
@@ -8952,6 +9542,32 @@ ControlCenter::ControlCenter(QSettings &settings)
     connect(qApp, &QGuiApplication::primaryScreenChanged, this, restorePins);
     state->monitorIdentities = connectedMonitorIdentities();
     state->build();
+    state->agentClock.setInterval(1000);
+    state->agentClock.setTimerType(Qt::CoarseTimer);
+    connect(&state->agentClock, &QTimer::timeout, this, [this] {
+        if (!isVisible())
+            return;
+        if (state->view == View::Compact)
+            state->updateCompactStatus();
+        else if (state->view == View::Panel) {
+            for (const auto &[label, session] : std::as_const(state->agentTimes))
+                if (label)
+                    label->setText(state->agentCardStatus(session));
+        }
+    });
+    state->agentStatus.changed = [this] {
+        const auto &sessions = state->agentStatus.sessions();
+        const bool hasClock = std::any_of(sessions.cbegin(), sessions.cend(), [](const AgentSession &session) {
+            return session.started > 0 && session.finished == 0;
+        });
+        if (hasClock && !state->agentClock.isActive())
+            state->agentClock.start();
+        else if (!hasClock)
+            state->agentClock.stop();
+        state->refreshAgentCard();
+        state->updateCompactStatus();
+    };
+    state->agentStatus.setEnabled(state->pluginEnabled(agentStatusPluginId));
     place();
     QTimer::singleShot(0, this, [this] {
         if (state->windowsNotificationsEnabled() && !state->sessionLocked)

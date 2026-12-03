@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -222,7 +223,7 @@ struct WindowsNotifications::State {
                 if (lines.isEmpty())
                     continue;
                 const auto title = lines.takeFirst();
-                queueToast(appId, display, {name, title, lines.join(u' ').left(1024), {}});
+                queueToast(appId, display, {name, title, lines.join(u' ').left(1024), {}, key});
             } catch (const winrt::hresult_error &) {
                 // A sender can be uninstalled while Windows still retains its toast.
             }
@@ -299,6 +300,28 @@ WindowsNotifications::~WindowsNotifications() = default;
 WindowsNotifications::Access WindowsNotifications::access() const
 {
     return state->status;
+}
+
+bool WindowsNotifications::openSender(const QString &appId)
+{
+    if (appId.isEmpty() || appId.size() > 1024 || appId.contains(QChar::Null))
+        return false;
+    const auto identity = appId.toStdWString();
+    winrt::com_ptr<IShellItem> item;
+    if (SUCCEEDED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder, 0, identity.c_str(), IID_PPV_ARGS(item.put())))) {
+        PIDLIST_ABSOLUTE identifier = nullptr;
+        if (SUCCEEDED(SHGetIDListFromObject(item.get(), &identifier))) {
+            SHELLEXECUTEINFOW launch{};
+            launch.cbSize = sizeof(launch);
+            launch.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+            launch.lpIDList = identifier;
+            launch.nShow = SW_SHOWNORMAL;
+            const bool opened = ShellExecuteExW(&launch);
+            CoTaskMemFree(identifier);
+            return opened;
+        }
+    }
+    return false;
 }
 
 #ifdef WINLOOK_TEST_FIXTURE

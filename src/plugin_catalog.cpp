@@ -55,7 +55,7 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
         const auto asset = row.value(QStringLiteral("asset")).toString();
         const auto checksum = row.value(QStringLiteral("sha256")).toString();
         const auto size = assets.value(asset);
-        const bool bundledLyrics = id == QStringLiteral("desktop-lyrics") &&
+        const bool bundledComponent = (id == QStringLiteral("desktop-lyrics") || id == QStringLiteral("agent-status")) &&
             row.value(QStringLiteral("bundled")).toBool() && asset.isEmpty() && checksum.isEmpty();
         const auto provider = row.value(QStringLiteral("provider")).toString();
         const bool externalConverter = id == QStringLiteral("file-converter") &&
@@ -65,7 +65,7 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
             size > 0 && size <= maxPackage;
         if (!idPattern.match(id).hasMatch() || seen.contains(id) || name.isEmpty() || name.size() > 64 ||
             version.isEmpty() || version.size() > 40 || description.size() > 240 ||
-            (!validDownload && !bundledLyrics && !externalConverter))
+            (!validDownload && !bundledComponent && !externalConverter))
             continue;
         seen.insert(id);
         entries.append({id, name, description, version, asset, tag, checksum.toLower().toLatin1(), size});
