@@ -852,10 +852,25 @@ int main(int argc, char **argv)
         codex.remove(QStringLiteral("finished"));
         save(key, codex);
         wait(330);
-        check(compactAction(), "keep the focus action while OpenCode is working");
-        compactAction()->click();
-        wait(700);
-        check(!panel.isExpanded(), "handle the click in the compact pill");
+        auto *openCode = compactAction();
+        check(openCode, "keep the compact action while OpenCode is working");
+        sendPillMouse(openCode, QEvent::MouseButtonPress);
+        sendPillMouse(openCode, QEvent::MouseButtonRelease);
+        wait(650);
+        check(panel.isExpanded(), "a quick tap on OpenCode opens Control center");
+        panel.toggle();
+        wait(650);
+        openCode = compactAction();
+        check(openCode, "restore the compact action after collapsing");
+        sendPillMouse(openCode, QEvent::MouseButtonPress);
+        wait(230);
+        const auto *feedback = openCode->findChild<QWidget *>(QStringLiteral("PillHoldProgress"));
+        check(feedback && feedback->isVisible() &&
+              feedback->accessibleName() == QStringLiteral("Hold to open OpenCode"),
+              "show the harness in the hold prompt");
+        wait(440);
+        sendPillMouse(openCode, QEvent::MouseButtonRelease);
+        check(!panel.isExpanded(), "holding opens the agent action without expanding the pill");
         const auto message = QStringLiteral("Couldn’t find the OpenCode window");
         const auto afterClick = panel.findChildren<QLabel *>();
         check(std::any_of(afterClick.cbegin(), afterClick.cend(), [&](const QLabel *label) {
