@@ -33,6 +33,11 @@ $log = 'build/fixture/agent-status'
 $fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--agent-status' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
 Get-Content "$log.log", "$log.err"
 if ($fixture.ExitCode) { throw 'Agent Status verification failed' }
+$modulePath = Join-Path $PWD 'build/fixture/optional-plugins/Release'
+$log = 'build/fixture/optional-plugins'
+$fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList @('--optional-plugins', ('"{0}"' -f $modulePath)) -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+Get-Content "$log.log", "$log.err"
+if ($fixture.ExitCode) { throw 'Optional plugin verification failed' }
 Remove-Item Env:QT_QPA_PLATFORM, Env:QT_SCALE_FACTOR
 
 # Keep the helper binary and corresponding source pinned together.
@@ -58,6 +63,11 @@ $runtime = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter 'Microso
 if (!$runtime) { throw 'Visual C++ app-local runtime was not found' }
 Copy-Item "$($runtime.FullName)/*.dll" -Destination dist
 Copy-Item build/app/Release/WinLookConverter.exe -Destination release
+$optionalModules = @('WinLookVideoBookmarks.dll', 'WinLookNetworkMeter.dll')
+foreach ($module in $optionalModules) {
+    Copy-Item -LiteralPath "build/app/optional-plugins/Release/$module" -Destination release
+}
+Compress-Archive -Path 'dist/chrome-extension/*' -DestinationPath 'release/WinLook-Chrome-Companion.zip'
 
 $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
 if (!(Test-Path -LiteralPath $inno)) {
@@ -92,3 +102,18 @@ foreach ($file in @('WinLook.exe', 'Qt6Widgets.dll', 'platforms/qwindows.dll',
 }
 if ((Get-FileHash -LiteralPath "$target/WinLook.exe").Hash -ne
     (Get-FileHash -LiteralPath 'dist/WinLook.exe').Hash) { throw 'Installed executable mismatch' }
+foreach ($module in $optionalModules) {
+    if (Test-Path -LiteralPath "$target/$module") { throw "Setup unexpectedly included $module" }
+}
+$appData = $env:LOCALAPPDATA
+try {
+    $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'WinLookOptionalPluginSmoke'
+    New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
+    foreach ($module in $optionalModules) {
+        $asset = Join-Path $PWD "release/$module"
+        $pluginInstall = Start-Process -FilePath "$target/WinLook.exe" -ArgumentList @('--install-plugin', ('"{0}"' -f $asset)) -PassThru -Wait
+        if ($pluginInstall.ExitCode) { throw "Setup build rejected the published $module" }
+    }
+} finally {
+    $env:LOCALAPPDATA = $appData
+}

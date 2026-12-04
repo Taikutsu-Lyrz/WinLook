@@ -5,9 +5,12 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QQueue>
+#include <QPointer>
 #include <QTcpServer>
+#include <functional>
 
 class QSettings;
+class QTcpSocket;
 
 struct BrowserQueueItem {
     QString id;
@@ -40,7 +43,7 @@ struct BrowserTrack {
 class BrowserBridge : public QObject {
     Q_OBJECT
 public:
-    explicit BrowserBridge(QSettings &settings);
+    explicit BrowserBridge(QSettings &settings, quint16 listenPort = 47381);
     void setPluginEnabled(bool enabled);
     bool isPluginEnabled() const { return pluginEnabled; }
     QString pairingKey();
@@ -49,6 +52,9 @@ public:
     void favorite(const BrowserTrack &track, bool enabled);
     void play(const BrowserTrack &track, const QString &id);
     void control(const BrowserTrack &track, MediaCommand command);
+    using BookmarkReply = std::function<void(QJsonObject, QString)>;
+    void setBookmarksEnabled(bool enabled);
+    void requestBookmark(QJsonObject command, BookmarkReply reply);
 signals:
     void trackUpdated();
     void pluginAvailabilityChanged(bool enabled);
@@ -69,4 +75,16 @@ public:
     bool pluginEnabled = true;
     QHash<QString, BrowserTrack> tracks;
     QHash<QString, QQueue<Pending>> commands;
+
+private:
+    void bookmarkExchange(QTcpSocket *socket, const QJsonObject &body);
+    void dispatchBookmark();
+    void finishBookmark(QJsonObject result, const QString &error = {});
+
+    bool bookmarksEnabled = false;
+    QPointer<QTcpSocket> bookmarkPoll;
+    QJsonObject bookmarkCommand;
+    BookmarkReply bookmarkReply;
+    QString bookmarkRequestId;
+    quint16 listenPort;
 };

@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QStringList>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSet>
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <appmodel.h>
 #include <audiopolicy.h>
 #include <objbase.h>
@@ -48,11 +50,34 @@
 using namespace std::chrono_literals;
 using namespace winrt::Windows::Media::Control;
 
-bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle)
+namespace {
+bool isCodexDesktop(DWORD pid, QString *appId = nullptr)
+{
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+        return false;
+    wchar_t family[256]{};
+    UINT32 length = UINT32(std::size(family));
+    const auto result = GetPackageFamilyName(process, &length, family);
+    const bool codex = result == ERROR_SUCCESS && QString::fromWCharArray(family)
+        .startsWith(QStringLiteral("OpenAI.Codex_"), Qt::CaseInsensitive);
+    if (codex && appId) {
+        wchar_t application[256]{};
+        length = UINT32(std::size(application));
+        if (GetApplicationUserModelId(process, &length, application) == ERROR_SUCCESS)
+            *appId = QString::fromWCharArray(application);
+    }
+    CloseHandle(process);
+    return codex;
+}
+
+HWND findAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle,
+                     QString *fallbackAppId)
 {
     QString caption;
     QStringList executables;
-    if (client == QStringLiteral("Codex")) {
+    const bool codex = client == QStringLiteral("Codex");
+    if (codex) {
         caption = client;
         executables = {QStringLiteral("codex.exe")};
     } else if (client == QStringLiteral("OpenCode")) {
@@ -65,13 +90,13 @@ bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerm
         caption = QStringLiteral("DeepSeek");
         executables = {QStringLiteral("dsh.exe"), QStringLiteral("deepseek-harness.exe"), QStringLiteral("deepseek harness.exe")};
     } else {
-        return false;
+        return nullptr;
     }
     struct Process { DWORD parent; QString name; };
     QHash<DWORD, Process> processes;
     const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
-        return false;
+        return nullptr;
     PROCESSENTRY32W process{};
     process.dwSize = sizeof(process);
     for (bool more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process))
@@ -82,10 +107,13 @@ bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerm
     QSet<DWORD> agents;
     if (processId) {
         const auto name = processes.value(processId).name;
-        if (!executables.contains(name) && name != QStringLiteral("node.exe") && name != QStringLiteral("bun.exe"))
-            return false;
-        agents.insert(processId);
-    } else {
+        if (executables.contains(name) || name == QStringLiteral("node.exe") || name == QStringLiteral("bun.exe") ||
+            (codex && name == QStringLiteral("chatgpt.exe") && isCodexDesktop(processId)))
+            agents.insert(processId);
+        else if (!codex)
+            return nullptr;
+    }
+    if (agents.isEmpty()) {
         for (auto it = processes.cbegin(); it != processes.cend(); ++it) {
             if (executables.contains(it->name))
                 agents.insert(it.key());
@@ -108,11 +136,12 @@ bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerm
         const QSet<DWORD> &agents;
         const QString &caption;
         QString title;
+        bool codex;
+        bool terminal;
         HWND best = nullptr;
         int score = 0;
         bool tied = false;
-        bool terminal;
-    } windows{processes, hosts, agents, caption, sessionTitle, nullptr, 0, false, windowsTerminal};
+    } windows{processes, hosts, agents, caption, sessionTitle, codex, windowsTerminal};
     EnumWindows([](HWND hwnd, LPARAM context) -> BOOL {
         if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER))
             return TRUE;
@@ -125,18 +154,22 @@ bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerm
         const auto owner = choices.processes.value(pid);
         int score = 0;
         if (choices.agents.contains(pid))
-            score = 5;
+            score = 8;
         else if (choices.hosts.contains(pid))
-            score = 4;
+            score = 7;
+        else if (choices.codex && !choices.terminal &&
+                 (owner.name == QStringLiteral("chatgpt.exe") || owner.name == QStringLiteral("codex.exe")) &&
+                 isCodexDesktop(pid))
+            score = 5;
         else if (owner.name == QStringLiteral("conhost.exe") && choices.hosts.contains(owner.parent))
-            score = 3;
+            score = 6;
         else if (owner.name == QStringLiteral("windowsterminal.exe")) {
             wchar_t caption[256]{};
             GetWindowTextW(hwnd, caption, int(std::size(caption)));
             const auto title = QString::fromWCharArray(caption);
             if (!choices.title.isEmpty() && choices.title != QStringLiteral("New session") &&
                 title.contains(choices.title, Qt::CaseInsensitive))
-                score = 3;
+                score = 6;
             else if (title.contains(choices.caption, Qt::CaseInsensitive))
                 score = 2;
             else if (choices.terminal)
@@ -149,16 +182,58 @@ bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerm
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&windows));
-    if (!windows.best || windows.tied)
+    if (!windows.best && codex && !windowsTerminal && fallbackAppId) {
+        for (auto it = processes.cbegin(); it != processes.cend() && fallbackAppId->isEmpty(); ++it) {
+            if (it->name == QStringLiteral("chatgpt.exe") || it->name == QStringLiteral("codex.exe"))
+                isCodexDesktop(it.key(), fallbackAppId);
+        }
+    }
+    return windows.tied ? nullptr : windows.best;
+}
+
+bool activateAgentPackage(const QString &appId)
+{
+    if (appId.isEmpty())
         return false;
-    if (IsIconic(windows.best))
-        ShowWindowAsync(windows.best, SW_RESTORE);
-    if (SetForegroundWindow(windows.best))
+    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto apartment = qScopeGuard([initialized] { if (SUCCEEDED(initialized)) CoUninitialize(); });
+    winrt::com_ptr<IApplicationActivationManager> launcher;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(launcher.put()))))
+        return false;
+    CoAllowSetForegroundWindow(launcher.get(), nullptr);
+    DWORD process = 0;
+    return SUCCEEDED(launcher->ActivateApplication(reinterpret_cast<LPCWSTR>(appId.utf16()), nullptr, AO_NOERRORUI, &process));
+}
+}
+
+bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle)
+{
+    QString fallbackAppId;
+    const auto target = findAgentWindow(client, processId, windowsTerminal, sessionTitle, &fallbackAppId);
+    if (!target)
+        return activateAgentPackage(fallbackAppId);
+    if (IsIconic(target))
+        ShowWindowAsync(target, SW_RESTORE);
+    if (SetForegroundWindow(target))
         return true;
-    FLASHWINFO flash{sizeof(flash), windows.best, FLASHW_TRAY, 3, 0};
+    FLASHWINFO flash{sizeof(flash), target, FLASHW_TRAY, 3, 0};
     FlashWindowEx(&flash);
     return true;
 }
+
+#ifdef WINLOOK_TEST_FIXTURE
+bool codexTargetMatchesForTest(quint32 expectedPid)
+{
+    DWORD pid = 0;
+    QString fallbackAppId;
+    if (const auto target = findAgentWindow(QStringLiteral("Codex"), UINT32_MAX, false, {}, &fallbackAppId)) {
+        GetWindowThreadProcessId(target, &pid);
+        return pid == expectedPid;
+    }
+    QString expectedId;
+    return !fallbackAppId.isEmpty() && isCodexDesktop(expectedPid, &expectedId) && expectedId == fallbackAppId;
+}
+#endif
 
 namespace {
 struct Target {

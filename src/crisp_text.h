@@ -8,6 +8,7 @@
 #include <QStylePainter>
 #include <QTextLayout>
 #include <QToolButton>
+#include <QtMath>
 #include <utility>
 
 inline QPointF pixelAligned(const QPainter &painter, const QPointF &point)
@@ -75,6 +76,24 @@ class CrispLabel : public QLabel {
 public:
     CrispLabel(const QString &text, QColor ink) : QLabel(text), ink(std::move(ink)) {}
 
+    void wrapToWidth()
+    {
+        breakLongWords = true;
+        setWordWrap(true);
+        auto policy = sizePolicy();
+        policy.setHorizontalPolicy(QSizePolicy::Ignored);
+        policy.setHeightForWidth(true);
+        setSizePolicy(policy);
+    }
+
+    int heightForWidth(int width) const override
+    {
+        if (!breakLongWords)
+            return QLabel::heightForWidth(width);
+        QTextLayout layout(layoutText(), font());
+        return qCeil(wrapLines(layout, width));
+    }
+
 protected:
     void paintEvent(QPaintEvent *) override
     {
@@ -87,22 +106,9 @@ protected:
             return;
         }
 
-        auto content = text();
-        content.replace(u'\n', QChar::LineSeparator);
+        const auto content = layoutText();
         QTextLayout layout(content, font(), this);
-        QTextOption options;
-        options.setWrapMode(QTextOption::WordWrap);
-        layout.setTextOption(options);
-        qreal height = 0;
-        layout.beginLayout();
-        for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
-            line.setLineWidth(area.width());
-            line.setLeadingIncluded(true);
-            line.setPosition(QPointF(0, height));
-            height += line.height();
-        }
-        layout.endLayout();
-
+        const qreal height = wrapLines(layout, area.width());
         const auto align = alignment();
         const qreal available = qMax(0.0, area.height() - height);
         const qreal top = area.top() + (align.testFlag(Qt::AlignVCenter) ? available / 2
@@ -114,7 +120,31 @@ protected:
         }
     }
 private:
+    QString layoutText() const
+    {
+        auto content = text();
+        return content.replace(u'\n', QChar::LineSeparator);
+    }
+
+    qreal wrapLines(QTextLayout &layout, int width) const
+    {
+        QTextOption options;
+        options.setWrapMode(breakLongWords ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::WordWrap);
+        layout.setTextOption(options);
+        qreal height = 0;
+        layout.beginLayout();
+        for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
+            line.setLineWidth(qMax(1, width));
+            line.setLeadingIncluded(true);
+            line.setPosition(QPointF(0, height));
+            height += line.height();
+        }
+        layout.endLayout();
+        return height;
+    }
+
     QColor ink;
+    bool breakLongWords = false;
 };
 
 class CrispToolButton : public QToolButton {

@@ -24,6 +24,8 @@ Press **Ctrl+Alt+Space** from any app to reveal the compact pill on the displays
 
 Enable **Open Control center directly** in **Pill shortcut** to open the expanded panel in one keypress. Press the shortcut again to collapse it.
 
+In click-to-open mode, tap the compact pill to expand Control center. Hold it to open the app or folder behind an agent update, notification, or completed transfer.
+
 | Pill visibility | Behavior |
 | --- | --- |
 | **Always visible** | The compact pill stays on screen. |
@@ -57,6 +59,18 @@ Open **All settings → Plugins** to view installed and available add-ons. WinLo
 | **Chrome companion** | Adds YouTube and YouTube Music playback data and controls after pairing. |
 | **File Converter** | Converts dropped files offline through a separate executable. |
 | **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
+| **Video Bookmarks** | Save your spot in videos, articles, and PDFs from the pill. |
+| **Network Meter** | Show live download and upload rates for one Windows network adapter. |
+
+## Video Bookmarks
+
+1. In **All settings → Plugins**, select **Install** on Video Bookmarks. For an offline install, download `WinLookVideoBookmarks.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases) and select **Install from file**. Load or reload Chrome Companion 1.6.1 and pair it with WinLook.
+2. Select **Bookmark** in the pill’s **Quick Actions**. It captures a video’s current time or an article’s scroll position. When multiple background videos qualify, choose one to capture its current time. Drag or hide the tile under **All settings → Quick actions**.
+3. Open **Plugins → Video Bookmarks → View bookmarks** to reopen an item, copy its link, or edit its title, position, and note. **Undo deletion** restores the last deleted bookmark while WinLook is running.
+
+The Bookmark tile works in YouTube tabs and Chrome’s standalone YouTube web app. YouTube links include the saved time for seekable videos. To capture another site, open the Chrome companion on that tab and select **Allow bookmarks on this site**. WinLook tries to restore article scroll positions and seek within the same HTML5 video when reopening. When Chrome can’t read a position, WinLook prompts you to enter a link and an optional note. Enter the current PDF page to save a link that asks the viewer to open at that page.
+
+Bookmarks stay on this PC. WinLook asks the companion to inspect pages only when you save or reopen a bookmark.
 
 ## Share files
 
@@ -84,6 +98,14 @@ Use **File drop** in plugin details to choose **Ask every time**, **Left to shar
 
 The converter workflow was inspired by Filee, developed by Myeonggu Kim (KnifeLemon) and contributors. [Filee source](https://github.com/KnifeLemon/Filee)
 
+## Network Meter
+
+In **All settings → Plugins**, select **Install** on Network Meter. For an offline install, use **Install from file** with `WinLookNetworkMeter.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases). Turn on **Show network meter** in the plugin details or under **All settings → Network meter** to see live download and upload rates in the compact pill. Expand the pill to see the measured adapter, session totals, and elapsed time. Use **Panel layout → Network Meter** to hide the expanded card and keep the compact rates. **Reset session** clears both totals and restarts the session clock. A new session starts when you turn the meter on or launch WinLook with it enabled.
+
+Automatic selection prefers a connected physical adapter and uses Windows default-route metrics to choose between adapters of the same kind. Use the **Adapter** selector to measure a particular connection, including a VPN. WinLook reads Windows byte counters for one adapter at a time, so rates include local traffic on that adapter and can differ from internet-only usage. The meter makes no network requests and stops sampling when switched off. Switching adapters keeps the session totals and starts with a fresh counter baseline. The pill shows **Disconnected** when no eligible adapter is available for the current selection.
+
+Compact rates appear when the pill is idle. Sampling continues while the pill shows another activity.
+
 ## Controls
 
 - **Media.** Click the player name in the music card to choose a Windows media session or **Follow active player**. Playback controls, the waveform, and desktop lyrics follow your selection. WinLook automatically builds the full waveform when it finds a matching readable local file, including in Apple Music’s default library, or when the Chrome companion can read the YouTube track. For streams that only expose live levels, the waveform fills in as the selected player plays, and the shape stays available when you replay the track during the same session.
@@ -97,12 +119,14 @@ The converter workflow was inspired by Filee, developed by Myeonggu Kim (KnifeLe
 
 1. Open **All settings → Chrome companion → Open extension folder** in WinLook.
 2. In Chrome, go to `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**. Choose the folder WinLook opened.
-3. In WinLook, choose **Copy pairing key**. Open **WinLook Media Bridge** from Chrome’s extensions menu and paste the key.
+3. In WinLook, choose **Copy pairing key**. Open **WinLook Companion** from Chrome’s extensions menu, paste the key, and click **Connect**. The popup confirms when bookmarks are ready.
 4. Refresh any open YouTube or YouTube Music tabs.
 
 The extension shares playback state with WinLook over a local connection after pairing.
 
 ## Build from source
+
+The Video Bookmarks and Network Meter plugin files are produced in the build tree under `optional-plugins/Release`. Ship them separately from the base installer. WinLook accepts plugin files produced with the same build and checks their SHA-256 before installation and loading.
 
 Use a Windows x64 development environment with CMake, MSVC, a Windows SDK with C++/WinRT headers, and Qt 6.8 or newer.
 

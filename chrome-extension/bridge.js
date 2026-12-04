@@ -1,3 +1,5 @@
+importScripts("bookmarks.js");
+
 const allowedHosts = new Set(["www.youtube.com", "music.youtube.com"]);
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {

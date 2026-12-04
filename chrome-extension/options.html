@@ -2,18 +2,21 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>WinLook Media Bridge</title>
+  <title>WinLook Companion</title>
 <link rel="stylesheet" href="options.css">
 <script src="options.js" defer></script>
 </head>
 <body>
-  <h1>WinLook Media Bridge</h1>
-  <p>Copy the Chrome pairing key from WinLook’s tray menu, then paste it here.</p>
+  <h1>WinLook Companion</h1>
+  <p>In WinLook’s tray menu, choose <strong>Chrome companion → Copy pairing key</strong> and paste it here.</p>
   <form>
     <label for="key">Pairing key</label>
     <input id="key" type="password" spellcheck="false" autocomplete="off" required pattern="[a-f0-9]{64}">
     <button type="submit">Connect</button>
   </form>
+  <h2>Bookmarks</h2>
+  <p>Open this companion on a tab and allow the site to save video or article positions.</p>
+  <button id="bookmark-site" type="button" disabled>Allow bookmarks on this site</button>
   <p id="status" role="status"></p>
 </body>
 </html>

@@ -267,6 +267,10 @@
   }
 
   document.addEventListener("yt-navigate-finish", update);
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type === "winlook-bookmark-sample" && sender.id === chrome.runtime.id)
+      respond(readBookmarkVideo(message.expected));
+  });
   document.addEventListener("play", update, true);
   document.addEventListener("pause", update, true);
   setInterval(update, 900);

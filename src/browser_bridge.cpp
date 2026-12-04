@@ -9,9 +9,10 @@
 #include <QSettings>
 #include <QTcpSocket>
 #include <QTimer>
+#include <QUuid>
+#include <utility>
 
 namespace {
-constexpr quint16 port = 47381;
 constexpr int requestLimit = 48 * 1024;
 constexpr qint64 freshness = 12000;
 const QString keySetting = QStringLiteral("Island/BrowserPairingKey");
@@ -39,7 +40,8 @@ void sendReply(QTcpSocket *socket, QByteArray status, const QJsonObject &respons
 }
 }
 
-BrowserBridge::BrowserBridge(QSettings &settings) : settings(settings), key(settings.value(keySetting).toString())
+BrowserBridge::BrowserBridge(QSettings &settings, quint16 port)
+    : settings(settings), key(settings.value(keySetting).toString()), listenPort(port)
 {
     server.setMaxPendingConnections(8);
     connect(&server, &QTcpServer::newConnection, this, &BrowserBridge::accept);
@@ -59,6 +61,10 @@ void BrowserBridge::setPluginEnabled(bool enabled)
         server.close();
         tracks.clear();
         commands.clear();
+        if (bookmarkPoll)
+            sendReply(bookmarkPoll, "503 Plugin Disabled");
+        bookmarkPoll.clear();
+        finishBookmark({}, QStringLiteral("Enable the Chrome companion first."));
     }
     emit trackUpdated();
     emit pluginAvailabilityChanged(enabled);
@@ -66,7 +72,7 @@ void BrowserBridge::setPluginEnabled(bool enabled)
 
 bool BrowserBridge::listen()
 {
-    return pluginEnabled && (server.isListening() || server.listen(QHostAddress::LocalHost, port));
+    return pluginEnabled && (server.isListening() || server.listen(QHostAddress::LocalHost, listenPort));
 }
 
 QString BrowserBridge::pairingKey()
@@ -88,9 +94,14 @@ QString BrowserBridge::pairingKey()
 void BrowserBridge::accept()
 {
     while (auto *socket = server.nextPendingConnection()) {
-        QTimer::singleShot(1800, socket, &QTcpSocket::abort);
+        auto *deadline = new QTimer(socket);
+        deadline->setSingleShot(true);
+        connect(deadline, &QTimer::timeout, socket, &QTcpSocket::abort);
+        deadline->start(1800);
         connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [this, socket, data = QByteArray()]() mutable {
+        connect(socket, &QTcpSocket::readyRead, socket, [this, socket, deadline, data = QByteArray(), received = false]() mutable {
+            if (received)
+                return;
             if (!pluginEnabled) {
                 sendReply(socket, "503 Plugin Disabled");
                 return;
@@ -104,7 +115,9 @@ void BrowserBridge::accept()
             if (boundary < 0)
                 return;
             const auto lines = data.left(boundary).split('\n');
-            if (lines.isEmpty() || lines.front().trimmed() != "POST /v1/player HTTP/1.1") {
+            const auto route = lines.value(0).trimmed();
+            const bool bookmarks = route == "POST /v1/bookmarks HTTP/1.1";
+            if (!bookmarks && route != "POST /v1/player HTTP/1.1") {
                 sendReply(socket, "404 Not Found");
                 return;
             }
@@ -131,9 +144,107 @@ void BrowserBridge::accept()
                 sendReply(socket, "400 Bad Request");
                 return;
             }
-            sendReply(socket, "200 OK", snapshot(body.object()));
+            received = true;
+            if (bookmarks) {
+                deadline->stop();
+                bookmarkExchange(socket, body.object());
+            } else {
+                sendReply(socket, "200 OK", snapshot(body.object()));
+            }
         });
     }
+}
+
+void BrowserBridge::setBookmarksEnabled(bool enabled)
+{
+    bookmarksEnabled = enabled;
+    if (!enabled) {
+        if (bookmarkPoll)
+            sendReply(bookmarkPoll, "200 OK");
+        bookmarkPoll.clear();
+        finishBookmark({}, QStringLiteral("Video Bookmarks is disabled."));
+    }
+}
+
+void BrowserBridge::requestBookmark(QJsonObject command, BookmarkReply reply)
+{
+    if (!pluginEnabled || !bookmarksEnabled || key.isEmpty() || !listen()) {
+        reply({{QStringLiteral("notDispatched"), true}}, QStringLiteral("Enable and pair the Chrome companion first."));
+        return;
+    }
+    if (bookmarkReply) {
+        reply({}, QStringLiteral("A video bookmark action is already running."));
+        return;
+    }
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    command.insert(QStringLiteral("request"), id);
+    bookmarkRequestId = id;
+    bookmarkCommand = command;
+    bookmarkReply = std::move(reply);
+    dispatchBookmark();
+    const auto unavailable = QStringLiteral("Open WinLook Companion in Chrome and check its pairing status.");
+    QTimer::singleShot(6500, this, [this, id, unavailable] {
+        if (bookmarkRequestId == id && !bookmarkCommand.isEmpty())
+            finishBookmark({{QStringLiteral("notDispatched"), true}}, unavailable);
+    });
+    QTimer::singleShot(command.value(QStringLiteral("action")).toString() == QStringLiteral("open") ? 19000 : 8000, this, [this, id, unavailable] {
+        if (bookmarkRequestId == id)
+            finishBookmark({}, unavailable);
+    });
+}
+
+void BrowserBridge::bookmarkExchange(QTcpSocket *socket, const QJsonObject &body)
+{
+    const auto type = body.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("probe")) {
+        sendReply(socket, "200 OK", {{QStringLiteral("connected"), true}, {QStringLiteral("enabled"), bookmarksEnabled}});
+        return;
+    }
+    if (!bookmarksEnabled) {
+        sendReply(socket, "200 OK");
+        return;
+    }
+    if (type == QStringLiteral("result")) {
+        sendReply(socket, "200 OK");
+        if (!bookmarkRequestId.isEmpty() && body.value(QStringLiteral("request")).toString() == bookmarkRequestId)
+            finishBookmark(body.value(QStringLiteral("result")).toObject());
+        return;
+    }
+    if (type != QStringLiteral("poll")) {
+        sendReply(socket, "400 Bad Request");
+        return;
+    }
+    if (bookmarkPoll)
+        sendReply(bookmarkPoll, "200 OK");
+    bookmarkPoll = socket;
+    connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
+        if (bookmarkPoll == socket)
+            bookmarkPoll.clear();
+    });
+    QTimer::singleShot(12000, socket, [this, socket] {
+        if (bookmarkPoll == socket) {
+            bookmarkPoll.clear();
+            sendReply(socket, "200 OK", {{QStringLiteral("enabled"), true}});
+        }
+    });
+    dispatchBookmark();
+}
+
+void BrowserBridge::dispatchBookmark()
+{
+    if (!bookmarkPoll || bookmarkCommand.isEmpty())
+        return;
+    const auto socket = bookmarkPoll;
+    bookmarkPoll.clear();
+    sendReply(socket, "200 OK", std::exchange(bookmarkCommand, QJsonObject{}));
+}
+
+void BrowserBridge::finishBookmark(QJsonObject result, const QString &error)
+{
+    bookmarkCommand = {};
+    bookmarkRequestId.clear();
+    if (auto callback = std::exchange(bookmarkReply, BookmarkReply{}))
+        callback(std::move(result), error);
 }
 
 QJsonObject BrowserBridge::snapshot(const QJsonObject &body)

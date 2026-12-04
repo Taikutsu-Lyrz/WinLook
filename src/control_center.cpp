@@ -3,6 +3,9 @@
 #include "crisp_text.h"
 #include "desktop_lyrics.h"
 #include "browser_bridge.h"
+#include "video_bookmarks.h"
+#include "local_plugin.h"
+#include "network_meter.h"
 #include "file_converter.h"
 #include "landrop_bridge.h"
 #include "landrop_plugin.h"
@@ -94,6 +97,7 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
+#include <tuple>
 #include <array>
 #include <cmath>
 #include <functional>
@@ -111,6 +115,7 @@
 namespace {
 constexpr int padding = 15;
 constexpr QSize idlePill(132, 34);
+constexpr QSize networkPill(248, 40);
 constexpr QSize welcomePill(218, 54);
 constexpr QSize wakePill(268, 54);
 constexpr QSize playingPill(328, 64);
@@ -120,6 +125,8 @@ constexpr QSize focusPill(210, 54);
 constexpr QSize alertPill(388, 74);
 constexpr QSize agentPill(432, 82);
 const auto agentStatusPluginId = QStringLiteral("agent-status");
+const auto videoBookmarksPluginId = QStringLiteral("video-bookmarks");
+const auto networkMeterPluginId = QStringLiteral("network-meter");
 constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 392;
 constexpr int quickColumns = 3;
@@ -134,7 +141,7 @@ enum class View { Compact, Panel, Settings, Share, Convert };
 enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
 const auto converterPluginId = QStringLiteral("file-converter");
-enum class SettingsPage { Overview, Plugins, PluginDetails };
+enum class SettingsPage { Overview, Plugins, PluginDetails, VideoBookmarks };
 enum class PillVisibility { Always, ShortcutAutoHide, ShortcutToggle };
 constexpr int pillShortcutId = 0x574C;
 
@@ -1069,6 +1076,7 @@ public:
     }
 
     bool isAnchoredTo(const QWidget *button) const { return anchor.data() == button; }
+    void addContent(QWidget *content) { layout->addWidget(content); }
 
     std::function<void()> dismissed;
     std::function<void(const QPoint &)> outsidePressed;
@@ -1157,9 +1165,13 @@ public:
         if (size.height() > 0)
             setFixedHeight(size.height());
         response.onChange([this] { update(); });
-        connect(this, &QAbstractButton::pressed, this, [this] { animateTo(response, 2, 85); });
+        connect(this, &QAbstractButton::pressed, this, [this] {
+            if (pressFeedback)
+                animateTo(response, 2, 85);
+        });
         connect(this, &QAbstractButton::released, this, [this] {
-            animateTo(response, hoverFeedback && underMouse() ? 1 : 0, 155);
+            if (pressFeedback)
+                animateTo(response, hoverFeedback && underMouse() ? 1 : 0, 155);
         });
     }
 
@@ -1206,6 +1218,7 @@ public:
     void setSound(Sound value) { sound = value; }
     void setLayoutRow() { layoutRow = true; }
     void setHoverFeedback(bool enabled) { hoverFeedback = enabled; }
+    void setPressFeedback(bool enabled) { pressFeedback = enabled; }
 
 protected:
     void enterEvent(QEnterEvent *event) override
@@ -1311,6 +1324,7 @@ private:
     bool focusVisible = false;
     bool layoutRow = false;
     bool hoverFeedback = true;
+    bool pressFeedback = true;
     Sound sound = Sound::Click;
     Spring response;
 };
@@ -2322,14 +2336,15 @@ void clearLayout(QLayout *layout)
     }
 }
 
-constexpr std::array<const char *, 4> quickNames{"Wi-Fi", "Bluetooth", "Focus", "LanDrop"};
-constexpr std::array<const char *, 4> quickAssets{"WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop"};
+constexpr std::array<const char *, 5> quickNames{"Wi-Fi", "Bluetooth", "Focus", "LanDrop", "Bookmark"};
+constexpr std::array<const char *, 5> quickAssets{"WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop", "Bookmark"};
 constexpr int lanDropTile = 3;
-enum PanelSection { Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection };
-constexpr std::array<const char *, 8> sectionNames{
-    "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics", "Chrome companion"};
-constexpr std::array<const char *, 8> sectionAssets{
-    "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon", "MusicQueue", "Settings"};
+constexpr int bookmarkTile = 4;
+enum PanelSection { Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection, NetworkSection };
+constexpr std::array<const char *, 9> sectionNames{
+    "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics", "Chrome companion", "Network Meter"};
+constexpr std::array<const char *, 9> sectionAssets{
+    "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon", "MusicQueue", "Settings", "LanDrop"};
 enum class ReceiveState { Unknown, Stopped, Paused, Receiving };
 
 class LayoutTile : public MotionButton {
@@ -2472,6 +2487,132 @@ private:
     bool dropTarget = false;
 };
 
+struct CompactPillContext {
+    QString key;
+    QString prompt;
+};
+
+class PillHoldProgress : public QWidget {
+public:
+    PillHoldProgress(QWidget *parent, const Theme &theme) : QWidget(parent), theme(theme)
+    {
+        setObjectName(QStringLiteral("PillHoldProgress"));
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        hide();
+    }
+
+    void setProgress(qreal value)
+    {
+        progress = value;
+        setGeometry(parentWidget()->rect());
+        raise();
+        show();
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QPainterPath clip;
+        const auto radius = qMin(shellRadius, height() / 2.0);
+        clip.addRoundedRect(rect(), radius, radius);
+        painter.setClipPath(clip);
+        painter.fillRect(rect(), theme.shell);
+        QColor fill = theme.foreground;
+        fill.setAlphaF(0.25);
+        painter.fillRect(QRectF(0, 0, width() * progress, height()), fill);
+        painter.setFont(uiFont(13, QFont::DemiBold));
+        const QRectF label = QRectF(rect()).adjusted(16, 0, -16, 0);
+        const auto prompt = painter.fontMetrics().elidedText(accessibleName(), Qt::ElideRight, qMax(0, width() - 32));
+        drawCrispText(painter, label, Qt::AlignCenter, prompt, theme.foreground);
+    }
+
+private:
+    Theme theme;
+    qreal progress = 0;
+};
+
+class CompactPillButton : public MotionButton {
+public:
+    explicit CompactPillButton(const Theme &theme)
+        : MotionButton(theme, QStringLiteral("Open control center"), QSize(), {}, Qt::transparent, {}, 32),
+          progress(new PillHoldProgress(this, theme))
+    {
+        setHoverFeedback(false);
+        setPressFeedback(false);
+        hold.setStartValue(0.0);
+        hold.setEndValue(1.0);
+        hold.setDuration(560);
+        connect(this, &QAbstractButton::pressed, this, [this] {
+            if (holdActivated || !contextForHold)
+                return;
+            const auto context = contextForHold();
+            if (context.key.isEmpty())
+                return;
+            pendingContext = context.key;
+            progress->setAccessibleName(context.prompt);
+            animateFill = windowsAnimationsEnabled();
+            hold.start();
+        });
+        connect(this, &QAbstractButton::released, this, [this] { cancelHold(); });
+        connect(&hold, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            constexpr qreal feedbackDelay = 0.2;
+            const qreal fraction = value.toReal();
+            if (hold.state() == QAbstractAnimation::Running && fraction >= feedbackDelay)
+                progress->setProgress(animateFill ? (fraction - feedbackDelay) / (1.0 - feedbackDelay) : 0.0);
+        });
+        connect(&hold, &QVariantAnimation::finished, this, [this] {
+            const bool stillHolding = isDown() && isVisible() && contextForHold && contextForHold().key == pendingContext;
+            cancelHold();
+            if (stillHolding && openContext) {
+                holdActivated = true;
+                openContext();
+            }
+        });
+    }
+
+    std::function<CompactPillContext()> contextForHold;
+    std::function<void()> openContext;
+    bool tookHoldAction() { return std::exchange(holdActivated, false); }
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton)
+            holdActivated = false;
+        MotionButton::mousePressEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (!event->isAutoRepeat() && (event->key() == Qt::Key_Space || event->key() == Qt::Key_Select))
+            holdActivated = false;
+        MotionButton::keyPressEvent(event);
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        cancelHold();
+        MotionButton::hideEvent(event);
+    }
+
+private:
+    void cancelHold()
+    {
+        hold.stop();
+        pendingContext.clear();
+        progress->hide();
+    }
+
+    PillHoldProgress *progress;
+    QVariantAnimation hold;
+    QString pendingContext;
+    bool animateFill = true;
+    bool holdActivated = false;
+};
+
 struct PillWidgets {
     QWidget *compact = nullptr;
     QWidget *incomingCard = nullptr;
@@ -2484,6 +2625,7 @@ struct PillWidgets {
     Meter *miniMeter = nullptr;
     QLabel *miniTitle = nullptr;
     QLabel *miniArtist = nullptr;
+    QLabel *miniNetwork = nullptr;
     QLabel *miniTransferIcon = nullptr;
     QProgressBar *miniProgress = nullptr;
     QWidget *miniHeader = nullptr;
@@ -2862,6 +3004,17 @@ private:
 struct ControlCenter::State {
     ControlCenter *window;
     QSettings &settings;
+    NetworkMeter networkMeter;
+    QTimer networkTimer;
+    QPointer<QLabel> networkAdapterLabel, networkRatesLabel, networkDownloaded, networkUploaded, networkDuration;
+    QPointer<QToolButton> panelNetworkAdapter, settingsNetworkAdapter;
+    VideoBookmarks videoBookmarks{settings};
+    QPointer<MotionButton> bookmarkButton;
+    QPointer<QLabel> bookmarkFeedback;
+    QString bookmarkTileStatus;
+    QTimer bookmarkTileFeedback;
+    bool bookmarkPending = false;
+    std::optional<VideoBookmark> deletedBookmark;
     Theme theme;
     QString themeMode;
     View view = View::Compact;
@@ -3044,6 +3197,7 @@ struct ControlCenter::State {
     QString transferReceiptFolder;
     QTimer transferReceiptTimer;
     QJsonObject activeTransfer;
+    QJsonObject helperTransfer;
     QString cancelingTransfer;
     QString canceledTransfer;
     QStringList dismissedQuickShareTransfers;
@@ -3054,6 +3208,7 @@ struct ControlCenter::State {
     struct ShareTransfer {
         QString name;
         QStringList paths;
+        QJsonObject summary;
         int failures = 0;
         bool pending = false;
     };
@@ -3244,6 +3399,8 @@ struct ControlCenter::State {
             clipCompact();
         });
         shareDiscovery.setInterval(650);
+        bookmarkTileFeedback.setSingleShot(true);
+        QObject::connect(&bookmarkTileFeedback, &QTimer::timeout, window, [this] { setBookmarkTileStatus({}); });
         QObject::connect(&shareDiscovery, &QTimer::timeout, window, [this] { scanShareDevices(false); });
         receiveRefresh.setInterval(3000);
         QObject::connect(&receiveRefresh, &QTimer::timeout, window, [this] { refreshReceiving(); });
@@ -3855,7 +4012,9 @@ struct ControlCenter::State {
     QList<int> layoutOrder(bool quickActions) const
     {
         QList<int> defaults = quickActions ? QList<int>{0, 1, lanDropTile, 2}
-            : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection};
+            : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection, NetworkSection};
+        if (quickActions && pluginInstalled(videoBookmarksPluginId))
+            defaults.append(bookmarkTile);
         const auto legacy = quickActions ? QStringLiteral("BluetoothFirst") : QStringLiteral("QuickFirst");
         if (option(legacy, false).toBool())
             defaults.swapItemsAt(0, 1);
@@ -3917,9 +4076,7 @@ struct ControlCenter::State {
 
     void buildCompact(PillWidgets &pill, QWidget *host, QScreen *screen = nullptr)
     {
-        auto *target = new MotionButton(theme, QStringLiteral("Open control center"), QSize(),
-                                        {}, Qt::transparent, {}, 32);
-        target->setHoverFeedback(false);
+        auto *target = new CompactPillButton(theme);
         target->setParent(host);
         pill.compact = target;
         auto *body = column(target, {}, 0);
@@ -3974,6 +4131,12 @@ struct ControlCenter::State {
         pill.miniLyrics->setFixedHeight(lyricsStatusHeight);
         pill.miniLyrics->hide();
         body->addWidget(pill.miniLyrics);
+        pill.miniNetwork = textLabel({}, 11, theme.foreground, QFont::DemiBold);
+        pill.miniNetwork->setObjectName(QStringLiteral("CompactNetworkRates"));
+        pill.miniNetwork->setAlignment(Qt::AlignCenter);
+        pill.miniNetwork->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        pill.miniNetwork->hide();
+        body->addWidget(pill.miniNetwork);
         pill.miniNotification = new NotificationBanner(theme, target);
         auto *notificationEffect = new QGraphicsOpacityEffect(pill.miniNotification);
         notificationEffect->setOpacity(1);
@@ -4023,28 +4186,13 @@ struct ControlCenter::State {
             if (cancelUpdateDownload && cancelUpdateDownload->isVisible() && cancelUpdateDownload->isEnabled())
                 cancelUpdateDownload->trigger();
         });
-        QObject::connect(target, &QAbstractButton::clicked, window, [this, targetScreen = QPointer<QScreen>(screen)] {
-            if (notificationShowing && !currentNotification.appId.isEmpty()) {
-                openDelay.stop();
-                const auto appId = currentNotification.appId;
-                currentNotification = {};
-                notificationDuration.stop();
-                updateCompactStatus();
-                if (!WindowsNotifications::openSender(appId))
-                    window->showStatus(QStringLiteral("Couldn’t open the sending app"));
+        target->contextForHold = [this] {
+            return view == View::Compact && !hoverEnabled() ? compactContext() : CompactPillContext{};
+        };
+        target->openContext = [this] { openCompactContext(); };
+        QObject::connect(target, &QAbstractButton::clicked, window, [this, target, targetScreen = QPointer<QScreen>(screen)] {
+            if (target->tookHoldAction() || (hoverEnabled() && openCompactContext()))
                 return;
-            }
-            if (compactAgent) {
-                openDelay.stop();
-                for (auto *mirror : std::as_const(monitorPills))
-                    mirror->stopHoverOpen();
-                openAgent(*compactAgent);
-                return;
-            }
-            if (showTransferReceipt()) {
-                openTransferReceipt();
-                return;
-            }
             if (targetScreen)
                 activatePillDisplay(targetScreen);
             clickOpened = true;
@@ -4053,6 +4201,41 @@ struct ControlCenter::State {
                 window->activateWindow();
         });
         buildIncomingCard(pill, host);
+    }
+
+    CompactPillContext compactContext() const
+    {
+        if (notificationShowing && !currentNotification.appId.isEmpty()) {
+            return {QStringLiteral("notification/%1").arg(notificationRevision), currentNotification.app.isEmpty()
+                ? QStringLiteral("Hold to open app") : QStringLiteral("Hold to open %1").arg(currentNotification.app)};
+        }
+        if (compactAgent)
+            return {QStringLiteral("agent/") + compactAgent->key, QStringLiteral("Hold to open %1").arg(compactAgent->client)};
+        if (showTransferReceipt())
+            return {QStringLiteral("receipt/") + transferReceiptFolder, QStringLiteral("Hold to open folder")};
+        return {};
+    }
+
+    bool openCompactContext()
+    {
+        if (compactContext().key.isEmpty())
+            return false;
+        openDelay.stop();
+        for (auto *mirror : std::as_const(monitorPills))
+            mirror->stopHoverOpen();
+        if (notificationShowing && !currentNotification.appId.isEmpty()) {
+            const auto appId = currentNotification.appId;
+            currentNotification = {};
+            notificationDuration.stop();
+            updateCompactStatus();
+            if (!WindowsNotifications::openSender(appId))
+                window->showStatus(QStringLiteral("Couldn’t open the sending app"));
+        } else if (compactAgent) {
+            openAgent(*compactAgent);
+        } else {
+            openTransferReceipt();
+        }
+        return true;
     }
 
     void buildIncomingCard(PillWidgets &pill, QWidget *host)
@@ -4328,7 +4511,10 @@ struct ControlCenter::State {
     QWidget *makeQuick()
     {
         auto *widget = new QWidget;
-        quickLayout = new QGridLayout(widget);
+        auto *outer = column(widget, {}, 10);
+        auto *quickTiles = new QWidget(widget);
+        outer->addWidget(quickTiles);
+        quickLayout = new QGridLayout(quickTiles);
         quickLayout->setContentsMargins(0, 0, 0, 0);
         quickLayout->setSpacing(10);
         for (int column = 0; column < quickColumns; ++column)
@@ -4341,11 +4527,19 @@ struct ControlCenter::State {
             button->setCaption(name);
             button->setSubcaption(QStringLiteral("Off"));
             button->setSound(MotionButton::Sound::Silent);
-            button->setParent(widget);
+            button->setParent(quickTiles);
             connections[i] = button;
+            if (i == bookmarkTile) {
+                bookmarkButton = button;
+                button->setVisible(false);
+                button->setSound(MotionButton::Sound::Click);
+                updateBookmarkTile();
+            }
             QObject::connect(button, &QAbstractButton::clicked, window, [this, i] {
                 if (i == lanDropTile) {
                     toggleReceiving();
+                } else if (i == bookmarkTile) {
+                    bookmarkCurrentPage();
                 } else if (i == 2) {
                     playToggleSound(!focusClock.isValid());
                     toggleFocus(true);
@@ -4441,9 +4635,12 @@ struct ControlCenter::State {
         int shownCount = 0;
         for (auto *button : connections)
             quickLayout->removeWidget(button);
+        const bool bookmarksAvailable = pluginEnabled(videoBookmarksPluginId);
+        if (!bookmarksAvailable)
+            connections[bookmarkTile]->hide();
         for (const auto index : layoutOrder(true)) {
             auto *button = connections[index];
-            const bool shown = quickVisible(index);
+            const bool shown = quickVisible(index) && (index != bookmarkTile || bookmarksAvailable);
             button->setVisible(shown);
             if (shown) {
                 quickLayout->addWidget(button, shownCount / quickColumns, shownCount % quickColumns);
@@ -4463,7 +4660,8 @@ struct ControlCenter::State {
             const bool pinned = (index == Volume && tiles.value(QStringLiteral("volume")).shell) ||
                 (index == FocusTimer && tiles.value(QStringLiteral("focus")).shell);
             section->setVisible(sectionVisible(index) &&
-                !pinned && (index != QuickActions || shownCount > 0) && (index != Brightness || brightnessVisible));
+                !pinned && (index != QuickActions || shownCount > 0) && (index != Brightness || brightnessVisible) &&
+                (index != NetworkSection || networkMeter.isEnabled()));
         }
         packPanelModules(availablePanelColumns());
     }
@@ -4893,11 +5091,9 @@ struct ControlCenter::State {
                         [this, session, name, paths](QJsonObject result, QString error) {
             const auto id = result.value(QStringLiteral("transferId")).toString();
             if (!id.isEmpty()) {
-                shareTransfers.insert(id, {name, paths});
-                transferUpdates.start();
+                trackOutgoingTransfer(id, name, paths, QFileInfo(paths.value(0)).fileName());
                 if (session == shareSession)
                     changeView(View::Compact);
-                window->showStatus(QStringLiteral("Waiting for %1 to accept").arg(name));
                 pollActiveTransfers();
             } else {
                 queueTransferSound(false);
@@ -4914,6 +5110,34 @@ struct ControlCenter::State {
                 }
             }
         }, 120000);
+    }
+
+    void trackOutgoingTransfer(const QString &id, const QString &name, const QStringList &paths, const QString &filename)
+    {
+        QJsonObject summary{{QStringLiteral("transferId"), id}, {QStringLiteral("direction"), QStringLiteral("outgoing")},
+            {QStringLiteral("peerName"), name}, {QStringLiteral("status"),
+                quickShareTransfer(id) ? QStringLiteral("connecting") : QStringLiteral("awaiting_accept")},
+            {QStringLiteral("displayName"), filename.isEmpty() ? QStringLiteral("Files") : filename}};
+        shareTransfers.insert(id, {name, paths, std::move(summary)});
+        transferUpdates.start();
+        syncActiveTransfer();
+    }
+
+    bool syncActiveTransfer()
+    {
+        const auto current = shareTransfers.constFind(activeTransfer.value(QStringLiteral("transferId")).toString());
+        auto selection = helperTransfer;
+        // The helper's progress list can omit an offer while the receiver decides.
+        if (current != shareTransfers.cend() &&
+            current->summary.value(QStringLiteral("transferId")) != selection.value(QStringLiteral("transferId")))
+            selection = current->summary;
+        if (selection.isEmpty() && !shareTransfers.isEmpty())
+            selection = shareTransfers.cbegin()->summary;
+        if (selection == activeTransfer)
+            return false;
+        activeTransfer = std::move(selection);
+        updateCompactStatus();
+        return true;
     }
 
     void pollShareTransfers()
@@ -4945,15 +5169,28 @@ struct ControlCenter::State {
                         message = QStringLiteral("Can’t check transfer to %1").arg(transfer->name);
                 } else {
                     transfer->failures = 0;
+                    if (transferActive(status)) {
+                        transfer->summary.insert(QStringLiteral("status"), status);
+                        if (result.contains(QStringLiteral("progressPct")))
+                            transfer->summary.insert(QStringLiteral("progressPct"), result.value(QStringLiteral("progressPct")));
+                        const auto detail = result.value(QStringLiteral("detail")).toString();
+                        const auto code = result.value(QStringLiteral("verificationCode")).toString();
+                        transfer->summary.insert(QStringLiteral("detail"), detail);
+                        transfer->summary.insert(QStringLiteral("verificationCode"), code);
+                    }
                 }
                 if (!message.isEmpty()) {
-                    if (transferFinished(status))
+                    if (transferFinished(status)) {
                         rememberOutgoing(id, status, transfer->name, transfer->paths);
+                        clearHelperTransfer(id);
+                    }
                     shareTransfers.erase(transfer);
-                    window->showStatus(message);
                 }
                 if (shareTransfers.isEmpty())
                     transferUpdates.stop();
+                syncActiveTransfer();
+                if (!message.isEmpty())
+                    window->showStatus(message);
             }, 5500);
         }
     }
@@ -4975,6 +5212,12 @@ struct ControlCenter::State {
     {
         return !activeTransfer.value(QStringLiteral("transferId")).toString().isEmpty() &&
             transferActive(activeTransfer.value(QStringLiteral("status")).toString());
+    }
+
+    void clearHelperTransfer(const QString &id)
+    {
+        if (helperTransfer.value(QStringLiteral("transferId")).toString() == id)
+            helperTransfer = {};
     }
 
     void requestQuickShareCancellation(const QString &id, int attempt, bool showResult, const ShareTransfer &send)
@@ -5033,8 +5276,8 @@ struct ControlCenter::State {
             const auto send = shareTransfers.take(id);
             if (shareTransfers.isEmpty())
                 transferUpdates.stop();
-            activeTransfer = {};
-            updateCompactStatus();
+            clearHelperTransfer(id);
+            syncActiveTransfer();
             requestQuickShareCancellation(id, 0, true, send);
             return;
         }
@@ -5047,13 +5290,13 @@ struct ControlCenter::State {
             cancelingTransfer.clear();
             if (result.value(QStringLiteral("canceled")).toBool()) {
                 canceledTransfer = id;
-                if (activeTransfer.value(QStringLiteral("transferId")).toString() == id)
-                    activeTransfer = {};
+                clearHelperTransfer(id);
                 if (const auto sent = shareTransfers.constFind(id); sent != shareTransfers.cend())
                     rememberOutgoing(id, QStringLiteral("canceled"), sent->name, sent->paths);
                 shareTransfers.remove(id);
                 if (shareTransfers.isEmpty())
                     transferUpdates.stop();
+                syncActiveTransfer();
                 window->showStatus(QStringLiteral("Transfer canceled"));
             } else {
                 const auto detail = result.value(QStringLiteral("error")).toString(error);
@@ -5118,11 +5361,10 @@ struct ControlCenter::State {
                 if (next.isEmpty() || transferId == currentId)
                     next = item;
             }
-            if (next != activeTransfer) {
-                const auto receiveStatus = !currentId.isUndefined() && lastReceive.value(QStringLiteral("transferId")) == currentId
-                    ? lastReceive.value(QStringLiteral("status")).toString() : QString{};
-                activeTransfer = next;
-                updateCompactStatus();
+            const auto receiveStatus = !currentId.isUndefined() && lastReceive.value(QStringLiteral("transferId")) == currentId
+                ? lastReceive.value(QStringLiteral("status")).toString() : QString{};
+            helperTransfer = std::move(next);
+            if (syncActiveTransfer()) {
                 if (receiveStatus == QStringLiteral("failed")) {
                     const auto reason = lastReceive.value(QStringLiteral("detail")).toString();
                     if (!reason.isEmpty())
@@ -6206,6 +6448,159 @@ struct ControlCenter::State {
         }
     }
 
+    QToolButton *networkAdapterButton(QVBoxLayout *card)
+    {
+        auto *choice = actionButton(QStringLiteral("Automatic"));
+        choice->setAccessibleName(QStringLiteral("Network meter adapter"));
+        auto *selectorRow = row(nullptr, 8);
+        selectorRow->addWidget(textLabel(QStringLiteral("Adapter"), 12, theme.foreground), 1);
+        selectorRow->addWidget(choice);
+        card->addLayout(selectorRow);
+        QObject::connect(choice, &QToolButton::clicked, window, [this, choice] {
+            const auto selected = option(QStringLiteral("NetworkMeterAdapter"), QString()).toString();
+            auto *menu = makeSelector(choice, QStringLiteral("Network adapter"));
+            if (!menu)
+                return;
+            auto *list = menu->addList(int(networkMeter.adapters().size()) + 1, 6);
+            const auto select = [this](const QString &id) {
+                store(QStringLiteral("NetworkMeterAdapter"), id);
+                networkMeter.setAdapter(id);
+                refreshNetworkMeter();
+            };
+            menu->addChoice(list, QStringLiteral("Automatic"), [select] { select({}); }, selected.isEmpty());
+            for (const auto &adapter : networkMeter.adapters()) {
+                const auto label = adapter.connected ? adapter.name : adapter.name + QStringLiteral(" · Disconnected");
+                menu->addChoice(list, label, [select, id = adapter.id] { select(id); }, adapter.id == selected);
+            }
+            menu->open(340, Qt::AlignRight);
+        });
+        return choice;
+    }
+
+    QWidget *makeNetworkPanelCard()
+    {
+        auto *surface = new Surface(theme.card, 16, theme.cardOutline);
+        auto *card = column(surface, QMargins(13, 10, 13, 10), 7);
+        card->addWidget(textLabel(QStringLiteral("Network Meter"), 12, theme.foreground, QFont::Bold));
+        auto *description = textLabel(QStringLiteral("Includes local network traffic."), 10, theme.subtle);
+        description->setWordWrap(true);
+        card->addWidget(description);
+        networkAdapterLabel = textLabel({}, 11, theme.subtle);
+        networkAdapterLabel->setWordWrap(true);
+        card->addWidget(networkAdapterLabel);
+        networkRatesLabel = textLabel({}, 14, theme.foreground, QFont::DemiBold);
+        networkRatesLabel->setWordWrap(true);
+        card->addWidget(networkRatesLabel);
+        const auto addStat = [this, card](const QString &title, QPointer<QLabel> &value) {
+            auto *stat = row(nullptr, 8);
+            stat->addWidget(textLabel(title, 12, theme.foreground), 1);
+            value = textLabel({}, 12, theme.subtle);
+            stat->addWidget(value);
+            card->addLayout(stat);
+        };
+        addStat(QStringLiteral("Downloaded"), networkDownloaded);
+        addStat(QStringLiteral("Uploaded"), networkUploaded);
+        addStat(QStringLiteral("Session duration"), networkDuration);
+        panelNetworkAdapter = networkAdapterButton(card);
+        auto *reset = actionButton(QStringLiteral("Reset session"));
+        card->addWidget(reset, 0, Qt::AlignLeft);
+        QObject::connect(reset, &QToolButton::clicked, window, [this] {
+            networkMeter.reset();
+            refreshNetworkMeter();
+        });
+        refreshNetworkLabels();
+        return surface;
+    }
+
+    QString networkRates(bool stacked = false) const
+    {
+        if (networkMeter.measuredAdapter().isEmpty())
+            return QStringLiteral("Disconnected");
+        const auto &traffic = networkMeter.session();
+        return QStringLiteral("↓ %1%2↑ %3").arg(NetworkMeter::rate(traffic.downloadRate),
+            stacked ? QStringLiteral("\n") : QStringLiteral("   "), NetworkMeter::rate(traffic.uploadRate));
+    }
+
+    void refreshNetworkLabels()
+    {
+        const bool enabled = networkMeter.isEnabled();
+        const auto selected = option(QStringLiteral("NetworkMeterAdapter"), QString()).toString();
+        const auto &adapters = networkMeter.adapters();
+        const auto found = std::find_if(adapters.cbegin(), adapters.cend(), [&selected](const auto &adapter) {
+            return adapter.id == selected;
+        });
+        const auto caption = selected.isEmpty() ? QStringLiteral("Automatic")
+            : found != adapters.cend() ? found->name : QStringLiteral("Saved adapter unavailable");
+        for (auto *button : {panelNetworkAdapter.data(), settingsNetworkAdapter.data()}) {
+            if (button) {
+                button->setEnabled(enabled);
+                button->setText(button->fontMetrics().elidedText(caption, Qt::ElideRight, 175));
+                button->setToolTip(caption);
+            }
+        }
+        const auto set = [](QLabel *label, const QString &value) {
+            if (label && label->text() != value)
+                label->setText(value);
+        };
+        const auto measured = networkMeter.measuredAdapter();
+        set(networkAdapterLabel, measured.isEmpty() ? QStringLiteral("No connected adapter")
+                                                   : QStringLiteral("Measuring %1").arg(measured));
+        set(networkRatesLabel, networkRates());
+        const auto &traffic = networkMeter.session();
+        set(networkDownloaded, NetworkMeter::bytes(traffic.downloaded));
+        set(networkUploaded, NetworkMeter::bytes(traffic.uploaded));
+        set(networkDuration, NetworkMeter::duration(networkMeter.elapsed()));
+    }
+
+    void refreshNetworkMeter()
+    {
+        refreshNetworkLabels();
+        if (view == View::Compact || !monitorPills.isEmpty())
+            updateCompactStatus();
+    }
+
+    void enableNetworkMeter(bool enabled)
+    {
+        networkMeter.setEnabled(enabled);
+        if (networkMeter.isEnabled())
+            networkTimer.start();
+        else
+            networkTimer.stop();
+        refreshNetworkLabels();
+        arrangeModules();
+        updateCompactStatus();
+        place();
+    }
+
+    void pauseNetworkMeter(bool suspended)
+    {
+        networkMeter.setSuspended(suspended);
+        if (!networkMeter.isEnabled())
+            return;
+        if (suspended)
+            networkTimer.stop();
+        else
+            networkTimer.start();
+        refreshNetworkMeter();
+    }
+
+    void buildNetworkSettings(QVBoxLayout *layout)
+    {
+        auto *network = settingsGroup(layout, QStringLiteral("Network meter"), {});
+        const auto key = QStringLiteral("NetworkMeterEnabled");
+        network->addWidget(settingsToggle(QStringLiteral("Show network meter"),
+            QStringLiteral("Measure traffic from one Windows network adapter."), {}, QStringLiteral("EnabledSwitch"),
+            option(key, false).toBool(), [this, key](bool enabled) {
+                enableNetworkMeter(enabled);
+                if (enabled && !networkMeter.isEnabled())
+                    return false;
+                store(key, enabled);
+                return true;
+            }));
+        settingsNetworkAdapter = networkAdapterButton(network);
+        refreshNetworkLabels();
+    }
+
     void buildPanel()
     {
         panel = scroller();
@@ -6241,6 +6636,7 @@ struct ControlCenter::State {
         sections[WeatherSection] = makeWeather();
         sections[LyricsSection] = makeLyricsPanelCard();
         sections[ChromeSection] = makeChromePanelCard();
+        sections[NetworkSection] = makeNetworkPanelCard();
         arrangeModules();
         layout->addWidget(moduleArea);
         layout->addWidget(makeFooter());
@@ -6293,15 +6689,22 @@ struct ControlCenter::State {
         return line;
     }
 
-    QVBoxLayout *settingsGroup(QVBoxLayout *parent, const QString &title, const QString &description)
+    QVBoxLayout *settingsGroup(QVBoxLayout *parent, const QString &title, const QString &description, bool wrapText = false)
     {
         auto *card = new Surface(theme.dark ? QColor("#272729") : theme.card, 20);
         auto *layout = column(card, QMargins(14, 14, 14, 14), 12);
         auto *header = new QVBoxLayout;
         header->setSpacing(3);
-        header->addWidget(textLabel(title, 13, theme.foreground, QFont::Bold));
-        if (!description.isEmpty())
-            header->addWidget(textLabel(description, 10, theme.subtle));
+        auto *titleLabel = textLabel(title, 13, theme.foreground, QFont::Bold);
+        if (wrapText)
+            static_cast<CrispLabel *>(titleLabel)->wrapToWidth();
+        header->addWidget(titleLabel);
+        if (!description.isEmpty()) {
+            auto *descriptionLabel = textLabel(description, 10, theme.subtle);
+            if (wrapText)
+                static_cast<CrispLabel *>(descriptionLabel)->wrapToWidth();
+            header->addWidget(descriptionLabel);
+        }
         layout->addLayout(header);
         parent->addWidget(card);
         return layout;
@@ -6830,6 +7233,8 @@ struct ControlCenter::State {
         addWindowSettings(settingsGroup(&cards, QStringLiteral("Window and sound"), {}));
         addPillShortcutSettings(settingsGroup(&cards, QStringLiteral("Pill shortcut"), {}));
         addWindowsNotificationSettings(cards);
+        if (pluginEnabled(networkMeterPluginId))
+            buildNetworkSettings(&cards);
 
         if (checkUpdates) {
             auto *group = settingsGroup(&cards, QStringLiteral("Updates"), {});
@@ -6927,6 +7332,401 @@ struct ControlCenter::State {
         QObject::connect(copyKey, &QToolButton::clicked, window, &ControlCenter::chromeCompanionKeyRequested);
     }
 
+    void bookmarkStatus(const QString &message)
+    {
+        if (view == View::Settings && settingsPage == SettingsPage::VideoBookmarks && bookmarkFeedback) {
+            bookmarkFeedback->setText(message);
+            bookmarkFeedback->setVisible(!message.isEmpty());
+            place();
+            return;
+        }
+        window->showStatus(message);
+    }
+
+    void updateBookmarkTile()
+    {
+        if (!bookmarkButton)
+            return;
+        const auto caption = bookmarkPending ? QStringLiteral("Saving…") :
+            bookmarkTileStatus.isEmpty() ? QStringLiteral("Save your spot") : bookmarkTileStatus;
+        bookmarkButton->setSubcaption(caption);
+        bookmarkButton->setAccessibleDescription(caption);
+    }
+
+    void setBookmarkTileStatus(const QString &caption)
+    {
+        bookmarkTileStatus = caption;
+        if (caption.isEmpty())
+            bookmarkTileFeedback.stop();
+        else
+            bookmarkTileFeedback.start(3200);
+        updateBookmarkTile();
+    }
+
+    bool saveBookmarkCapture(const QJsonObject &capture)
+    {
+        auto item = VideoBookmark::fromCapture(capture);
+        if (!item)
+            return false;
+        item->note = capture.value(QStringLiteral("note")).toString().trimmed().left(500);
+        if (!videoBookmarks.save(*item))
+            return false;
+        setBookmarkTileStatus(QStringLiteral("Saved"));
+        auto message = item->kind == VideoBookmark::Kind::Link ? QStringLiteral("Link saved")
+            : QStringLiteral("Saved at %1").arg(item->positionLabel());
+        if (item->kind == VideoBookmark::Kind::Video && !item->seekable)
+            message += QStringLiteral(" · Player can’t seek");
+        bookmarkStatus(message);
+        return true;
+    }
+
+    void showManualBookmark(const QJsonObject &details)
+    {
+        if (view != View::Panel || !bookmarkButton || !bookmarkButton->isVisible()) {
+            bookmarkStatus(QStringLiteral("Open Control center to enter the bookmark manually."));
+            return;
+        }
+        auto *popup = makeSelector(bookmarkButton, QStringLiteral("Save bookmark manually"));
+        if (!popup)
+            return;
+        auto *form = new QWidget(popup);
+        auto *fields = column(form, QMargins(4, 0, 4, 0), 6);
+        auto *message = textLabel(details.value(QStringLiteral("reason")).toString(), 11, theme.subtle);
+        message->setWordWrap(true);
+        fields->addWidget(message);
+        auto *url = settingsField(details.value(QStringLiteral("url")).toString(), QStringLiteral("Page URL or local PDF path"));
+        auto *title = settingsField(details.value(QStringLiteral("title")).toString(), QStringLiteral("Title (optional)"));
+        auto *page = settingsField({}, details.value(QStringLiteral("pdf")).toBool() ? QStringLiteral("Page shown in the PDF")
+                                                                                    : QStringLiteral("PDF page (optional)"));
+        auto *note = settingsField({}, QStringLiteral("Note (optional)"));
+        for (const auto &[field, name, limit] : {std::tuple(url, QStringLiteral("Page URL or local PDF path"), 8192),
+                 std::tuple(title, QStringLiteral("Title"), 250), std::tuple(page, QStringLiteral("PDF page"), 6),
+                 std::tuple(note, QStringLiteral("Note"), 500)}) {
+            field->setAccessibleName(name);
+            field->setMaxLength(limit);
+            fields->addWidget(field);
+        }
+        auto *actions = row(nullptr, 6);
+        if (details.value(QStringLiteral("pairing")).toBool()) {
+            auto *pair = actionButton(QStringLiteral("Copy pairing key"));
+            actions->addWidget(pair);
+            QObject::connect(pair, &QToolButton::clicked, window, &ControlCenter::chromeCompanionKeyRequested);
+        }
+        actions->addStretch();
+        auto *save = actionButton(QStringLiteral("Save bookmark"), true);
+        actions->addWidget(save);
+        fields->addLayout(actions);
+        popup->addContent(form);
+        QObject::connect(save, &QToolButton::clicked, popup, [this, popup, url, title, page, note, message, details] {
+            const auto raw = url->text().trimmed();
+            const QFileInfo local(raw);
+            const auto address = local.isAbsolute() && local.suffix().compare(QStringLiteral("pdf"), Qt::CaseInsensitive) == 0
+                ? QUrl::fromLocalFile(local.absoluteFilePath()) : QUrl(raw, QUrl::StrictMode);
+            const bool pdf = details.value(QStringLiteral("pdf")).toBool() || !page->text().trimmed().isEmpty()
+                || address.path().endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive);
+            bool numberValid = false;
+            const int number = page->text().trimmed().toInt(&numberValid);
+            if (pdf && (!numberValid || number < 1 || number > 999999)) {
+                message->setText(QStringLiteral("Enter the page number shown in the PDF."));
+                page->setFocus();
+                return;
+            }
+            const auto label = title->text().trimmed();
+            if (!pluginEnabled(videoBookmarksPluginId) || !saveBookmarkCapture({
+                    {QStringLiteral("url"), address.toString()}, {QStringLiteral("title"), label},
+                    {QStringLiteral("kind"), pdf ? QStringLiteral("pdf") : QStringLiteral("link")},
+                    {QStringLiteral("pageNumber"), number}, {QStringLiteral("note"), note->text()}})) {
+                message->setText(QStringLiteral("Enter a valid web URL or a local PDF path."));
+                return;
+            }
+            popup->close();
+        });
+        popup->open(400);
+        (details.value(QStringLiteral("pdf")).toBool() && !url->text().isEmpty() ? page : url)->setFocus();
+    }
+
+    void saveBookmarkResult(const QJsonObject &result, const QString &error)
+    {
+        if (!pluginEnabled(videoBookmarksPluginId))
+            return;
+        if (const auto manual = result.value(QStringLiteral("manual")).toObject(); !manual.isEmpty()) {
+            showManualBookmark(manual);
+            return;
+        }
+        const auto failure = error.isEmpty() ? result.value(QStringLiteral("error")).toString().left(220) : error;
+        if (!failure.isEmpty()) {
+            setBookmarkTileStatus(QStringLiteral("Try again"));
+            bookmarkStatus(failure);
+            return;
+        }
+        const auto capture = result.value(result.contains(QStringLiteral("reading")) ? QStringLiteral("reading")
+                                                                                      : QStringLiteral("video")).toObject();
+        if (!saveBookmarkCapture(capture)) {
+            setBookmarkTileStatus(QStringLiteral("Try again"));
+            bookmarkStatus(QStringLiteral("Couldn’t save the bookmark position."));
+        }
+    }
+
+    void bookmarkCurrentPage()
+    {
+        if (!pluginEnabled(videoBookmarksPluginId) || bookmarkPending)
+            return;
+        if (!browser || !pluginEnabled(QStringLiteral("chrome-companion"))) {
+            showManualBookmark({{QStringLiteral("reason"), QStringLiteral("Pair the Chrome companion to read a position automatically.")}});
+            return;
+        }
+        bookmarkPending = true;
+        setBookmarkTileStatus({});
+        browser->requestBookmark({{QStringLiteral("action"), QStringLiteral("discover")}, {QStringLiteral("pages"), true}},
+            [this, guard = QPointer<ControlCenter>(window)](QJsonObject result, QString error) {
+                if (!guard)
+                    return;
+                bookmarkPending = false;
+                updateBookmarkTile();
+                const auto choices = result.value(QStringLiteral("candidates")).toArray();
+                if (choices.isEmpty()) {
+                    if (result.value(QStringLiteral("notDispatched")).toBool() && !error.isEmpty())
+                        showManualBookmark({{QStringLiteral("reason"), error}, {QStringLiteral("pairing"), true}});
+                    else
+                        saveBookmarkResult(result, error);
+                    return;
+                }
+                if (view != View::Panel || !bookmarkButton || !bookmarkButton->isVisible()) {
+                    bookmarkStatus(QStringLiteral("Open Control center to choose a video."));
+                    return;
+                }
+                auto *popup = makeSelector(bookmarkButton, QStringLiteral("Choose a video"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(int(choices.size()), 6);
+                for (const auto &entry : choices) {
+                    const auto choice = entry.toObject();
+                    const auto token = choice.value(QStringLiteral("choice")).toString().left(80);
+                    const auto caption = QStringLiteral("%1 · %2").arg(
+                        choice.value(QStringLiteral("title")).toString().left(250), choice.value(QStringLiteral("site")).toString().left(150));
+                    popup->addChoice(list, caption, [this, guard, token] {
+                        bookmarkPending = true;
+                        updateBookmarkTile();
+                        browser->requestBookmark({{QStringLiteral("action"), QStringLiteral("capture")},
+                            {QStringLiteral("choice"), token}}, [this, guard](QJsonObject video, QString error) {
+                            if (guard) {
+                                bookmarkPending = false;
+                                updateBookmarkTile();
+                                saveBookmarkResult(video, error);
+                            }
+                        });
+                    });
+                }
+                popup->open(420, Qt::AlignLeft);
+            });
+    }
+
+    void openVideoBookmark(const VideoBookmark &item)
+    {
+        const auto link = item.shareableLink();
+        const bool pdf = item.kind == VideoBookmark::Kind::Pdf;
+        if (!link.isEmpty() && !pdf) {
+            bookmarkStatus(!QDesktopServices::openUrl(link) ? QStringLiteral("Couldn’t open the bookmarked page.")
+                : item.kind == VideoBookmark::Kind::Link ? QStringLiteral("Bookmark opened.")
+                : QStringLiteral("Opened the link at %1").arg(item.positionLabel()));
+            return;
+        }
+        const bool article = item.kind == VideoBookmark::Kind::Article;
+        if ((!article && !pdf && !item.seekable) || !browser || !pluginEnabled(videoBookmarksPluginId) ||
+            !pluginEnabled(QStringLiteral("chrome-companion"))) {
+            openBookmarkPage(item);
+            return;
+        }
+        bookmarkStatus(QStringLiteral("Opening in Chrome…"));
+        QJsonObject command{{QStringLiteral("action"), QStringLiteral("open")}, {QStringLiteral("url"), item.page},
+            {QStringLiteral("seconds"), item.seconds}, {QStringLiteral("sourceKey"), item.sourceKey},
+            {QStringLiteral("seekable"), item.seekable}};
+        if (article) {
+            command.insert(QStringLiteral("kind"), QStringLiteral("article"));
+            command.insert(QStringLiteral("progress"), item.readingProgress);
+            if (item.sectionOffset) {
+                command.insert(QStringLiteral("section"), item.section);
+                command.insert(QStringLiteral("sectionOffset"), *item.sectionOffset);
+            }
+        } else if (pdf) {
+            command.insert(QStringLiteral("kind"), QStringLiteral("pdf"));
+            command.insert(QStringLiteral("url"), link.toString());
+        }
+        browser->requestBookmark(command, [this, guard = QPointer<ControlCenter>(window), item](QJsonObject reply, QString error) {
+            if (!guard)
+                return;
+            if (reply.value(QStringLiteral("notDispatched")).toBool() ||
+                (item.kind == VideoBookmark::Kind::Pdf && reply.value(QStringLiteral("pdfOpenFailed")).toBool())) {
+                openBookmarkPage(item);
+                return;
+            }
+            const auto response = reply.value(QStringLiteral("error")).toString().left(220);
+            bookmarkStatus(reply.value(QStringLiteral("opened")).toBool()
+                ? QStringLiteral("Opened at %1").arg(item.positionLabel())
+                : !error.isEmpty() ? error : !response.isEmpty() ? response
+                : QStringLiteral("Chrome couldn’t restore the bookmark position."));
+        });
+    }
+
+    void openBookmarkPage(const VideoBookmark &item)
+    {
+        const auto url = QUrl(item.page);
+        const auto target = item.kind == VideoBookmark::Kind::Pdf && !url.isLocalFile() ? item.shareableLink() : url;
+        bookmarkStatus(QDesktopServices::openUrl(target)
+            ? QStringLiteral("Page opened. Saved position: %1.").arg(item.positionLabel())
+            : QStringLiteral("Couldn’t open the bookmarked page."));
+    }
+
+    void editVideoBookmark(VideoBookmark item)
+    {
+        QDialog dialog(window);
+        dialog.setWindowTitle(QStringLiteral("Edit bookmark"));
+        dialog.setMinimumWidth(365);
+        dialog.setStyleSheet(QStringLiteral("QDialog { background: %1; }").arg(theme.shell.name()));
+        auto *body = column(&dialog, QMargins(16, 16, 16, 16), 8);
+        const auto positionLabel = item.kind == VideoBookmark::Kind::Article ? QStringLiteral("Reading progress (%)")
+            : item.kind == VideoBookmark::Kind::Pdf ? QStringLiteral("PDF page") : QStringLiteral("Time (HH:MM:SS)");
+        const auto originalPosition = item.kind == VideoBookmark::Kind::Article ? QString::number(qRound(item.readingProgress * 100))
+            : item.kind == VideoBookmark::Kind::Pdf ? QString::number(item.pdfPage) : VideoBookmark::timestamp(item.seconds);
+        auto *title = settingsField(item.title, {});
+        auto *position = settingsField(originalPosition, {});
+        auto *note = settingsField(item.note, {});
+        for (const auto &[label, field, limit] : {std::tuple(QStringLiteral("Title"), title, 250),
+                 std::tuple(positionLabel, position, 30), std::tuple(QStringLiteral("Note"), note, 500)}) {
+            auto *caption = textLabel(label, 12, theme.foreground);
+            caption->setBuddy(field);
+            body->addWidget(caption);
+            field->setAccessibleName(label);
+            field->setMaxLength(limit);
+            body->addWidget(field);
+            if (field == position && item.kind == VideoBookmark::Kind::Link) {
+                caption->hide();
+                field->hide();
+            }
+        }
+        auto *feedback = textLabel({}, 11, theme.subtle);
+        body->addWidget(feedback);
+        auto *actions = row(nullptr, 8);
+        actions->addStretch();
+        auto *cancel = actionButton(QStringLiteral("Cancel"));
+        auto *save = actionButton(QStringLiteral("Save"), true);
+        actions->addWidget(cancel);
+        actions->addWidget(save);
+        body->addLayout(actions);
+        QObject::connect(cancel, &QToolButton::clicked, &dialog, &QDialog::reject);
+        QObject::connect(save, &QToolButton::clicked, &dialog, [&, this] {
+            if (title->text().trimmed().isEmpty()) {
+                feedback->setText(QStringLiteral("Enter a title."));
+                return;
+            }
+            item.title = title->text().trimmed();
+            item.note = note->text().trimmed();
+            const auto value = position->text().trimmed();
+            if (item.kind != VideoBookmark::Kind::Link && value != originalPosition) {
+                if (item.kind == VideoBookmark::Kind::Video) {
+                    const auto time = VideoBookmark::parseTimestamp(value);
+                    if (!time) {
+                        feedback->setText(QStringLiteral("Enter a time in HH:MM:SS format."));
+                        return;
+                    }
+                    item.seconds = *time;
+                } else {
+                    bool valid = false;
+                    const int number = value.toInt(&valid);
+                    const bool pdf = item.kind == VideoBookmark::Kind::Pdf;
+                    if (!valid || (pdf ? number < 1 || number > 999999 : number < 0 || number > 100)) {
+                        feedback->setText(pdf ? QStringLiteral("Enter a valid PDF page number.")
+                                              : QStringLiteral("Enter a percentage from 0 to 100."));
+                        return;
+                    }
+                    if (pdf) {
+                        item.pdfPage = number;
+                    } else {
+                        item.readingProgress = number / 100.0;
+                        item.section.clear();
+                        item.sectionOffset.reset();
+                    }
+                }
+            }
+            if (!videoBookmarks.save(item)) {
+                feedback->setText(QStringLiteral("Couldn’t save the changes."));
+                return;
+            }
+            dialog.accept();
+        });
+        if (dialog.exec() == QDialog::Accepted)
+            refreshSettingsPage();
+    }
+
+    void buildVideoBookmarks(QVBoxLayout *layout)
+    {
+        auto *heading = pluginPageHeading(QStringLiteral("Bookmarks"));
+        heading->setObjectName(QStringLiteral("BookmarkHeading"));
+        layout->addWidget(heading);
+        bookmarkFeedback = textLabel({}, 12, theme.subtle);
+        bookmarkFeedback->setObjectName(QStringLiteral("BookmarkFeedback"));
+        static_cast<CrispLabel *>(bookmarkFeedback.data())->wrapToWidth();
+        bookmarkFeedback->hide();
+        layout->addWidget(bookmarkFeedback);
+        if (deletedBookmark) {
+            auto *undo = actionButton(QStringLiteral("Undo deletion"));
+            layout->addWidget(undo, 0, Qt::AlignLeft);
+            QObject::connect(undo, &QToolButton::clicked, window, [this] {
+                if (!deletedBookmark || !videoBookmarks.save(*deletedBookmark)) {
+                    bookmarkStatus(QStringLiteral("Couldn’t restore the bookmark."));
+                    return;
+                }
+                deletedBookmark.reset();
+                refreshSettingsPage();
+            });
+        }
+        const auto items = videoBookmarks.entries();
+        if (items.isEmpty())
+            layout->addWidget(textLabel(QStringLiteral("No bookmarks yet"), 12, theme.subtle));
+        for (const auto &item : items) {
+            const auto position = item.positionLabel();
+            auto *card = settingsGroup(layout, item.title, QStringLiteral("%1 · %2 · %3").arg(
+                item.site, position, item.saved.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"))), true);
+            card->parentWidget()->setObjectName(QStringLiteral("BookmarkCard"));
+            addPluginDescription(card, item.page, true);
+            if (!item.section.isEmpty())
+                addPluginDescription(card, item.section, true);
+            if (!item.note.isEmpty())
+                addPluginDescription(card, item.note, true);
+            auto *buttons = new QGridLayout;
+            const auto link = item.shareableLink();
+            const QString copyLabel = !link.isEmpty() ? QStringLiteral("Copy link")
+                : item.kind == VideoBookmark::Kind::Article ? QStringLiteral("Copy URL and position") : QStringLiteral("Copy URL and time");
+            const auto openLabel = item.kind == VideoBookmark::Kind::Link ? QStringLiteral("Open link")
+                : item.kind == VideoBookmark::Kind::Pdf ? QStringLiteral("Open at page")
+                : item.kind == VideoBookmark::Kind::Article ? QStringLiteral("Open at position") : QStringLiteral("Open at time");
+            auto *open = actionButton(openLabel, true);
+            auto *copy = actionButton(copyLabel);
+            auto *edit = actionButton(QStringLiteral("Edit"));
+            auto *remove = actionButton(QStringLiteral("Delete"));
+            buttons->addWidget(open, 0, 0);
+            buttons->addWidget(copy, 0, 1);
+            buttons->addWidget(edit, 1, 0);
+            buttons->addWidget(remove, 1, 1);
+            card->addLayout(buttons);
+            QObject::connect(open, &QToolButton::clicked, window, [this, item] { openVideoBookmark(item); });
+            QObject::connect(copy, &QToolButton::clicked, window, [this, item, link, position] {
+                QApplication::clipboard()->setText(link.isEmpty() ? item.page + QStringLiteral("\nSaved at ") + position : link.toString());
+                bookmarkStatus(link.isEmpty() ? QStringLiteral("URL and position copied.") : QStringLiteral("Link copied."));
+            });
+            QObject::connect(edit, &QToolButton::clicked, window, [this, item] { editVideoBookmark(item); });
+            QObject::connect(remove, &QToolButton::clicked, window, [this, item] {
+                if (!videoBookmarks.remove(item.id)) {
+                    bookmarkStatus(QStringLiteral("Couldn’t delete the bookmark."));
+                    return;
+                }
+                deletedBookmark = item;
+                refreshSettingsPage();
+            });
+        }
+        layout->addStretch();
+    }
+
     void refreshSettingsPage()
     {
         if (view != View::Settings || !preferences)
@@ -6972,14 +7772,26 @@ struct ControlCenter::State {
         return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId;
     }
 
+    static LocalPlugin *optionalPlugin(const QString &id)
+    {
+        if (id == videoBookmarksPluginId)
+            return &LocalPlugin::videoBookmarks();
+        if (id == networkMeterPluginId)
+            return &LocalPlugin::networkMeter();
+        return nullptr;
+    }
+
     bool managedPlugin(const QString &id) const
     {
         return id == QStringLiteral("landrop") || id == QStringLiteral("desktop-lyrics") ||
-            id == QStringLiteral("chrome-companion") || id == converterPluginId || id == agentStatusPluginId;
+            id == QStringLiteral("chrome-companion") || id == converterPluginId || id == agentStatusPluginId ||
+            optionalPlugin(id);
     }
 
     bool pluginInstalled(const QString &id) const
     {
+        if (auto *plugin = optionalPlugin(id))
+            return plugin->installed();
         return !settings.value(pluginKey(id, QStringLiteral("Removed")), id == agentStatusPluginId).toBool() &&
             (bundledPlugin(id) || (id == QStringLiteral("landrop") && LanDropBridge::installed()) ||
                 (id == converterPluginId && (!converterExecutable().isEmpty() || !nativeConverterExecutable().isEmpty())));
@@ -6996,6 +7808,13 @@ struct ControlCenter::State {
         settings.setValue(pluginKey(id, QStringLiteral("Enabled")), enabled);
         if (id == agentStatusPluginId)
             agentStatus.setEnabled(installed && enabled);
+        if (id == videoBookmarksPluginId) {
+            if (browser)
+                browser->setBookmarksEnabled(installed && enabled);
+            arrangeModules();
+        }
+        if (id == networkMeterPluginId)
+            enableNetworkMeter(installed && enabled && option(QStringLiteral("NetworkMeterEnabled"), false).toBool());
         if (id == QStringLiteral("desktop-lyrics") && desktopLyrics)
             desktopLyrics->setPluginEnabled(enabled);
         if (id == QStringLiteral("chrome-companion") && browser)
@@ -7015,6 +7834,7 @@ struct ControlCenter::State {
             } else {
                 setIncomingOffer({});
                 activeTransfer = {};
+                helperTransfer = {};
                 transferReceiptFolder.clear();
                 transferReceiptTimer.stop();
                 updateCompactStatus();
@@ -7026,6 +7846,18 @@ struct ControlCenter::State {
 
     void changePluginState(const QString &id, bool installed, bool enabled)
     {
+        if (auto *plugin = optionalPlugin(id); plugin && !installed) {
+            if (id == networkMeterPluginId)
+                enableNetworkMeter(false);
+            if (!plugin->remove()) {
+                if (id == networkMeterPluginId)
+                    enableNetworkMeter(pluginEnabled(id) && option(QStringLiteral("NetworkMeterEnabled"), false).toBool());
+                pluginDownloadId = id;
+                pluginDownloadStatus = QStringLiteral("Couldn’t remove the plugin file.");
+                refreshSettingsPage();
+                return;
+            }
+        }
         if (id == converterPluginId && !installed && !FileConverter::removeLightweight()) {
             pluginDownloadId = converterPluginId;
             pluginDownloadStatus = QStringLiteral("Finish the current conversion before removing the plugin.");
@@ -7194,9 +8026,8 @@ struct ControlCenter::State {
             retryingHistory.clear();
             const auto id = result.value(QStringLiteral("transferId")).toString();
             if (!id.isEmpty()) {
-                shareTransfers.insert(id, {item.value(QStringLiteral("peerName")).toString(), {}});
-                transferUpdates.start();
-                window->showStatus(QStringLiteral("Retrying transfer"));
+                trackOutgoingTransfer(id, item.value(QStringLiteral("peerName")).toString(), {},
+                                      item.value(QStringLiteral("displayName")).toString());
                 loadTransferHistory();
             } else {
                 transferHistoryStatus = error.isEmpty() ? result.value(QStringLiteral("error"))
@@ -7354,6 +8185,12 @@ struct ControlCenter::State {
         if (id == agentStatusPluginId)
             return {id, QStringLiteral("Agent Status"), QStringLiteral("See coding agent activity and requests for attention in the pill."),
                     {}, {}, {}, {}, 0};
+        if (id == videoBookmarksPluginId)
+            return {id, QStringLiteral("Video Bookmarks"), QStringLiteral("Save your spot in videos, articles, and PDFs."),
+                    {}, {}, {}, {}, 0};
+        if (id == networkMeterPluginId)
+            return {id, QStringLiteral("Network Meter"), QStringLiteral("Show live traffic and session totals for one Windows network adapter."),
+                    {}, {}, {}, {}, 0};
         if (id == converterPluginId)
             return {id, QStringLiteral("File Converter"), QStringLiteral("Convert images, documents, and other files offline with a connected converter."),
                     {}, {}, {}, {}, 0};
@@ -7363,8 +8200,12 @@ struct ControlCenter::State {
     PluginEntry pluginEntry(const QString &id) const
     {
         for (const auto &entry : pluginCatalog.entries()) {
-            if (entry.id == id)
+            if (entry.id != id)
+                continue;
+            const auto *plugin = optionalPlugin(id);
+            if (!plugin || (entry.asset == plugin->fileName() && plugin->matchesChecksum(entry.checksum)))
                 return entry;
+            break;
         }
         return bundledPluginListing(id);
     }
@@ -7378,7 +8219,9 @@ struct ControlCenter::State {
         layout->addWidget(back);
         layout->addWidget(textLabel(title, 20, theme.foreground, QFont::Bold), 1);
         QObject::connect(back, &QAbstractButton::clicked, window, [this] {
-            if (settingsPage == SettingsPage::PluginDetails)
+            if (settingsPage == SettingsPage::VideoBookmarks)
+                openSettingsPage(SettingsPage::PluginDetails, 0);
+            else if (settingsPage == SettingsPage::PluginDetails)
                 openSettingsPage(SettingsPage::Plugins, catalogScroll);
             else
                 openSettingsPage(SettingsPage::Overview, overviewScroll);
@@ -7392,11 +8235,15 @@ struct ControlCenter::State {
         return header;
     }
 
-    void addPluginDescription(QVBoxLayout *layout, const QString &description)
+    void addPluginDescription(QVBoxLayout *layout, const QString &description, bool wrapLongWords = false)
     {
         auto *label = textLabel(description, 12, theme.subtle);
-        label->setWordWrap(true);
-        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        if (wrapLongWords) {
+            static_cast<CrispLabel *>(label)->wrapToWidth();
+        } else {
+            label->setWordWrap(true);
+            label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        }
         layout->addWidget(label);
     }
 
@@ -7444,7 +8291,14 @@ struct ControlCenter::State {
     void addPluginQuickAction(QHBoxLayout *buttons, const PluginEntry &entry)
     {
         QToolButton *button = nullptr;
-        if (entry.id == converterPluginId) {
+        if (optionalPlugin(entry.id) && !entry.asset.isEmpty()) {
+            button = actionButton(QStringLiteral("Install"));
+            QObject::connect(button, &QToolButton::clicked, window, [this, entry] { downloadPlugin(entry); });
+        } else if (optionalPlugin(entry.id)) {
+            button = actionButton(QStringLiteral("Install from file…"));
+            QObject::connect(button, &QToolButton::clicked, window,
+                [this, id = entry.id] { installOptionalPlugin(id); });
+        } else if (entry.id == converterPluginId) {
             if (!converterExecutable().isEmpty() || !nativeConverterExecutable().isEmpty()) {
                 button = actionButton(QStringLiteral("Use installed converter"));
                 QObject::connect(button, &QToolButton::clicked, window, [this] {
@@ -7474,6 +8328,8 @@ struct ControlCenter::State {
     {
         if (id == QStringLiteral("landrop"))
             return LanDropBridge::installedVersion();
+        if (optionalPlugin(id))
+            return QStringLiteral("1.0");
         if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId)
             return QStringLiteral(WINLOOK_VERSION);
         if (id == converterPluginId)
@@ -7491,7 +8347,8 @@ struct ControlCenter::State {
         layout->addWidget(pluginPageHeading(QStringLiteral("Plugins")));
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
-                               QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId}) {
+                               QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
+                               networkMeterPluginId}) {
             entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
@@ -7522,7 +8379,8 @@ struct ControlCenter::State {
         for (const auto &entry : entries) {
             const bool isInstalled = pluginInstalled(entry.id);
             auto status = isInstalled ? installedPluginVersion(entry.id)
-                : bundledPlugin(entry.id) ? QStringLiteral("Bundled") : entry.version;
+                : bundledPlugin(entry.id) ? QStringLiteral("Bundled")
+                : optionalPlugin(entry.id) ? QStringLiteral("Separate plugin file") : entry.version;
             if (isInstalled && !pluginEnabled(entry.id))
                 status = QStringLiteral("Disabled");
             auto *card = settingsGroup(isInstalled ? installedCards : availableCards, entry.name, status);
@@ -7557,10 +8415,13 @@ struct ControlCenter::State {
     void downloadPlugin(PluginEntry plugin)
     {
         const bool launchInstaller = plugin.id == QStringLiteral("landrop");
+        auto *module = optionalPlugin(plugin.id);
         if (pluginActionBusy())
             return;
+        if (module && (plugin.asset != module->fileName() || !module->matchesChecksum(plugin.checksum)))
+            return;
         QString destination;
-        if (!launchInstaller) {
+        if (!launchInstaller && !module) {
             const auto folder = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
             destination = QFileDialog::getSaveFileName(window, QStringLiteral("Save plugin"),
                 QDir(folder).filePath(plugin.asset), QStringLiteral("Plugin ZIP (*.zip)"));
@@ -7572,7 +8433,15 @@ struct ControlCenter::State {
         pluginDownloadPercent = 0;
         if (launchInstaller)
             pluginStatus.clear();
-        pluginCatalog.download(plugin, [this, launchInstaller, destination](QString path, QString error) {
+        pluginCatalog.download(plugin, [this, launchInstaller, destination, module, id = plugin.id](QString path, QString error) {
+            if (module && error.isEmpty()) {
+                if (module->install(path)) {
+                    pluginDownloadStatus.clear();
+                    applyPluginState(id, true, true);
+                    return;
+                }
+                error = QStringLiteral("Couldn’t install the plugin file.");
+            }
             if (error.isEmpty() && launchInstaller) {
                 pluginDownloadStatus.clear();
                 if (pluginDownloadLabel)
@@ -7608,6 +8477,25 @@ struct ControlCenter::State {
                 pluginDownloadLabel->setText(QStringLiteral("Downloading · %1%").arg(percent));
         });
         refreshSettingsPage();
+    }
+
+    void installOptionalPlugin(const QString &id)
+    {
+        auto *plugin = optionalPlugin(id);
+        if (!plugin || pluginActionBusy())
+            return;
+        const auto source = QFileDialog::getOpenFileName(window, QStringLiteral("Select plugin file"),
+            QStandardPaths::writableLocation(QStandardPaths::DownloadLocation), QStringLiteral("WinLook plugin (*.dll)"));
+        if (source.isEmpty())
+            return;
+        pluginDownloadId = id;
+        if (!plugin->install(source)) {
+            pluginDownloadStatus = QStringLiteral("This plugin file doesn’t match this WinLook build or couldn’t be installed.");
+            refreshSettingsPage();
+            return;
+        }
+        pluginDownloadStatus.clear();
+        applyPluginState(id, true, true);
     }
 
     bool hasPluginSideContent() const
@@ -7790,6 +8678,12 @@ struct ControlCenter::State {
                     [this, id = entry.id, enabled] { changePluginState(id, true, !enabled); });
                 QObject::connect(remove, &QToolButton::clicked, window,
                     [this, id = entry.id] { changePluginState(id, false, false); });
+            } else if (optionalPlugin(entry.id)) {
+                auto *install = actionButton(QStringLiteral("Install from file…"));
+                install->setEnabled(!busy);
+                buttons->addWidget(install);
+                QObject::connect(install, &QToolButton::clicked, window,
+                    [this, id = entry.id] { installOptionalPlugin(id); });
             } else if (bundledPlugin(entry.id) || (landDropEntry && LanDropBridge::installed())) {
                 auto *install = actionButton(bundledPlugin(entry.id) ? QStringLiteral("Install bundled plugin")
                                                                     : QStringLiteral("Use installed LanDrop"));
@@ -7809,14 +8703,27 @@ struct ControlCenter::State {
             return;
         }
         if (!entry.asset.isEmpty()) {
-            auto *get = actionButton(!landDropEntry ? QStringLiteral("Download ZIP")
-                : installed ? QStringLiteral("Download and reinstall") : QStringLiteral("Download and install"));
-            get->setEnabled(!busy);
-            package->addWidget(get, 0, Qt::AlignLeft);
-            QObject::connect(get, &QToolButton::clicked, window, [this, entry] { downloadPlugin(entry); });
+            const auto caption = optionalPlugin(entry.id) ? (installed ? QString{} : QStringLiteral("Download and install"))
+                : !landDropEntry ? QStringLiteral("Download ZIP")
+                : installed ? QStringLiteral("Download and reinstall") : QStringLiteral("Download and install");
+            if (!caption.isEmpty()) {
+                auto *get = actionButton(caption);
+                get->setEnabled(!busy);
+                package->addWidget(get, 0, Qt::AlignLeft);
+                QObject::connect(get, &QToolButton::clicked, window, [this, entry] { downloadPlugin(entry); });
+            }
         }
         addPluginActivity(package, entry.id);
         if (!landDropEntry) {
+            if (entry.id == videoBookmarksPluginId && installed) {
+                addPluginDescription(package, QStringLiteral("Allow sites from the paired Chrome companion to save video and article positions. Enter PDF pages and other links manually when Chrome can’t read a position."));
+                auto *viewBookmarks = actionButton(QStringLiteral("View bookmarks"), true);
+                package->addWidget(viewBookmarks, 0, Qt::AlignLeft);
+                QObject::connect(viewBookmarks, &QToolButton::clicked, window,
+                    [this] { openSettingsPage(SettingsPage::VideoBookmarks, 0); });
+            }
+            if (entry.id == networkMeterPluginId && enabled)
+                buildNetworkSettings(cards);
             if (entry.id == agentStatusPluginId) {
                 addPluginDescription(package, QStringLiteral("Connect your clients using the included local adapters. "
                     "WinLook receives active session states and pending OpenCode requests."));
@@ -8026,6 +8933,8 @@ struct ControlCenter::State {
             return qMin(2, availableSettingsColumns());
         if (settingsPage == SettingsPage::PluginDetails)
             return 1;
+        if (settingsPage == SettingsPage::VideoBookmarks)
+            return 1;
         return settingsColumns();
     }
 
@@ -8083,6 +8992,8 @@ struct ControlCenter::State {
             buildPlugins(layout);
         } else if (settingsPage == SettingsPage::PluginDetails) {
             buildPluginDetails(layout);
+        } else if (settingsPage == SettingsPage::VideoBookmarks) {
+            buildVideoBookmarks(layout);
         } else {
             layout->addWidget(heading(true));
             buildUpdateCard(layout, settingsUpdate);
@@ -8490,8 +9401,8 @@ struct ControlCenter::State {
                 agents.front().state == QStringLiteral("approval") || agents.front().state == QStringLiteral("question"));
         const bool showMusic = !showAgent && !showNotification && !wakeGreeting && !welcome && !alert && !transfer && !focus && playback.playing;
         compactAgent.reset();
-        if (showAgent && !hasIncoming && agents.front().state != QStringLiteral("approval") &&
-            agents.front().state != QStringLiteral("question"))
+        if (showAgent && !hasIncoming && (!hoverEnabled() || (agents.front().state != QStringLiteral("approval") &&
+            agents.front().state != QStringLiteral("question"))))
             compactAgent = agents.front();
         using LyricState = DesktopLyrics::LookupFeedback;
         const bool showLyrics = showMusic && !hasIncoming && lyricsFeedback != LyricState::Idle;
@@ -8540,8 +9451,9 @@ struct ControlCenter::State {
                 detail = phase;
             else if (status == QStringLiteral("scanning") || status == QStringLiteral("connecting"))
                 detail = QStringLiteral("Connecting to device…");
-            else if (!code.isEmpty() && status == QStringLiteral("awaiting_accept"))
-                detail = QStringLiteral("Match Quick Share code %1").arg(code);
+            else if (status == QStringLiteral("awaiting_accept"))
+                detail = code.isEmpty() ? QStringLiteral("Waiting for acceptance")
+                                        : QStringLiteral("Match Quick Share code %1").arg(code);
         } else if (showAgent) {
             const auto &session = agents.front();
             const bool hasChatDetails = session.started > 0 || session.client == QStringLiteral("Codex");
@@ -8585,17 +9497,45 @@ struct ControlCenter::State {
             if (agentReplyLines.size() > 1)
                 size.rheight() += label->fontMetrics().height() + 1;
         }
+        const bool showNetwork = networkMeter.isEnabled() && !sessionLocked && !hasIncoming &&
+            !showNotification && !welcome && !wakeGreeting && !alert && !transfer && !showMusic && !showAgent && !focus;
+        QString rates;
+        bool stackRates = false;
+        if (showNetwork) {
+            size = networkPill.boundedTo(QSize(notificationWidth, networkPill.height()));
+            rates = networkRates();
+            const auto metrics = primaryPill.miniNetwork->fontMetrics();
+            stackRates = !networkMeter.measuredAdapter().isEmpty() && metrics.horizontalAdvance(rates) > size.width() - 24;
+            if (stackRates) {
+                rates = networkRates(true);
+                size.rheight() += metrics.height() + 1;
+            }
+        }
         const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
             - (canCancel ? 70 : 0) - (offerInstall || continueWelcome ? 122 : 0)
             - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
+        const auto holdPrompt = !hoverEnabled() ? compactContext().prompt : QString{};
         forEachPill([&](PillWidgets &pill) {
             pill.compact->setAccessibleName(receipt ? QStringLiteral("Transfer completed. Open file location")
                 : showNotification ? QStringLiteral("%1. %2. %3 %4").arg(
                     currentNotification.app, currentNotification.title, currentNotification.body,
                     currentNotification.appId.isEmpty() ? QString() : QStringLiteral("Open sending app"))
                 : compactAgent ? QStringLiteral("Open %1").arg(compactAgent->client)
-                : welcome ? QStringLiteral("Welcome to WinLook. Open quick setup") : QStringLiteral("Open control center"));
-            pill.miniHeader->setVisible(!showNotification);
+                : welcome ? QStringLiteral("Welcome to WinLook. Open quick setup")
+                : showNetwork ? QStringLiteral("%1. Open control center").arg(networkMeter.measuredAdapter().isEmpty()
+                    ? QStringLiteral("Network disconnected") : QStringLiteral("Download %1, Upload %2").arg(
+                          NetworkMeter::rate(networkMeter.session().downloadRate), NetworkMeter::rate(networkMeter.session().uploadRate)))
+                : QStringLiteral("Open control center"));
+            pill.compact->setAccessibleDescription(holdPrompt.isEmpty() ? QString{}
+                : QStringLiteral("Tap to expand. %1.").arg(holdPrompt));
+            pill.miniHeader->setVisible(!showNotification && !showNetwork);
+            pill.miniNetwork->setVisible(showNetwork);
+            if (showNetwork) {
+                pill.miniNetwork->setWordWrap(stackRates);
+                pill.miniNetwork->setFixedHeight(size.height());
+                pill.miniNetwork->setText(rates);
+                pill.miniNetwork->setToolTip(networkMeter.measuredAdapter());
+            }
             pill.miniNotification->setVisible(showNotification);
             if (showNotification)
                 pill.miniNotification->setNotification(currentNotification, notificationRevision, notificationWidth);
@@ -9040,7 +9980,10 @@ struct ControlCenter::State {
         if (!page)
             return 0;
         const int footerHeight = target == View::Settings ? settingsFooter->height() : 0;
-        const int height = page->widget()->layout()->totalSizeHint().height() + footerHeight;
+        const auto *layout = page->widget()->layout();
+        const int contentHeight = target == View::Settings && settingsPage == SettingsPage::VideoBookmarks
+            ? layoutHeight(layout, viewWidth(target)) : layout->totalSizeHint().height();
+        const int height = contentHeight + footerHeight;
         const int bannerHeight = incomingOffer.isEmpty() ? 0 : incomingPill.height();
         return qMin(height, qMax(0, window->height() - padding * 2 - bannerHeight));
     }
@@ -9568,6 +10511,15 @@ ControlCenter::ControlCenter(QSettings &settings)
         state->updateCompactStatus();
     };
     state->agentStatus.setEnabled(state->pluginEnabled(agentStatusPluginId));
+    state->networkTimer.setInterval(1000);
+    state->networkTimer.setTimerType(Qt::CoarseTimer);
+    connect(&state->networkTimer, &QTimer::timeout, this, [this] {
+        state->networkMeter.sample();
+        state->refreshNetworkMeter();
+    });
+    state->networkMeter.setAdapter(state->option(QStringLiteral("NetworkMeterAdapter"), QString()).toString());
+    if (state->pluginEnabled(networkMeterPluginId) && state->option(QStringLiteral("NetworkMeterEnabled"), false).toBool())
+        state->enableNetworkMeter(true);
     place();
     QTimer::singleShot(0, this, [this] {
         if (state->windowsNotificationsEnabled() && !state->sessionLocked)
@@ -9595,6 +10547,12 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
 {
     if (eventType == QByteArrayLiteral("windows_generic_MSG")) {
         const auto &event = *static_cast<const MSG *>(message);
+        if (state && event.message == WM_POWERBROADCAST) {
+            if (event.wParam == PBT_APMSUSPEND)
+                state->pauseNetworkMeter(true);
+            else if (event.wParam == PBT_APMRESUMEAUTOMATIC || event.wParam == PBT_APMRESUMESUSPEND)
+                state->pauseNetworkMeter(false);
+        }
         if (event.message == WM_WINDOWPOSCHANGING && state && state->resizingBackingWindow) {
             // The previous pixels are centered in a different client rectangle.
             auto *position = reinterpret_cast<WINDOWPOS *>(event.lParam);
@@ -9682,6 +10640,7 @@ void ControlCenter::attachBrowserBridge(BrowserBridge *bridge)
 {
     state->browser = bridge;
     bridge->setPluginEnabled(state->pluginEnabled(QStringLiteral("chrome-companion")));
+    bridge->setBookmarksEnabled(state->pluginEnabled(videoBookmarksPluginId));
     connect(bridge, &BrowserBridge::trackUpdated, this, [this] {
         state->updateTrack();
         state->syncAudioMeter();

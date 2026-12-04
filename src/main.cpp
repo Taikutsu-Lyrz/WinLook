@@ -2,6 +2,7 @@
 #include "motion.h"
 #include "browser_bridge.h"
 #include "desktop_lyrics.h"
+#include "local_plugin.h"
 #include "release_updates.h"
 #include "startup.h"
 #include "update_installer.h"
@@ -39,6 +40,12 @@ void configureApplicationIdentity()
 
 int main(int argc, char *argv[])
 {
+    if (argc == 3 && std::string_view(argv[1]) == "--install-plugin") {
+        QCoreApplication maintenance(argc, argv);
+        configureApplicationIdentity();
+        const auto file = maintenance.arguments().value(2);
+        return (LocalPlugin::networkMeter().install(file) || LocalPlugin::videoBookmarks().install(file)) ? 0 : 1;
+    }
     const auto argument = argc == 2 ? std::string_view(argv[1]) : std::string_view();
     if (argument == "--repair-startup" || argument == "--remove-startup") {
         QCoreApplication maintenance(argc, argv);
@@ -105,7 +112,7 @@ int main(int argc, char *argv[])
             return;
         }
         QApplication::clipboard()->setText(key);
-        tray.showMessage(QStringLiteral("WinLook"), QStringLiteral("Paste the pairing key into WinLook Media Bridge in Chrome."));
+        tray.showMessage(QStringLiteral("WinLook"), QStringLiteral("Paste the pairing key into WinLook Companion in Chrome."));
     });
     QObject::connect(&island, &ControlCenter::chromeCompanionFolderRequested, chromeFolder, &QAction::trigger);
     QObject::connect(&island, &ControlCenter::chromeCompanionKeyRequested, chromeKey, &QAction::trigger);

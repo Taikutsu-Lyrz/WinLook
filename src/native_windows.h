@@ -25,6 +25,9 @@ struct MonitorIdentity {
 
 QHash<QString, MonitorIdentity> connectedMonitorIdentities();
 bool focusAgentWindow(const QString &client, quint32 processId, bool windowsTerminal, const QString &sessionTitle);
+#ifdef WINLOOK_TEST_FIXTURE
+bool codexTargetMatchesForTest(quint32 expectedPid);
+#endif
 
 struct Playback {
     QString identity;

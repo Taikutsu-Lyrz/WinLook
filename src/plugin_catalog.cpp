@@ -61,7 +61,10 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
         const bool externalConverter = id == QStringLiteral("file-converter") &&
             (provider == QStringLiteral("imagemagick") || provider == QStringLiteral("filee")) &&
             asset.isEmpty() && checksum.isEmpty() && !row.value(QStringLiteral("bundled")).toBool();
-        const bool validDownload = assetPattern.match(asset).hasMatch() && hashPattern.match(checksum).hasMatch() &&
+        const bool optionalModule =
+            (id == QStringLiteral("video-bookmarks") && asset == QStringLiteral("WinLookVideoBookmarks.dll")) ||
+            (id == QStringLiteral("network-meter") && asset == QStringLiteral("WinLookNetworkMeter.dll"));
+        const bool validDownload = (assetPattern.match(asset).hasMatch() || optionalModule) && hashPattern.match(checksum).hasMatch() &&
             size > 0 && size <= maxPackage;
         if (!idPattern.match(id).hasMatch() || seen.contains(id) || name.isEmpty() || name.size() > 64 ||
             version.isEmpty() || version.size() > 40 || description.size() > 240 ||

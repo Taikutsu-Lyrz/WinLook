@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.9 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.10 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -40,6 +40,23 @@ target_compile_definitions(winlook_yaml PUBLIC YAML_DECLARE_STATIC PRIVATE _CRT_
     YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2 YAML_VERSION_PATCH=5 YAML_VERSION_STRING="0.2.5")
 
 option(WINLOOK_TEST_FIXTURE "Build the offscreen UI regression fixture" OFF)
+add_library(WinLookNetworkMeter MODULE src/network_meter_windows.cpp)
+add_library(WinLookVideoBookmarks MODULE src/video_bookmarks_store.cpp)
+foreach(module WinLookNetworkMeter WinLookVideoBookmarks)
+    target_compile_options(${module} PRIVATE /utf-8 /W4)
+    target_compile_definitions(${module} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${module} PRIVATE Qt6::Core)
+    set_target_properties(${module} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/optional-plugins"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/optional-plugins")
+endforeach()
+target_link_libraries(WinLookNetworkMeter PRIVATE iphlpapi)
+set(plugin_digests "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/plugin_digests.h")
+add_custom_command(OUTPUT "${plugin_digests}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNETWORK_DLL=$<TARGET_FILE:WinLookNetworkMeter>" "-DBOOKMARKS_DLL=$<TARGET_FILE:WinLookVideoBookmarks>"
+        "-DOUTPUT=${plugin_digests}" -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/plugin-digests.cmake"
+    DEPENDS WinLookNetworkMeter WinLookVideoBookmarks packaging/plugin-digests.cmake
+    VERBATIM)
 set(winlook_entry src/main.cpp)
 if(WINLOOK_TEST_FIXTURE)
     set(winlook_entry src/youtube_check.cpp)
@@ -52,6 +69,13 @@ qt_add_executable(WinLook WIN32
     src/control_center.cpp
     src/agent_status.cpp
     src/agent_status.h
+    src/video_bookmarks.cpp
+    src/video_bookmarks.h
+    src/network_meter.cpp
+    src/network_meter.h
+    src/local_plugin.cpp
+    src/local_plugin.h
+    "${plugin_digests}"
     src/control_center.h
     src/crisp_text.h
     src/desktop_lyrics.cpp
@@ -85,6 +109,7 @@ qt_add_executable(WinLook WIN32
     src/windows_notifications.h
 )
 target_compile_options(WinLook PRIVATE /utf-8 /W4)
+target_include_directories(WinLook PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
 if(WINLOOK_TEST_FIXTURE)
     target_compile_definitions(WinLook PRIVATE WINLOOK_TEST_FIXTURE)
 endif()

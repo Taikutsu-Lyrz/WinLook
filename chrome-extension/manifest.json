@@ -1,17 +1,18 @@
 {
   "manifest_version": 3,
-  "name": "WinLook Media Bridge",
-  "version": "1.4.0",
-  "description": "Send YouTube and YouTube Music playback, queue, and waveform data to WinLook.",
-  "permissions": ["storage"],
-  "host_permissions": ["http://127.0.0.1:47381/*"],
+  "name": "WinLook Companion",
+  "version": "1.6.1",
+  "description": "Connect playback and bookmarks to WinLook.",
+  "permissions": ["storage", "activeTab", "scripting", "alarms"],
+  "host_permissions": ["http://127.0.0.1:47381/*", "https://www.youtube.com/*", "https://music.youtube.com/*"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": { "service_worker": "bridge.js" },
   "options_page": "options.html",
   "action": { "default_popup": "options.html" },
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
-      "js": ["player.js"]
+      "js": ["bookmark-video.js", "player.js"]
     }
   ]
 }
