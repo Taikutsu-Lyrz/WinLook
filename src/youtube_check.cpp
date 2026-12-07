@@ -2327,15 +2327,19 @@ int main(int argc, char **argv)
         return 0;
     }
     const bool catalogUiOnly = app.arguments().value(1) == QStringLiteral("--plugin-catalog-ui");
-    if (catalogUiOnly || app.arguments().value(1) == QStringLiteral("--plugin-catalog")) {
+    const bool catalogInstall = app.arguments().value(1) == QStringLiteral("--plugin-catalog-install");
+    if (catalogUiOnly || catalogInstall || app.arguments().value(1) == QStringLiteral("--plugin-catalog")) {
         const auto wait = [](int ms) {
             QEventLoop loop;
             QTimer::singleShot(ms, &loop, &QEventLoop::quit);
             loop.exec();
         };
         QTemporaryDir directory;
+        check(directory.isValid(), "create an isolated plugin catalog profile");
         QSettings settings(directory.filePath(QStringLiteral("catalog.ini")), QSettings::IniFormat);
         qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
+        if (catalogInstall)
+            qputenv("WINLOOK_FIXTURE_PLUGIN_DIR", directory.filePath(QStringLiteral("plugins")).toUtf8());
         settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
         settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
         settings.setValue(QStringLiteral("Island/Theme"), QStringLiteral("Dark"));
@@ -2393,6 +2397,28 @@ int main(int argc, char **argv)
         auto *available = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
         check(installed && available && installed->geometry().right() < available->geometry().left(),
               "installed and available plugins occupy separate columns");
+        if (catalogInstall) {
+            const auto verifyInstall = [&](LocalPlugin &plugin, const QString &name) {
+                const auto install = QStringLiteral("Install %1").arg(name);
+                auto *button = action(install);
+                auto *column = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
+                check(!plugin.installed() && button && button->isEnabled() && column->isAncestorOf(button),
+                      qPrintable(QStringLiteral("%1 has a direct GitHub install button in Available").arg(name)));
+                click(install);
+                for (int retry = 0; retry < 100 && !plugin.installed(); ++retry)
+                    wait(250);
+                check(plugin.installed(), qPrintable(QStringLiteral("install %1 directly from GitHub").arg(name)));
+                wait(450);
+                column = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
+                auto *details = action(QStringLiteral("View %1").arg(name));
+                check(details && column && column->isAncestorOf(details) && !action(install),
+                      qPrintable(QStringLiteral("%1 moves to Installed after download").arg(name)));
+            };
+            verifyInstall(LocalPlugin::videoBookmarks(), QStringLiteral("Video Bookmarks"));
+            verifyInstall(LocalPlugin::networkMeter(), QStringLiteral("Network Meter"));
+            std::puts("Video Bookmarks and Network Meter installed directly from GitHub in the Plugins page.");
+            return 0;
+        }
         check(installed->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))) &&
               !action(QStringLiteral("Install Desktop Lyrics")), "the installed plugin has no duplicate Install button");
         const auto *converter = action(QStringLiteral("View File Converter"));
