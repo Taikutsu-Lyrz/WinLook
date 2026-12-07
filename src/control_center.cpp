@@ -141,7 +141,18 @@ enum class View { Compact, Panel, Settings, Share, Convert };
 enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
 const auto converterPluginId = QStringLiteral("file-converter");
-enum class SettingsPage { Overview, Plugins, PluginDetails, VideoBookmarks };
+enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks };
+struct SettingsDestination {
+    SettingsPage page;
+    const char *title;
+    const char *icon;
+};
+constexpr std::array settingsDestinations{
+    SettingsDestination{SettingsPage::Displays, "Displays", "DeviceDesktop"},
+    SettingsDestination{SettingsPage::Alerts, "Alerts", "Battery"},
+    SettingsDestination{SettingsPage::Devices, "Devices", "UsbDevice"},
+    SettingsDestination{SettingsPage::Updates, "Updates", "Repeat"}
+};
 enum class PillVisibility { Always, ShortcutAutoHide, ShortcutToggle };
 constexpr int pillShortcutId = 0x574C;
 
@@ -379,18 +390,18 @@ QString asset(const Theme &theme, const QString &name, bool settings = false)
     return QStringLiteral(":/assets/%1/img%2.svg").arg(folder, name);
 }
 
-QPixmap designPixmap(const QString &path, qreal dpr)
+QPixmap designPixmap(const QString &path, qreal dpr, QSize logicalSize = {})
 {
     static QHash<QString, QPixmap> cache;
     if (path.isEmpty())
         return {};
-    const auto key = path + QString::number(dpr);
+    const auto key = QStringLiteral("%1|%2|%3x%4").arg(path).arg(dpr).arg(logicalSize.width()).arg(logicalSize.height());
     if (const auto found = cache.constFind(key); found != cache.cend())
         return *found;
     QSvgRenderer renderer(path);
     if (!renderer.isValid())
         return {};
-    QPixmap image((QSizeF(renderer.defaultSize()) * dpr).toSize());
+    QPixmap image((QSizeF(logicalSize.isValid() ? logicalSize : renderer.defaultSize()) * dpr).toSize());
     image.setDevicePixelRatio(dpr);
     image.fill(Qt::transparent);
     QPainter painter(&image);
@@ -1368,6 +1379,33 @@ private:
     QPixmap artwork;
 };
 
+enum class BatteryWave { SoftSwell, DoubleRipple, RollingRibbon };
+constexpr std::array batteryWaveNames{"Soft swell", "Double ripple", "Rolling ribbon"};
+const QColor batteryChargeFill(QStringLiteral("#60D294"));
+
+constexpr std::array usbIconNames{"USB", "Mouse", "Headphones", "Keyboard"};
+constexpr std::array usbIconAssets{"UsbDevice", "UsbMouse", "UsbHeadphones", "UsbKeyboard"};
+
+UsbIcon validUsbIcon(int value)
+{
+    return value >= 0 && value < int(usbIconAssets.size()) ? UsbIcon(value) : UsbIcon::Generic;
+}
+
+QString usbIconAsset(const Theme &theme, UsbIcon icon)
+{
+    return asset(theme, QString::fromLatin1(usbIconAssets[int(icon)]));
+}
+
+struct PillNotification : WindowsNotification {
+    int batteryPercent = -1;
+    QColor batteryFill;
+    BatteryWave batteryWave = BatteryWave::SoftSwell;
+    QString usbPath;
+    UsbIcon usbIcon = UsbIcon::Generic;
+    bool isBattery() const { return batteryPercent >= 0; }
+    bool isWindows() const { return !isBattery() && usbPath.isEmpty(); }
+};
+
 class NotificationBanner : public QWidget {
     static constexpr int iconSide = 44;
     static constexpr int iconGap = 10;
@@ -1380,7 +1418,9 @@ public:
         : QWidget(parent), theme(theme)
     {
         setObjectName(QStringLiteral("WindowsNotificationBanner"));
-        auto *content = row(this, iconGap);
+        notificationContent = new QWidget(this);
+        column(this, {}, 0)->addWidget(notificationContent);
+        auto *content = row(notificationContent, iconGap);
         content->setContentsMargins(leftMargin, verticalMargin, rightMargin, verticalMargin);
         art = new QLabel;
         art->setObjectName(QStringLiteral("NotificationAppIcon"));
@@ -1398,16 +1438,47 @@ public:
             labels->addWidget(label);
         }
         content->addLayout(labels, 1);
+        batterySweep.setDuration(1150);
+        batterySweep.setStartValue(0.0);
+        batterySweep.setEndValue(1.0);
+        batterySweep.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&batterySweep, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            sweep = value.toReal();
+            update();
+        });
     }
 
-    QSize setNotification(const WindowsNotification &item, quint64 revision, int availableWidth)
+    QSize setNotification(const PillNotification &item, quint64 revision, int availableWidth, bool animate = true)
     {
         const auto scale = devicePixelRatioF();
         if (lastRevision == revision && lastWidth == availableWidth && lastScale == scale)
             return bannerSize;
+        const bool newNotice = lastRevision != revision;
         lastRevision = revision;
         lastWidth = availableWidth;
         lastScale = scale;
+        notificationContent->setVisible(!item.isBattery());
+        if (item.isBattery()) {
+            batteryNotice = item;
+            setAccessibleName(item.title + QStringLiteral(" · ") + item.body);
+            const QFontMetrics titleMetrics(uiFont(15, QFont::Bold));
+            const QFontMetrics percentMetrics(uiFont(17, QFont::Bold));
+            bannerSize = {qMin(availableWidth, qMax(268, titleMetrics.horizontalAdvance(item.title) +
+                percentMetrics.horizontalAdvance(item.body) + leftMargin + rightMargin + 22)), 56};
+            if (newNotice) {
+                batterySweep.stop();
+                sweep = 1;
+                if (animate && windowsAnimationsEnabled()) {
+                    sweep = 0;
+                    batterySweep.start();
+                }
+            }
+            update();
+            return bannerSize;
+        }
+        batteryNotice = {};
+        batterySweep.stop();
+        setAccessibleName({});
         constexpr int horizontalSpace = leftMargin + rightMargin + iconGap + iconSide;
         constexpr int maximumLines = 5;
         const int desired = std::max({app->fontMetrics().horizontalAdvance(item.app),
@@ -1444,7 +1515,9 @@ public:
         body->setVisible(!wrapped.isEmpty());
         body->setFixedHeight(bodyHeight + 1);
         const auto logo = visibleLogo(item.icon);
-        if (logo.isNull()) {
+        if (!item.usbPath.isEmpty()) {
+            art->setPixmap(designPixmap(usbIconAsset(theme, item.usbIcon), scale, QSize(42, 42)));
+        } else if (logo.isNull()) {
             const int pixels = qRound(iconSide * scale);
             QPixmap badge(pixels, pixels);
             badge.setDevicePixelRatio(scale);
@@ -1470,7 +1543,90 @@ public:
         return bannerSize;
     }
 
+    void previewBatteryWave(BatteryWave wave, bool animate)
+    {
+        setNotification({{QStringLiteral("Battery"), QStringLiteral("Charging"), QStringLiteral("96%"), {}, {}},
+                         96, batteryChargeFill, wave}, lastRevision + 1, width(), animate);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        if (!batteryNotice.isBattery())
+            return;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        const auto radius = qMin(shellRadius, height() / 2.0);
+        QPainterPath outline;
+        outline.addRoundedRect(area, radius, radius);
+        painter.setClipPath(outline);
+        const auto edge = qBound(0.0, pixelAligned(painter,
+            QPointF(width() * sweep * batteryNotice.batteryPercent / 100.0, 0)).x(), qreal(width()));
+        const qreal crest = std::min({height() * 0.28, edge * 0.4, (width() - edge) * 0.4}) * 4 * sweep * (1 - sweep);
+        const qreal h = height();
+        const auto swell = [h](qreal x, qreal curve) {
+            QPainterPath shape;
+            shape.moveTo(0, 0);
+            shape.lineTo(x, 0);
+            shape.cubicTo(x + curve, h * 0.2, x + curve, h * 0.34, x, h * 0.5);
+            shape.cubicTo(x - curve, h * 0.68, x - curve, h * 0.84, x, h);
+            shape.lineTo(0, h);
+            shape.closeSubpath();
+            return shape;
+        };
+        const auto wave = batteryNotice.batteryWave;
+        QPainterPath fill = swell(edge, crest);
+        if (wave == BatteryWave::DoubleRipple && crest > 0.05) {
+            const auto ripple = swell(edge + 1.45 * crest, 0.88 * crest);
+            painter.fillPath(ripple, batteryNotice.batteryFill.darker(120));
+            painter.fillPath(fill, batteryNotice.batteryFill);
+            fill = ripple;
+        } else if (wave == BatteryWave::RollingRibbon && crest > 0.05) {
+            const qreal roll = qMin(crest, edge * 0.14);
+            QPainterPath ribbon;
+            ribbon.moveTo(0, roll);
+            ribbon.cubicTo(edge * .22, 2.3 * roll, edge * .42, -.3 * roll, edge * .65, roll * .55);
+            ribbon.quadTo(edge * .95, 2.05 * roll, edge + roll, 1.1 * roll);
+            ribbon.cubicTo(edge + roll, h * .42, edge - .2 * roll, h * .72, edge - 1.35 * roll, h);
+            ribbon.lineTo(0, h);
+            ribbon.closeSubpath();
+            QPainterPath backing;
+            backing.moveTo(0, 0);
+            backing.lineTo(edge - roll, 0);
+            backing.cubicTo(edge + 2 * roll, roll * .65, edge + 1.35 * roll, h * .48, edge - 1.35 * roll, h);
+            backing.lineTo(0, h);
+            backing.closeSubpath();
+            fill = backing.united(ribbon);
+            painter.fillPath(fill, batteryNotice.batteryFill.darker(120));
+            painter.fillPath(ribbon, batteryNotice.batteryFill);
+        } else {
+            painter.fillPath(fill, batteryNotice.batteryFill);
+        }
+
+        const auto percentFont = uiFont(17, QFont::Bold);
+        const QRectF content = area.adjusted(leftMargin, 0, -rightMargin, 0);
+        const auto titleFont = uiFont(15, QFont::Bold);
+        const auto titleArea = content.adjusted(0, 0, -QFontMetrics(percentFont).horizontalAdvance(batteryNotice.body) - 14, 0);
+        const auto headline = QFontMetrics(titleFont).elidedText(batteryNotice.title, Qt::ElideRight, qMax(0, qFloor(titleArea.width())));
+        const auto drawLabels = [&](const QPainterPath &clip, const QColor &ink) {
+            painter.save();
+            painter.setClipPath(clip, Qt::IntersectClip);
+            painter.setFont(titleFont);
+            drawCrispText(painter, titleArea, Qt::AlignLeft, headline, ink);
+            painter.setFont(percentFont);
+            drawCrispText(painter, content, Qt::AlignRight, batteryNotice.body, ink);
+            painter.restore();
+        };
+        drawLabels(outline.subtracted(fill), theme.foreground);
+        drawLabels(fill, QColor(QStringLiteral("#162018")));
+    }
+
 private:
+    QWidget *notificationContent = nullptr;
+    PillNotification batteryNotice;
+    QVariantAnimation batterySweep;
+    qreal sweep = 0;
     static QImage visibleLogo(const QImage &image)
     {
         if (!image.hasAlphaChannel())
@@ -2336,10 +2492,11 @@ void clearLayout(QLayout *layout)
     }
 }
 
-constexpr std::array<const char *, 5> quickNames{"Wi-Fi", "Bluetooth", "Focus", "LanDrop", "Bookmark"};
-constexpr std::array<const char *, 5> quickAssets{"WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop", "Bookmark"};
+constexpr std::array<const char *, 6> quickNames{"Wi-Fi", "Bluetooth", "Focus", "LanDrop", "Bookmark", "Microphone"};
+constexpr std::array<const char *, 6> quickAssets{"WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop", "Bookmark", "Microphone"};
 constexpr int lanDropTile = 3;
 constexpr int bookmarkTile = 4;
+constexpr int microphoneTile = 5;
 enum PanelSection { Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection, NetworkSection };
 constexpr std::array<const char *, 9> sectionNames{
     "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics", "Chrome companion", "Network Meter"};
@@ -2613,6 +2770,75 @@ private:
     bool holdActivated = false;
 };
 
+class CompactNetworkRates : public QWidget {
+public:
+    explicit CompactNetworkRates(const Theme &theme)
+    {
+        setObjectName(QStringLiteral("CompactNetworkRates"));
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        for (auto **slot : {&download, &upload, &disconnected}) {
+            auto *label = textLabel({}, 11, theme.foreground, QFont::DemiBold);
+            *slot = label;
+            label->setAlignment(Qt::AlignCenter);
+            label->setParent(this);
+        }
+        download->setObjectName(QStringLiteral("CompactDownloadRate"));
+        upload->setObjectName(QStringLiteral("CompactUploadRate"));
+        disconnected->setObjectName(QStringLiteral("CompactNetworkDisconnected"));
+        disconnected->setText(QStringLiteral("Disconnected"));
+    }
+
+    int singleRowWidth() const
+    {
+        const auto metrics = download->fontMetrics();
+        const int reserved = qMax(metrics.horizontalAdvance(QStringLiteral("↓ 1000 Mbps")),
+                                  metrics.horizontalAdvance(QStringLiteral("↑ 1000 Mbps")));
+        return 2 * (margin + reserved) + gutter;
+    }
+
+    int rowHeight() const { return download->fontMetrics().height(); }
+
+    void setRates(const QString &down, const QString &up, bool stack)
+    {
+        const bool connected = !down.isEmpty();
+        if (std::exchange(stacked, stack) != stack)
+            placeRates();
+        download->setVisible(connected);
+        upload->setVisible(connected);
+        disconnected->setVisible(!connected);
+        download->setText(connected ? QStringLiteral("↓ %1").arg(down) : QString());
+        upload->setText(connected ? QStringLiteral("↑ %1").arg(up) : QString());
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        placeRates();
+    }
+
+private:
+    void placeRates()
+    {
+        disconnected->setGeometry(rect());
+        if (stacked) {
+            const int inset = qMin(margin, width() / 8);
+            const int lineHeight = height() / 2;
+            download->setGeometry(inset, 0, width() - 2 * inset, lineHeight);
+            upload->setGeometry(inset, lineHeight, width() - 2 * inset, lineHeight);
+        } else {
+            const int slotWidth = qMax(0, (width() - 2 * margin - gutter) / 2);
+            download->setGeometry(margin, 0, slotWidth, height());
+            upload->setGeometry(width() - margin - slotWidth, 0, slotWidth, height());
+        }
+    }
+
+    static constexpr int margin = 22;
+    static constexpr int gutter = 8;
+    bool stacked = false;
+    QLabel *download = nullptr, *upload = nullptr, *disconnected = nullptr;
+};
+
 struct PillWidgets {
     QWidget *compact = nullptr;
     QWidget *incomingCard = nullptr;
@@ -2625,7 +2851,7 @@ struct PillWidgets {
     Meter *miniMeter = nullptr;
     QLabel *miniTitle = nullptr;
     QLabel *miniArtist = nullptr;
-    QLabel *miniNetwork = nullptr;
+    CompactNetworkRates *miniNetwork = nullptr;
     QLabel *miniTransferIcon = nullptr;
     QProgressBar *miniProgress = nullptr;
     QWidget *miniHeader = nullptr;
@@ -3022,6 +3248,12 @@ struct ControlCenter::State {
     Onboarding onboarding;
     QVariantAnimation welcomeDrop;
     HWND sessionWindow = nullptr;
+    quintptr usbSubscription = 0;
+    quint64 usbArrival = 0;
+    struct UsbConnection { quint64 arrival = 0; QString id; };
+    QHash<QString, UsbConnection> connectedUsb;
+    QSet<QString> usbRemovedDuringScan;
+    bool scanningUsbDevices = false;
     bool sessionLocked = false;
     QTimer wakeDelay;
     QTimer wakeDuration;
@@ -3049,8 +3281,13 @@ struct ControlCenter::State {
     QAction *unsignedUpdates = nullptr;
     QAction *checkUpdates = nullptr;
     QPointer<QAction> installUpdate, cancelUpdateDownload;
-    std::array<QWidget *, maxPanelColumns> moduleColumns{};
-    std::array<QVBoxLayout *, maxPanelColumns> moduleLayouts{};
+    struct PanelRow {
+        std::array<QWidget *, maxPanelColumns> columns{};
+        std::array<QVBoxLayout *, maxPanelColumns> layouts{};
+    };
+    std::array<PanelRow, 2> moduleRows{};
+    QGridLayout *moduleGrid = nullptr;
+    QBoxLayout *networkDetails = nullptr;
     int packedPanelColumns = 0;
     int packingCapacity = 0;
     TransferCard *transferCard = nullptr;
@@ -3073,15 +3310,17 @@ struct ControlCenter::State {
     QToolButton *panelReceipt = nullptr;
     QHash<QString, PinTile> tiles;
     QPointer<QWidget> audioMenuAnchor;
+    QPointer<MotionButton> microphonePicker;
+    QPointer<QWidget> microphoneMenuAnchor;
     Weather weather;
     QTimer statusTimer;
     struct PendingNotification {
-        WindowsNotification content;
+        PillNotification content;
         QDeadlineTimer expires;
     };
     WindowsNotifications windowsNotifications;
     QQueue<PendingNotification> notificationQueue;
-    WindowsNotification currentNotification;
+    PillNotification currentNotification;
     QTimer notificationDuration;
     QPointer<QLabel> notificationPermission;
     QPointer<QToolButton> notificationPrivacy;
@@ -3214,6 +3453,8 @@ struct ControlCenter::State {
     };
     QHash<QString, ShareTransfer> shareTransfers;
     SystemStatus lastAlerts;
+    BatteryStatus lastBattery;
+    int batterySessionExtreme = 0;
     bool haveAlertSample = false;
     bool rainAnnounced = false;
     QToolButton *sourceLabel = nullptr;
@@ -3342,12 +3583,7 @@ struct ControlCenter::State {
             updateCompactStatus();
         });
         windowsNotifications.received = [this](WindowsNotification notification) {
-            if (sessionLocked)
-                return;
-            if (notificationQueue.size() == 8)
-                notificationQueue.dequeue();
-            notificationQueue.enqueue({std::move(notification), QDeadlineTimer(30000)});
-            updateCompactStatus();
+            enqueueNotification({std::move(notification), -1, {}});
         };
         windowsNotifications.accessChanged = [this](WindowsNotifications::Access status) {
             if (status != WindowsNotifications::Access::Allowed)
@@ -3441,7 +3677,7 @@ struct ControlCenter::State {
             refreshSettingsPage();
         };
         pluginCatalog.changed = [this] {
-            if (settingsPage != SettingsPage::Overview)
+            if (settingsPage == SettingsPage::Plugins || settingsPage == SettingsPage::PluginDetails)
                 refreshSettingsPage();
         };
         shortcutIdle.setSingleShot(true);
@@ -3584,12 +3820,244 @@ struct ControlCenter::State {
 
     void clearWindowsNotifications()
     {
-        notificationQueue.clear();
-        if (currentNotification.app.isEmpty())
+        notificationQueue.removeIf([](const PendingNotification &item) { return item.content.isWindows(); });
+        if (currentNotification.app.isEmpty() || !currentNotification.isWindows())
             return;
         currentNotification = {};
         notificationDuration.stop();
         updateCompactStatus();
+    }
+
+    bool usbAlertsEnabled() const
+    {
+        return option(QStringLiteral("UsbConnectionAlerts"), true).toBool();
+    }
+
+    void syncUsbAlerts()
+    {
+        if (usbAlertsEnabled() && window->isVisible()) {
+            if (!usbSubscription && QGuiApplication::platformName() == QStringLiteral("windows")) {
+                usbSubscription = watchUsbDevices(window->internalWinId());
+                if (usbSubscription)
+                    scanUsbDevices();
+            }
+            return;
+        }
+        unwatchUsbDevices(std::exchange(usbSubscription, 0));
+        connectedUsb.clear();
+        notificationQueue.removeIf([](const PendingNotification &item) { return !item.content.usbPath.isEmpty(); });
+        if (!currentNotification.usbPath.isEmpty()) {
+            currentNotification = {};
+            notificationDuration.stop();
+            updateCompactStatus();
+        }
+    }
+
+    void handleUsbChange(UsbDeviceChange change)
+    {
+        if (change.path.isEmpty())
+            return;
+        const auto key = change.path.toCaseFolded();
+        if (!change.connected) {
+            if (scanningUsbDevices)
+                usbRemovedDuringScan.insert(key);
+            const auto connection = connectedUsb.take(key);
+            if (!connection.id.isEmpty() && usbAlertsEnabled() && window->isVisible())
+                showUsbAlert(key, connection.id, false);
+            return;
+        }
+        if (!usbAlertsEnabled() || !window->isVisible() || sessionLocked || connectedUsb.contains(key))
+            return;
+        const auto arrival = ++usbArrival;
+        connectedUsb.insert(key, {arrival, {}});
+        QTimer::singleShot(250, window, [this, key, arrival, path = std::move(change.path)] {
+            if (connectedUsb.value(key).arrival != arrival)
+                return;
+            auto *watcher = new QFutureWatcher<UsbDevice>(window);
+            QObject::connect(watcher, &QFutureWatcher<UsbDevice>::finished, window, [this, watcher, key, arrival] {
+                const auto device = watcher->result();
+                watcher->deleteLater();
+                auto connection = connectedUsb.find(key);
+                if (connection == connectedUsb.end() || connection->arrival != arrival)
+                    return;
+                connection->id = device.id;
+                const bool changed = rememberUsbDevices({device});
+                showUsbAlert(key, device.id, true);
+                if (changed)
+                    refreshDevicesPage();
+            });
+            QPromise<UsbDevice> promise;
+            watcher->setFuture(promise.future());
+            QThreadPool::globalInstance()->start([promise = std::move(promise), path]() mutable {
+                promise.start();
+                promise.addResult(describeUsbDevice(path));
+                promise.finish();
+            });
+        });
+    }
+
+    void showUsbAlert(const QString &path, const QString &id, bool connected)
+    {
+        if (sessionLocked)
+            return;
+        notificationQueue.removeIf([&](const PendingNotification &item) { return item.content.usbPath == path; });
+        if (currentNotification.usbPath == path) {
+            currentNotification = {};
+            notificationDuration.stop();
+        }
+        const auto profile = usbProfiles().value(id).toMap();
+        const auto title = connected ? QStringLiteral("Device connected") : QStringLiteral("Device disconnected");
+        enqueueNotification({{title, usbDisplayName(profile), {}, {}, {}},
+            -1, {}, BatteryWave::SoftSwell, path, usbDisplayIcon(profile)});
+    }
+
+    QVariantMap usbProfiles() const
+    {
+        return option(QStringLiteral("UsbDevices"), QVariantMap{}).toMap();
+    }
+
+    static QString usbDisplayName(const QVariantMap &profile)
+    {
+        const auto custom = profile.value(QStringLiteral("customName")).toString();
+        const auto name = profile.value(QStringLiteral("name")).toString();
+        return !custom.isEmpty() ? custom : name.isEmpty() ? QStringLiteral("USB device") : name;
+    }
+
+    static UsbIcon usbDisplayIcon(const QVariantMap &profile)
+    {
+        const auto custom = profile.value(QStringLiteral("customIcon"), -1).toInt();
+        return validUsbIcon(custom >= 0 ? custom : profile.value(QStringLiteral("icon")).toInt());
+    }
+
+    bool rememberUsbDevices(const QVector<UsbDevice> &devices)
+    {
+        auto profiles = usbProfiles();
+        const auto previousProfiles = profiles;
+        for (const auto &device : devices) {
+            auto profile = profiles.value(device.id).toMap();
+            if (device.interfaceId != device.id) {
+                // An early arrival can expose the interface before its persistent instance ID is ready.
+                const auto provisional = profiles.take(device.interfaceId).toMap();
+                for (auto it = provisional.cbegin(); it != provisional.cend(); ++it)
+                    if (!profile.contains(it.key()))
+                        profile.insert(it.key(), it.value());
+            }
+            if (!device.name.isEmpty())
+                profile.insert(QStringLiteral("name"), device.name.left(200));
+            if (device.icon != UsbIcon::Generic || !profile.contains(QStringLiteral("icon")))
+                profile.insert(QStringLiteral("icon"), int(device.icon));
+            profiles.insert(device.id, profile);
+        }
+        if (profiles == previousProfiles)
+            return false;
+        store(QStringLiteral("UsbDevices"), profiles);
+        return true;
+    }
+
+    void changeUsbProfile(const QString &id, const QString &key, const QVariant &value)
+    {
+        auto profiles = usbProfiles();
+        auto profile = profiles.value(id).toMap();
+        profile.insert(key, value);
+        profiles.insert(id, profile);
+        store(QStringLiteral("UsbDevices"), profiles);
+    }
+
+    void refreshDevicesPage()
+    {
+        auto *editing = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+        if (view == View::Settings && settingsPage == SettingsPage::Devices &&
+            (!editing || !editing->isModified()))
+            refreshSettingsPage();
+    }
+
+    void scanUsbDevices()
+    {
+        if (scanningUsbDevices)
+            return;
+        scanningUsbDevices = true;
+        usbRemovedDuringScan.clear();
+        const auto subscription = usbSubscription;
+        auto *watcher = new QFutureWatcher<QVector<UsbDevice>>(window);
+        QObject::connect(watcher, &QFutureWatcher<QVector<UsbDevice>>::finished, window, [this, watcher, subscription] {
+            const auto devices = watcher->result();
+            rememberUsbDevices(devices);
+            if (subscription == usbSubscription && usbAlertsEnabled() && window->isVisible()) {
+                for (const auto &device : devices) {
+                    if (!usbRemovedDuringScan.contains(device.interfaceId) && !connectedUsb.contains(device.interfaceId))
+                        connectedUsb.insert(device.interfaceId, {0, device.id});
+                }
+            }
+            watcher->deleteLater();
+            scanningUsbDevices = false;
+            refreshDevicesPage();
+            if (usbSubscription && subscription != usbSubscription)
+                scanUsbDevices();
+        });
+        QPromise<QVector<UsbDevice>> promise;
+        watcher->setFuture(promise.future());
+        QThreadPool::globalInstance()->start([promise = std::move(promise)]() mutable {
+            promise.start();
+            promise.addResult(presentUsbDevices());
+            promise.finish();
+        });
+    }
+
+    void enqueueNotification(PillNotification notification)
+    {
+        if (sessionLocked)
+            return;
+        if (notification.isBattery()) {
+            notificationQueue.removeIf([](const PendingNotification &item) { return item.content.isBattery(); });
+            if (currentNotification.isBattery()) {
+                currentNotification = {};
+                notificationDuration.stop();
+            }
+        }
+        if (notificationQueue.size() == 8)
+            notificationQueue.dequeue();
+        notificationQueue.enqueue({std::move(notification), QDeadlineTimer(30000)});
+        updateCompactStatus();
+    }
+
+    bool updateBatteryNotice(const BatteryStatus &power)
+    {
+        if (power.percent < 0 || power.source == PowerSource::Unknown)
+            return false;
+        const auto previousPower = std::exchange(lastBattery, power);
+        const bool onAC = power.source == PowerSource::AC;
+        const bool sourceChanged = previousPower.source != PowerSource::Unknown && previousPower.source != power.source;
+        const int extreme = previousPower.source == power.source ? batterySessionExtreme : onAC ? power.percent : 101;
+        batterySessionExtreme = onAC ? qMax(extreme, power.percent) : qMin(extreme, power.percent);
+        const int low = qBound(0, option(QStringLiteral("BatteryLowAlert"), 20).toInt(), 50);
+        const int target = qBound(0, option(QStringLiteral("BatteryChargeAlert"), 100).toInt(), 100);
+        const int critical = qMin(10, low);
+        const bool isCritical = low > 0 && power.percent <= critical;
+        QString title;
+        const QColor fill = onAC ? batteryChargeFill : QColor(isCritical ? QStringLiteral("#FA8383")
+                                                                        : QStringLiteral("#F3B36C"));
+        if (sourceChanged && option(QStringLiteral("ChargerAlerts"), true).toBool()) {
+            title = onAC ? power.charging ? QStringLiteral("Charging") : QStringLiteral("Charger connected")
+                         : QStringLiteral("Charger disconnected");
+        } else if (onAC && target > 0 && extreme < 100 && power.percent == 100) {
+            title = QStringLiteral("Battery fully charged");
+        } else if (onAC && target > 0 && extreme < target && power.percent >= target) {
+            title = QStringLiteral("Charge target reached");
+        } else if (!onAC && isCritical && extreme > critical) {
+            title = QStringLiteral("Battery critical");
+        } else if (!onAC && low > 0 && extreme > low && power.percent <= low) {
+            title = QStringLiteral("Battery low");
+        }
+        if (title.isEmpty())
+            return false;
+        const auto percent = QStringLiteral("%1%").arg(power.percent);
+        enqueueNotification({{QStringLiteral("Battery"), title, percent, {}, {}}, power.percent, fill, batteryWave()});
+        return true;
+    }
+
+    BatteryWave batteryWave() const
+    {
+        return BatteryWave(qBound(0, option(QStringLiteral("BatteryWave"), 0).toInt(), int(batteryWaveNames.size()) - 1));
     }
 
     void syncNotificationSettings()
@@ -3616,6 +4084,12 @@ struct ControlCenter::State {
                 store(QStringLiteral("ShowWindowsNotifications"), enabled);
                 windowsNotifications.setEnabled(enabled, enabled);
                 syncNotificationSettings();
+                return true;
+            }));
+        group->addWidget(settingsToggle(QStringLiteral("USB device alerts"), QStringLiteral("Shows connections and disconnections"), {},
+            QStringLiteral("EnabledSwitch"), usbAlertsEnabled(), [this](bool enabled) {
+                store(QStringLiteral("UsbConnectionAlerts"), enabled);
+                syncUsbAlerts();
                 return true;
             }));
         const auto addVisibility = [this, group](const QString &label, const QString &detail,
@@ -4015,6 +4489,8 @@ struct ControlCenter::State {
             : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection, NetworkSection};
         if (quickActions && pluginInstalled(videoBookmarksPluginId))
             defaults.append(bookmarkTile);
+        if (quickActions)
+            defaults.append(microphoneTile);
         const auto legacy = quickActions ? QStringLiteral("BluetoothFirst") : QStringLiteral("QuickFirst");
         if (option(legacy, false).toBool())
             defaults.swapItemsAt(0, 1);
@@ -4131,10 +4607,7 @@ struct ControlCenter::State {
         pill.miniLyrics->setFixedHeight(lyricsStatusHeight);
         pill.miniLyrics->hide();
         body->addWidget(pill.miniLyrics);
-        pill.miniNetwork = textLabel({}, 11, theme.foreground, QFont::DemiBold);
-        pill.miniNetwork->setObjectName(QStringLiteral("CompactNetworkRates"));
-        pill.miniNetwork->setAlignment(Qt::AlignCenter);
-        pill.miniNetwork->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        pill.miniNetwork = new CompactNetworkRates(theme);
         pill.miniNetwork->hide();
         body->addWidget(pill.miniNetwork);
         pill.miniNotification = new NotificationBanner(theme, target);
@@ -4535,11 +5008,29 @@ struct ControlCenter::State {
                 button->setSound(MotionButton::Sound::Click);
                 updateBookmarkTile();
             }
+            if (i == microphoneTile) {
+                auto *controls = column(button, QMargins(0, 5, 6, 0), 0);
+                microphonePicker = iconButton(QStringLiteral("Choose microphone input"), QStringLiteral("MicInput"), 24);
+                controls->addWidget(microphonePicker, 0, Qt::AlignRight);
+                controls->addStretch();
+                QObject::connect(microphonePicker, &QAbstractButton::clicked, window, [this] {
+                    microphoneMenuAnchor = microphonePicker;
+                    emit window->audioInputsRequested();
+                });
+            }
             QObject::connect(button, &QAbstractButton::clicked, window, [this, i] {
                 if (i == lanDropTile) {
                     toggleReceiving();
                 } else if (i == bookmarkTile) {
                     bookmarkCurrentPage();
+                } else if (i == microphoneTile) {
+                    if (system.microphoneMuted >= 0) {
+                        playToggleSound(system.microphoneMuted != 0);
+                        emit window->microphoneMuteRequested();
+                    } else {
+                        microphoneMenuAnchor = microphonePicker;
+                        emit window->audioInputsRequested();
+                    }
                 } else if (i == 2) {
                     playToggleSound(!focusClock.isValid());
                     toggleFocus(true);
@@ -4583,6 +5074,7 @@ struct ControlCenter::State {
     {
         if (!panel)
             return;
+        auto *networkSection = sections[NetworkSection];
         QList<QWidget *> active;
         for (const int index : layoutOrder(false)) {
             auto *section = sections[index];
@@ -4590,27 +5082,50 @@ struct ControlCenter::State {
                 continue;
             if (!section->isHidden())
                 active.append(section);
-            for (auto *layout : moduleLayouts)
-                layout->removeWidget(section);
+            for (const auto &row : moduleRows)
+                for (auto *layout : row.layouts)
+                    layout->removeWidget(section);
         }
         auto *volumeSection = sections[Volume];
         auto *focusSection = sections[FocusTimer];
         auto *brightnessSection = sections[Brightness];
         const bool pairWithVolume = active.contains(volumeSection) && active.removeOne(focusSection);
+        const auto networkIndex = active.indexOf(networkSection);
+        const bool showNetwork = networkIndex >= 0;
+        const int regularCount = int(active.size()) - int(showNetwork);
         packingCapacity = capacity;
-        packedPanelColumns = qMin(int(active.size()), packingCapacity);
+        packedPanelColumns = qMin(qMax(regularCount, showNetwork ? 2 : 0), capacity);
         moduleArea->setVisible(packedPanelColumns != 0);
+        moduleGrid->removeWidget(networkSection);
+        if (showNetwork) {
+            const int span = qMin(2, packedPanelColumns);
+            moduleGrid->addWidget(networkSection, 1, 0, 1, span);
+            networkSection->show();
+            networkDetails->setDirection(span == 2 ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
+        }
+        const bool beforeNetwork = showNetwork ? networkIndex > 0 : regularCount > 0;
+        const bool afterNetwork = showNetwork && networkIndex < active.size() - 1;
         std::array<int, maxPanelColumns> heights{};
-        for (int column = 0; column < maxPanelColumns; ++column)
-            moduleColumns[column]->setVisible(column < packedPanelColumns);
+        for (int column = 0; column < maxPanelColumns; ++column) {
+            const bool available = column < packedPanelColumns;
+            moduleGrid->setColumnStretch(column, available ? 1 : 0);
+            moduleRows[0].columns[column]->setVisible(available && beforeNetwork);
+            moduleRows[1].columns[column]->setVisible(available && afterNetwork);
+        }
+        int moduleRow = 0;
         const auto addSection = [&](QWidget *section, int column) {
-            moduleLayouts[column]->addWidget(section);
+            moduleRows[moduleRow].layouts[column]->addWidget(section);
             section->show();
             heights[column] += section->sizeHint().expandedTo(section->minimumSize()).height() + panelGutter;
         };
         int volumeColumn = -1;
         int brightnessColumn = -1;
         for (auto *section : active) {
+            if (section == networkSection) {
+                ++moduleRow;
+                heights.fill(0);
+                continue;
+            }
             const int avoid = section == volumeSection ? brightnessColumn
                             : section == brightnessSection ? volumeColumn : -1;
             int column = 0;
@@ -4656,7 +5171,7 @@ struct ControlCenter::State {
             if (!section)
                 continue;
             if (!section->parentWidget())
-                section->setParent(moduleColumns[0]);
+                section->setParent(index == NetworkSection ? moduleArea : moduleRows[0].columns[0]);
             const bool pinned = (index == Volume && tiles.value(QStringLiteral("volume")).shell) ||
                 (index == FocusTimer && tiles.value(QStringLiteral("focus")).shell);
             section->setVisible(sectionVisible(index) &&
@@ -5829,6 +6344,49 @@ struct ControlCenter::State {
         emit window->audioOutputsRequested();
     }
 
+    void showAudioDeviceMenu(const QVector<AudioEndpoint> &devices, bool input)
+    {
+        auto &pending = input ? microphoneMenuAnchor : audioMenuAnchor;
+        auto *anchor = pending.data();
+        pending.clear();
+        if (!anchor || !anchor->isVisible())
+            return;
+        auto *popup = makeSelector(anchor, input ? QStringLiteral("Microphone input") : QStringLiteral("Audio output"));
+        if (!popup)
+            return;
+        auto *list = popup->addList(int(devices.size()), 6);
+        const auto icon = asset(theme, input ? QStringLiteral("Microphone") : QStringLiteral("VolumeIcon"));
+        for (const auto &device : devices) {
+            std::function<void()> select;
+            if (!device.current) {
+                select = [this, id = device.id, input] {
+                    if (input)
+                        emit window->audioInputSelected(id);
+                    else
+                        emit window->audioOutputSelected(id);
+                };
+            }
+            popup->addChoice(list, device.name, std::move(select), device.current, {}, icon);
+        }
+        if (devices.isEmpty())
+            popup->addChoice(list, input ? QStringLiteral("No active microphones") : QStringLiteral("No active audio outputs"));
+        std::function<void()> toggleMute;
+        if (input ? system.microphoneMuted >= 0 : system.volume >= 0) {
+            toggleMute = [this, input] {
+                if (input)
+                    emit window->microphoneMuteRequested();
+                else
+                    emit window->muteRequested();
+            };
+        }
+        const bool muted = input ? system.microphoneMuted == 1 : system.muted;
+        popup->addFooter(muted ? QStringLiteral("Unmute") : QStringLiteral("Mute"),
+                         std::move(toggleMute), QStringLiteral("Sound settings"), [] {
+                             QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:sound")));
+                         });
+        popup->open(320);
+    }
+
     SelectorPopup *makeSelector(QWidget *anchor, const QString &title, const QString &detail = {})
     {
         if (selector) {
@@ -6480,30 +7038,40 @@ struct ControlCenter::State {
     QWidget *makeNetworkPanelCard()
     {
         auto *surface = new Surface(theme.card, 16, theme.cardOutline);
+        surface->setObjectName(QStringLiteral("NetworkMeterCard"));
         auto *card = column(surface, QMargins(13, 10, 13, 10), 7);
         card->addWidget(textLabel(QStringLiteral("Network Meter"), 12, theme.foreground, QFont::Bold));
+        networkDetails = new QBoxLayout(QBoxLayout::TopToBottom);
+        networkDetails->setSpacing(panelGutter);
+        card->addLayout(networkDetails);
+        auto *live = column(nullptr, {}, 7);
+        auto *session = column(nullptr, {}, 7);
+        live->setAlignment(Qt::AlignTop);
+        session->setAlignment(Qt::AlignTop);
+        networkDetails->addLayout(live, 1);
+        networkDetails->addLayout(session, 1);
         auto *description = textLabel(QStringLiteral("Includes local network traffic."), 10, theme.subtle);
         description->setWordWrap(true);
-        card->addWidget(description);
+        live->addWidget(description);
         networkAdapterLabel = textLabel({}, 11, theme.subtle);
         networkAdapterLabel->setWordWrap(true);
-        card->addWidget(networkAdapterLabel);
+        live->addWidget(networkAdapterLabel);
         networkRatesLabel = textLabel({}, 14, theme.foreground, QFont::DemiBold);
         networkRatesLabel->setWordWrap(true);
-        card->addWidget(networkRatesLabel);
-        const auto addStat = [this, card](const QString &title, QPointer<QLabel> &value) {
+        live->addWidget(networkRatesLabel);
+        panelNetworkAdapter = networkAdapterButton(live);
+        const auto addStat = [this, session](const QString &title, QPointer<QLabel> &value) {
             auto *stat = row(nullptr, 8);
             stat->addWidget(textLabel(title, 12, theme.foreground), 1);
             value = textLabel({}, 12, theme.subtle);
             stat->addWidget(value);
-            card->addLayout(stat);
+            session->addLayout(stat);
         };
         addStat(QStringLiteral("Downloaded"), networkDownloaded);
         addStat(QStringLiteral("Uploaded"), networkUploaded);
         addStat(QStringLiteral("Session duration"), networkDuration);
-        panelNetworkAdapter = networkAdapterButton(card);
         auto *reset = actionButton(QStringLiteral("Reset session"));
-        card->addWidget(reset, 0, Qt::AlignLeft);
+        session->addWidget(reset, 0, Qt::AlignLeft);
         QObject::connect(reset, &QToolButton::clicked, window, [this] {
             networkMeter.reset();
             refreshNetworkMeter();
@@ -6512,13 +7080,13 @@ struct ControlCenter::State {
         return surface;
     }
 
-    QString networkRates(bool stacked = false) const
+    QString networkRates() const
     {
         if (networkMeter.measuredAdapter().isEmpty())
             return QStringLiteral("Disconnected");
         const auto &traffic = networkMeter.session();
-        return QStringLiteral("↓ %1%2↑ %3").arg(NetworkMeter::rate(traffic.downloadRate),
-            stacked ? QStringLiteral("\n") : QStringLiteral("   "), NetworkMeter::rate(traffic.uploadRate));
+        return QStringLiteral("↓ %1   ↑ %2").arg(NetworkMeter::rate(traffic.downloadRate),
+                                               NetworkMeter::rate(traffic.uploadRate));
     }
 
     void refreshNetworkLabels()
@@ -6618,13 +7186,18 @@ struct ControlCenter::State {
         agentRows = column(entries, {}, 8);
         agents->addWidget(entries);
         refreshAgentCard();
-        auto *columns = row(moduleArea, panelGutter);
-        for (int index = 0; index < maxPanelColumns; ++index) {
-            auto *moduleColumn = new QWidget(moduleArea);
-            moduleColumns[index] = moduleColumn;
-            moduleLayouts[index] = column(moduleColumn, {}, panelGutter);
-            moduleLayouts[index]->setAlignment(Qt::AlignTop);
-            columns->addWidget(moduleColumn, 1);
+        moduleGrid = new QGridLayout(moduleArea);
+        moduleGrid->setContentsMargins(0, 0, 0, 0);
+        moduleGrid->setSpacing(panelGutter);
+        for (int row = 0; row < int(moduleRows.size()); ++row) {
+            auto &modules = moduleRows[row];
+            for (int index = 0; index < maxPanelColumns; ++index) {
+                auto *moduleColumn = new QWidget(moduleArea);
+                modules.columns[index] = moduleColumn;
+                modules.layouts[index] = column(moduleColumn, {}, panelGutter);
+                modules.layouts[index]->setAlignment(Qt::AlignTop);
+                moduleGrid->addWidget(moduleColumn, row * 2, index);
+            }
         }
         sections[Music] = makeMusic();
         sections[QuickActions] = makeQuick();
@@ -7218,7 +7791,7 @@ struct ControlCenter::State {
         }
     }
 
-    void addFullSettingsCards(QVBoxLayout &cards)
+    void addLayoutSettings(QVBoxLayout &cards)
     {
         auto *quickGroup = settingsGroup(&cards, QStringLiteral("Quick actions"),
             QStringLiteral("Click to show or hide. Drag to move."));
@@ -7229,15 +7802,12 @@ struct ControlCenter::State {
         panelGroup->addWidget(panelColumnChoice(false));
         panelGroup->addWidget(panelColumnChoice(true));
         panelGroup->addWidget(layoutEditor(false));
+    }
 
-        addWindowSettings(settingsGroup(&cards, QStringLiteral("Window and sound"), {}));
-        addPillShortcutSettings(settingsGroup(&cards, QStringLiteral("Pill shortcut"), {}));
-        addWindowsNotificationSettings(cards);
-        if (pluginEnabled(networkMeterPluginId))
-            buildNetworkSettings(&cards);
-
+    void addUpdateSettings(QVBoxLayout &cards)
+    {
         if (checkUpdates) {
-            auto *group = settingsGroup(&cards, QStringLiteral("Updates"), {});
+            auto *group = settingsGroup(&cards, QStringLiteral("Update preferences"), {});
             updatePreferences = group->parentWidget();
             const auto addToggle = [this, group](QAction *action, const QString &detail) {
                 auto *line = settingsToggle(action->text(), detail, {}, QStringLiteral("EnabledSwitch"),
@@ -7275,7 +7845,10 @@ struct ControlCenter::State {
             addAction(cancelUpdateDownload, QStringLiteral("Cancel download"), false);
             actions->addStretch();
         }
+    }
 
+    void addDisplaySettings(QVBoxLayout &cards)
+    {
         auto *pillGroup = settingsGroup(&cards, QStringLiteral("Pill displays"),
                                         QStringLiteral("Show the pill on one or more displays."));
         const auto selectedPillDisplays = pillDisplays();
@@ -7309,11 +7882,218 @@ struct ControlCenter::State {
             monitorGroup->addWidget(setting);
             displayDescriptions.insert(monitor.id, setting->findChild<QLabel *>(QStringLiteral("SettingDescription")));
         }
+    }
+
+    void addSettingsOverview(QVBoxLayout &cards)
+    {
+        addLayoutSettings(cards);
+        addWindowSettings(settingsGroup(&cards, QStringLiteral("Window and sound"), {}));
+        addPillShortcutSettings(settingsGroup(&cards, QStringLiteral("Pill shortcut"), {}));
+
+        auto *more = settingsGroup(&cards, QStringLiteral("More settings"), {});
+        auto *entries = column(nullptr, {}, 3);
+        more->addLayout(entries);
+        for (const auto &destination : settingsDestinations) {
+            if (destination.page == SettingsPage::Updates && !checkUpdates)
+                continue;
+            const auto title = QString::fromLatin1(destination.title);
+            auto *entry = new SelectorRow(theme, title, false, {}, asset(theme, QString::fromLatin1(destination.icon)));
+            entry->setAccessibleName(QStringLiteral("Open %1").arg(title.toLower()));
+            auto *arrow = textLabel(QStringLiteral("›"), 21, theme.subtle);
+            arrow->setAttribute(Qt::WA_TransparentForMouseEvents);
+            auto *line = row(entry);
+            line->setContentsMargins(0, 0, 12, 0);
+            line->addStretch();
+            line->addWidget(arrow);
+            entries->addWidget(entry);
+            QObject::connect(entry, &QAbstractButton::clicked, window,
+                             [this, page = destination.page] { openSettingsPage(page, 0); });
+        }
 
         auto *plugins = settingsGroup(&cards, QStringLiteral("Plugins"), QStringLiteral("Browse and manage add-ons"));
         auto *openPlugins = actionButton(QStringLiteral("Open plugins"));
+        openPlugins->setAccessibleName(openPlugins->text());
         plugins->addWidget(openPlugins, 0, Qt::AlignLeft);
         QObject::connect(openPlugins, &QToolButton::clicked, window, [this] { showPlugins(); });
+    }
+
+    void addCategorySettings(QVBoxLayout &cards)
+    {
+        switch (settingsPage) {
+        case SettingsPage::Displays:
+            addDisplaySettings(cards);
+            break;
+        case SettingsPage::Alerts:
+            addWindowsNotificationSettings(cards);
+            addBatterySettings(cards);
+            break;
+        case SettingsPage::Devices:
+            addDeviceSettings(cards);
+            break;
+        case SettingsPage::Updates:
+            addUpdateSettings(cards);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void addDeviceSettings(QVBoxLayout &cards)
+    {
+        const auto profiles = usbProfiles();
+        if (profiles.isEmpty()) {
+            settingsGroup(&cards, QStringLiteral("USB devices"), scanningUsbDevices
+                ? QStringLiteral("Looking for connected devices…") : QStringLiteral("Connect a USB device to customize its alert."), true);
+            return;
+        }
+        auto ids = profiles.keys();
+        std::stable_sort(ids.begin(), ids.end(), [&](const QString &left, const QString &right) {
+            return QString::localeAwareCompare(usbDisplayName(profiles.value(left).toMap()),
+                                               usbDisplayName(profiles.value(right).toMap())) < 0;
+        });
+        const auto nameForIcon = [](int value) {
+            return value < 0 ? QStringLiteral("Automatic") : QString::fromLatin1(usbIconNames[int(validUsbIcon(value))]);
+        };
+        for (const auto &id : ids) {
+            const auto profile = profiles.value(id).toMap();
+            const auto detectedName = usbDisplayName({{QStringLiteral("name"), profile.value(QStringLiteral("name"))}});
+            auto *group = settingsGroup(&cards, detectedName, {}, true);
+            auto *field = settingsField(profile.value(QStringLiteral("customName")).toString(), QStringLiteral("Use device name"));
+            field->setFixedHeight(32);
+            field->setMaxLength(80);
+            field->setAccessibleName(QStringLiteral("Device name"));
+            field->setAccessibleDescription(detectedName);
+            const auto nameKey = QStringLiteral("customName");
+            auto *fields = new QGridLayout;
+            fields->setContentsMargins(0, 0, 0, 0);
+            fields->setHorizontalSpacing(14);
+            fields->setVerticalSpacing(10);
+            fields->setColumnStretch(1, 1);
+            group->addLayout(fields);
+            fields->addWidget(textLabel(QStringLiteral("Alert name"), 12, theme.foreground), 0, 0);
+            fields->addWidget(field, 0, 1);
+            QObject::connect(field, &QLineEdit::editingFinished, window, [this, field, id, nameKey] {
+                if (!field->isModified())
+                    return;
+                const auto value = field->text().trimmed();
+                changeUsbProfile(id, nameKey, value);
+                field->setText(value);
+                field->setModified(false);
+            });
+
+            fields->addWidget(textLabel(QStringLiteral("Alert icon"), 12, theme.foreground), 1, 0);
+            const auto iconKey = QStringLiteral("customIcon");
+            const int selected = profile.value(iconKey, -1).toInt();
+            auto *choice = actionButton(nameForIcon(selected));
+            choice->setAccessibleName(QStringLiteral("Alert icon"));
+            choice->setAccessibleDescription(choice->text());
+            choice->setIcon(QIcon(usbIconAsset(theme, usbDisplayIcon(profile))));
+            choice->setIconSize(QSize(18, 18));
+            choice->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            const int labelWidth = choice->fontMetrics().horizontalAdvance(QStringLiteral("Headphones"));
+            choice->setFixedSize(labelWidth + 46, 32);
+            fields->addWidget(choice, 1, 1, Qt::AlignLeft);
+            QObject::connect(choice, &QToolButton::clicked, window, [this, choice, id, iconKey, nameForIcon] {
+                auto *popup = makeSelector(choice, QStringLiteral("Alert icon"));
+                if (!popup)
+                    return;
+                const auto profile = usbProfiles().value(id).toMap();
+                const int selected = profile.value(iconKey, -1).toInt();
+                auto *choices = popup->addList(int(usbIconNames.size()) + 1, int(usbIconNames.size()) + 1);
+                for (int index = -1; index < int(usbIconNames.size()); ++index) {
+                    const auto label = nameForIcon(index);
+                    const auto kind = validUsbIcon(index >= 0 ? index : profile.value(QStringLiteral("icon")).toInt());
+                    const auto artwork = usbIconAsset(theme, kind);
+                    popup->addChoice(choices, label, [this, choice, id, index, iconKey, label, artwork] {
+                        changeUsbProfile(id, iconKey, index);
+                        choice->setText(label);
+                        choice->setIcon(QIcon(artwork));
+                        choice->setAccessibleDescription(label);
+                    }, index == selected, {}, artwork);
+                }
+                popup->open(225, Qt::AlignRight);
+            });
+        }
+    }
+
+    void addBatterySettings(QVBoxLayout &cards)
+    {
+        auto *group = settingsGroup(&cards, QStringLiteral("Battery alerts"), {});
+        const auto chargerKey = QStringLiteral("ChargerAlerts");
+        group->addWidget(settingsToggle(QStringLiteral("Charger connected or disconnected"), {}, {},
+            QStringLiteral("EnabledSwitch"), option(chargerKey, true).toBool(), [this, chargerKey](bool enabled) {
+                store(chargerKey, enabled);
+                return true;
+            }));
+        const auto levelText = [](int level) { return level ? QStringLiteral("%1%").arg(level) : QStringLiteral("Off"); };
+        const auto addThreshold = [&](const QString &label, const QString &key, int fallback, int first, int last) {
+            auto *line = row(nullptr, 10);
+            line->addWidget(textLabel(label, 12, theme.foreground, QFont::DemiBold), 1);
+            auto *button = actionButton(levelText(option(key, fallback).toInt()));
+            button->setAccessibleName(label);
+            button->setAccessibleDescription(button->text());
+            line->addWidget(button);
+            group->addLayout(line);
+            QObject::connect(button, &QToolButton::clicked, window, [this, button, label, key, fallback, first, last, levelText] {
+                auto *popup = makeSelector(button, label);
+                if (!popup)
+                    return;
+                auto *list = popup->addList((last - first) / 5 + 2, 6);
+                const int selected = option(key, fallback).toInt();
+                const auto add = [&](int value) {
+                    popup->addChoice(list, levelText(value), [this, button, key, value, levelText] {
+                        store(key, value);
+                        button->setText(levelText(value));
+                        button->setAccessibleDescription(levelText(value));
+                    }, value == selected);
+                };
+                add(0);
+                for (int value = first; value <= last; value += 5)
+                    add(value);
+                popup->open(250);
+            });
+        };
+        addThreshold(QStringLiteral("Low battery alert"), QStringLiteral("BatteryLowAlert"), 20, 5, 50);
+        addThreshold(QStringLiteral("Charge level alert"), QStringLiteral("BatteryChargeAlert"), 100, 50, 100);
+
+        auto *styleLine = row(nullptr, 10);
+        const auto styleTitle = QStringLiteral("Charger wave");
+        styleLine->addWidget(textLabel(styleTitle, 12, theme.foreground, QFont::DemiBold), 1);
+        const auto waveName = [](BatteryWave wave) { return QString::fromLatin1(batteryWaveNames[int(wave)]); };
+        auto *style = actionButton(waveName(batteryWave()));
+        style->setAccessibleName(styleTitle);
+        style->setAccessibleDescription(style->text());
+        styleLine->addWidget(style);
+        group->addLayout(styleLine);
+
+        auto *surface = new Surface(theme.shell, 28);
+        auto *preview = new NotificationBanner(theme, surface);
+        preview->setObjectName(QStringLiteral("BatteryWavePreview"));
+        preview->setFixedHeight(56);
+        column(surface)->addWidget(preview);
+        group->addWidget(surface);
+        preview->previewBatteryWave(batteryWave(), false);
+        auto *replay = actionButton(QStringLiteral("Preview wave"));
+        group->addWidget(replay, 0, Qt::AlignLeft);
+        QObject::connect(replay, &QToolButton::clicked, window,
+                         [this, preview] { preview->previewBatteryWave(batteryWave(), true); });
+        QObject::connect(style, &QToolButton::clicked, window, [this, style, preview, styleTitle, waveName] {
+            auto *popup = makeSelector(style, styleTitle);
+            if (!popup)
+                return;
+            auto *choices = popup->addList(int(batteryWaveNames.size()), int(batteryWaveNames.size()));
+            for (int index = 0; index < int(batteryWaveNames.size()); ++index) {
+                const auto wave = BatteryWave(index);
+                const auto label = waveName(wave);
+                popup->addChoice(choices, label, [this, style, preview, wave, label] {
+                    store(QStringLiteral("BatteryWave"), int(wave));
+                    style->setText(label);
+                    style->setAccessibleDescription(label);
+                    preview->previewBatteryWave(wave, true);
+                }, wave == batteryWave());
+            }
+            popup->open(240, Qt::AlignRight);
+        });
     }
 
     void addChromeSettings(QVBoxLayout *cards)
@@ -7660,7 +8440,7 @@ struct ControlCenter::State {
 
     void buildVideoBookmarks(QVBoxLayout *layout)
     {
-        auto *heading = pluginPageHeading(QStringLiteral("Bookmarks"));
+        auto *heading = settingsPageHeading(QStringLiteral("Bookmarks"));
         heading->setObjectName(QStringLiteral("BookmarkHeading"));
         layout->addWidget(heading);
         bookmarkFeedback = textLabel({}, 12, theme.subtle);
@@ -7907,6 +8687,8 @@ struct ControlCenter::State {
     void openSettingsPage(SettingsPage page, int scroll)
     {
         const auto previousShell = paintedShell();
+        if (settingsPage == SettingsPage::Overview && page != SettingsPage::Overview)
+            overviewScroll = preferences->verticalScrollBar()->value();
         if (selector)
             selector->close();
         reveal.stop();
@@ -7914,11 +8696,23 @@ struct ControlCenter::State {
         clearRevealMasks();
         setPageVisibility(View::Settings);
         settingsPage = page;
+        if (page == SettingsPage::Devices)
+            scanUsbDevices();
         settingsRefreshPending = false;
         buildSettings();
         place();
         preferences->verticalScrollBar()->setValue(scroll);
         showLiveView(View::Settings, previousShell, 0.0);
+    }
+
+    void returnToParentSettingsPage()
+    {
+        if (settingsPage == SettingsPage::VideoBookmarks)
+            openSettingsPage(SettingsPage::PluginDetails, 0);
+        else if (settingsPage == SettingsPage::PluginDetails)
+            openSettingsPage(SettingsPage::Plugins, catalogScroll);
+        else
+            openSettingsPage(SettingsPage::Overview, overviewScroll);
     }
 
     static bool transferFinished(const QString &status)
@@ -8164,7 +8958,6 @@ struct ControlCenter::State {
 
     void showPlugins()
     {
-        overviewScroll = preferences->verticalScrollBar()->value();
         catalogScroll = 0;
         openSettingsPage(SettingsPage::Plugins, 0);
         if (pluginCatalog.entries().isEmpty())
@@ -8210,7 +9003,7 @@ struct ControlCenter::State {
         return bundledPluginListing(id);
     }
 
-    QWidget *pluginPageHeading(const QString &title)
+    QWidget *settingsPageHeading(const QString &title)
     {
         auto *header = new QWidget;
         auto *layout = row(header, 12);
@@ -8218,19 +9011,16 @@ struct ControlCenter::State {
         auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 32, theme.quick, {}, true);
         layout->addWidget(back);
         layout->addWidget(textLabel(title, 20, theme.foreground, QFont::Bold), 1);
-        QObject::connect(back, &QAbstractButton::clicked, window, [this] {
-            if (settingsPage == SettingsPage::VideoBookmarks)
-                openSettingsPage(SettingsPage::PluginDetails, 0);
-            else if (settingsPage == SettingsPage::PluginDetails)
-                openSettingsPage(SettingsPage::Plugins, catalogScroll);
-            else
-                openSettingsPage(SettingsPage::Overview, overviewScroll);
-        });
+        QObject::connect(back, &QAbstractButton::clicked, window, [this] { returnToParentSettingsPage(); });
         if (settingsPage == SettingsPage::Plugins) {
             auto *refresh = actionButton(QStringLiteral("Refresh"));
             refresh->setEnabled(!pluginCatalog.loading());
             layout->addWidget(refresh);
             QObject::connect(refresh, &QToolButton::clicked, window, [this] { pluginCatalog.refresh(); });
+        } else if (settingsPage == SettingsPage::Devices) {
+            auto *refresh = actionButton(QStringLiteral("Refresh"));
+            layout->addWidget(refresh);
+            QObject::connect(refresh, &QToolButton::clicked, window, [this] { scanUsbDevices(); });
         }
         return header;
     }
@@ -8344,7 +9134,7 @@ struct ControlCenter::State {
 
     void buildPlugins(QVBoxLayout *layout)
     {
-        layout->addWidget(pluginPageHeading(QStringLiteral("Plugins")));
+        layout->addWidget(settingsPageHeading(QStringLiteral("Plugins")));
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
@@ -8634,7 +9424,7 @@ struct ControlCenter::State {
     void buildPluginDetails(QVBoxLayout *layout)
     {
         const auto entry = pluginEntry(selectedPlugin);
-        layout->addWidget(pluginPageHeading(entry.name));
+        layout->addWidget(settingsPageHeading(entry.name));
         auto *details = new QWidget;
         const int count = settingsPageColumns();
         const bool sideBySide = count == 2;
@@ -8931,10 +9721,11 @@ struct ControlCenter::State {
         if (settingsPage == SettingsPage::Plugins ||
             (settingsPage == SettingsPage::PluginDetails && hasPluginSideContent()))
             return qMin(2, availableSettingsColumns());
-        if (settingsPage == SettingsPage::PluginDetails)
+        if (settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks ||
+            settingsPage == SettingsPage::Updates || settingsPage == SettingsPage::Devices)
             return 1;
-        if (settingsPage == SettingsPage::VideoBookmarks)
-            return 1;
+        if (settingsPage != SettingsPage::Overview)
+            return qMin(2, settingsColumns());
         return settingsColumns();
     }
 
@@ -8994,13 +9785,20 @@ struct ControlCenter::State {
             buildPluginDetails(layout);
         } else if (settingsPage == SettingsPage::VideoBookmarks) {
             buildVideoBookmarks(layout);
-        } else {
+        } else if (settingsPage == SettingsPage::Overview) {
             layout->addWidget(heading(true));
             buildUpdateCard(layout, settingsUpdate);
-            addFullSettingsCards(cards);
+            addSettingsOverview(cards);
+        } else {
+            const auto category = std::find_if(settingsDestinations.cbegin(), settingsDestinations.cend(),
+                [this](const auto &destination) { return destination.page == settingsPage; });
+            if (category != settingsDestinations.cend())
+                layout->addWidget(settingsPageHeading(QString::fromLatin1(category->title)));
+            buildUpdateCard(layout, settingsUpdate);
+            addCategorySettings(cards);
         }
         settingsVisualColumns = settingsPageColumns();
-        if (preview || settingsPage == SettingsPage::Overview)
+        if (cards.count() > 0)
             layout->addWidget(settingsCardGrid(cards, settingsVisualColumns));
         preferences->setWidget(content);
         content->setAutoFillBackground(false);
@@ -9033,8 +9831,12 @@ struct ControlCenter::State {
                                           theme.inverse, theme.inverseInk, 16);
             done->setCaption(QStringLiteral("Done"));
             bottom->addWidget(done);
-            QObject::connect(done, &QAbstractButton::clicked, window,
-                             [this, preview] { changeView(preview ? View::Compact : View::Panel); });
+            QObject::connect(done, &QAbstractButton::clicked, window, [this, preview] {
+                if (!preview && settingsPage != SettingsPage::Overview)
+                    returnToParentSettingsPage();
+                else
+                    changeView(preview ? View::Compact : View::Panel);
+            });
             settingsFooter->hide();
         }
     }
@@ -9375,10 +10177,14 @@ struct ControlCenter::State {
             if (!notificationQueue.isEmpty()) {
                 currentNotification = notificationQueue.dequeue().content;
                 ++notificationRevision;
-                static const QResource chime(QStringLiteral(":/assets/notification-chime.wav"));
-                playUiSound(chime);
-                notificationDuration.start(qBound(4200, 3200 + 14 *
-                    int(currentNotification.title.size() + currentNotification.body.size()), 8500));
+                if (!currentNotification.isWindows()) {
+                    notificationDuration.start(4200);
+                } else {
+                    static const QResource chime(QStringLiteral(":/assets/notification-chime.wav"));
+                    playUiSound(chime);
+                    notificationDuration.start(qBound(4200, 3200 + 14 *
+                        int(currentNotification.title.size() + currentNotification.body.size()), 8500));
+                }
             }
         }
         const bool showNotification = canShowNotification && !currentNotification.app.isEmpty();
@@ -9499,16 +10305,17 @@ struct ControlCenter::State {
         }
         const bool showNetwork = networkMeter.isEnabled() && !sessionLocked && !hasIncoming &&
             !showNotification && !welcome && !wakeGreeting && !alert && !transfer && !showMusic && !showAgent && !focus;
-        QString rates;
+        QString downloadRate, uploadRate;
         bool stackRates = false;
         if (showNetwork) {
-            size = networkPill.boundedTo(QSize(notificationWidth, networkPill.height()));
-            rates = networkRates();
-            const auto metrics = primaryPill.miniNetwork->fontMetrics();
-            stackRates = !networkMeter.measuredAdapter().isEmpty() && metrics.horizontalAdvance(rates) > size.width() - 24;
-            if (stackRates) {
-                rates = networkRates(true);
-                size.rheight() += metrics.height() + 1;
+            const int singleRowWidth = primaryPill.miniNetwork->singleRowWidth();
+            size = QSize(qMin(notificationWidth, qMax(networkPill.width(), singleRowWidth)), networkPill.height());
+            if (!networkMeter.measuredAdapter().isEmpty()) {
+                downloadRate = NetworkMeter::rate(networkMeter.session().downloadRate);
+                uploadRate = NetworkMeter::rate(networkMeter.session().uploadRate);
+                stackRates = size.width() < singleRowWidth;
+                if (stackRates)
+                    size.rheight() += primaryPill.miniNetwork->rowHeight() + 1;
             }
         }
         const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
@@ -9522,18 +10329,16 @@ struct ControlCenter::State {
                     currentNotification.appId.isEmpty() ? QString() : QStringLiteral("Open sending app"))
                 : compactAgent ? QStringLiteral("Open %1").arg(compactAgent->client)
                 : welcome ? QStringLiteral("Welcome to WinLook. Open quick setup")
-                : showNetwork ? QStringLiteral("%1. Open control center").arg(networkMeter.measuredAdapter().isEmpty()
-                    ? QStringLiteral("Network disconnected") : QStringLiteral("Download %1, Upload %2").arg(
-                          NetworkMeter::rate(networkMeter.session().downloadRate), NetworkMeter::rate(networkMeter.session().uploadRate)))
+                : showNetwork ? QStringLiteral("%1. Open control center").arg(downloadRate.isEmpty()
+                    ? QStringLiteral("Network disconnected") : QStringLiteral("Download %1, Upload %2").arg(downloadRate, uploadRate))
                 : QStringLiteral("Open control center"));
             pill.compact->setAccessibleDescription(holdPrompt.isEmpty() ? QString{}
                 : QStringLiteral("Tap to expand. %1.").arg(holdPrompt));
             pill.miniHeader->setVisible(!showNotification && !showNetwork);
             pill.miniNetwork->setVisible(showNetwork);
             if (showNetwork) {
-                pill.miniNetwork->setWordWrap(stackRates);
                 pill.miniNetwork->setFixedHeight(size.height());
-                pill.miniNetwork->setText(rates);
+                pill.miniNetwork->setRates(downloadRate, uploadRate, stackRates);
                 pill.miniNetwork->setToolTip(networkMeter.measuredAdapter());
             }
             pill.miniNotification->setVisible(showNotification);
@@ -9829,6 +10634,19 @@ struct ControlCenter::State {
             connections[i]->setIconAsset(asset(active ? paletteFor(!theme.dark) : theme,
                                                QString::fromLatin1(quickAssets[i])));
         }
+        auto *mic = connections[microphoneTile];
+        const bool live = system.microphoneMuted == 0;
+        const auto micTheme = live ? paletteFor(!theme.dark) : theme;
+        mic->setSelected(live);
+        mic->setIconAsset(asset(micTheme, system.microphoneMuted == 1 ? QStringLiteral("MicrophoneMuted")
+                                                                    : QStringLiteral("Microphone")));
+        mic->setSubcaption(live ? QStringLiteral("On") : system.microphoneMuted == 1
+            ? QStringLiteral("Muted") : QStringLiteral("Unavailable"));
+        mic->setAccessibleName(live ? QStringLiteral("Mute microphone") : system.microphoneMuted == 1
+            ? QStringLiteral("Unmute microphone") : QStringLiteral("Microphone unavailable"));
+        mic->setToolTip(live ? QStringLiteral("Mute microphone") : system.microphoneMuted == 1
+            ? QStringLiteral("Unmute microphone") : QStringLiteral("Choose microphone input"));
+        microphonePicker->setIconAsset(asset(micTheme, QStringLiteral("MicInput")));
         updateLanDropTile();
     }
 
@@ -9861,10 +10679,11 @@ struct ControlCenter::State {
         const auto output = system.outputName.isEmpty() ? QStringLiteral("Audio output") : system.outputName;
         outputButton->setText(outputButton->fontMetrics().elidedText(output, Qt::ElideRight, 235));
         outputButton->setToolTip(output);
-        batteryGroup->setVisible(system.battery >= 0);
-        if (system.battery >= 0) {
-            battery->setText(QStringLiteral("%1%").arg(system.battery));
-            batteryGroup->setToolTip(system.charging ? QStringLiteral("Plugged in") : QStringLiteral("On battery"));
+        batteryGroup->setVisible(system.battery.percent >= 0);
+        if (system.battery.percent >= 0) {
+            battery->setText(QStringLiteral("%1%").arg(system.battery.percent));
+            batteryGroup->setToolTip(system.battery.source == PowerSource::AC
+                ? QStringLiteral("Plugged in") : system.battery.source == PowerSource::Battery ? QStringLiteral("On battery") : QString());
         }
         updateQuick();
     }
@@ -9928,6 +10747,8 @@ struct ControlCenter::State {
         timeline = nullptr;
         elapsed = total = nullptr;
         moduleArea = nullptr;
+        moduleGrid = nullptr;
+        networkDetails = nullptr;
         packedPanelColumns = packingCapacity = 0;
         transferCard = nullptr;
         panelUpdate = {};
@@ -10539,6 +11360,7 @@ ControlCenter::~ControlCenter()
     }
     if (state->sessionWindow)
         WTSUnRegisterSessionNotification(state->sessionWindow);
+    unwatchUsbDevices(state->usbSubscription);
     if (state->selector)
         state->selector->close();
 }
@@ -10547,7 +11369,11 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
 {
     if (eventType == QByteArrayLiteral("windows_generic_MSG")) {
         const auto &event = *static_cast<const MSG *>(message);
+        if (state && event.message == WM_DEVICECHANGE)
+            state->handleUsbChange(usbDeviceChange(event.wParam, event.lParam));
         if (state && event.message == WM_POWERBROADCAST) {
+            if (event.wParam == PBT_APMPOWERSTATUSCHANGE || event.wParam == PBT_APMRESUMEAUTOMATIC)
+                emit powerStatusChanged();
             if (event.wParam == PBT_APMSUSPEND)
                 state->pauseNetworkMeter(true);
             else if (event.wParam == PBT_APMRESUMEAUTOMATIC || event.wParam == PBT_APMRESUMESUSPEND)
@@ -10560,6 +11386,8 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
         }
         if (event.message == WM_WTSSESSION_CHANGE && event.wParam == WTS_SESSION_UNLOCK) {
             state->sessionLocked = false;
+            if (state->usbSubscription)
+                state->scanUsbDevices();
             state->syncAudioMeter();
             if (state->windowsNotificationsEnabled())
                 state->windowsNotifications.setEnabled(true);
@@ -10713,38 +11541,19 @@ void ControlCenter::setSystemStatus(const SystemStatus &status)
     state->system.volume = status.volume;
     state->system.muted = status.muted;
     state->system.outputName = status.outputName;
+    state->system.microphoneMuted = status.microphoneMuted;
     state->system.battery = status.battery;
-    state->system.charging = status.charging;
     state->updateSystem();
 }
 
-void ControlCenter::showAudioOutputs(const QVector<AudioOutput> &outputs)
+void ControlCenter::showAudioOutputs(const QVector<AudioEndpoint> &outputs)
 {
-    auto *anchor = state->audioMenuAnchor.data();
-    state->audioMenuAnchor.clear();
-    if (!anchor || !anchor->isVisible())
-        return;
-    auto *popup = state->makeSelector(anchor, QStringLiteral("Audio output"));
-    if (!popup)
-        return;
-    auto *list = popup->addList(int(outputs.size()), 6);
-    const auto icon = asset(state->theme, QStringLiteral("VolumeIcon"));
-    for (const auto &output : outputs) {
-        std::function<void()> select;
-        if (!output.current)
-            select = [this, id = output.id] { emit audioOutputSelected(id); };
-        popup->addChoice(list, output.name, std::move(select), output.current, {}, icon);
-    }
-    if (outputs.isEmpty())
-        popup->addChoice(list, QStringLiteral("No active audio outputs"));
-    std::function<void()> toggleMute;
-    if (state->system.volume >= 0)
-        toggleMute = [this] { emit muteRequested(); };
-    popup->addFooter(state->system.muted ? QStringLiteral("Unmute") : QStringLiteral("Mute"),
-                     std::move(toggleMute), QStringLiteral("Sound settings"), [] {
-                         QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:sound")));
-                     });
-    popup->open(320);
+    state->showAudioDeviceMenu(outputs, false);
+}
+
+void ControlCenter::showAudioInputs(const QVector<AudioEndpoint> &inputs)
+{
+    state->showAudioDeviceMenu(inputs, true);
 }
 
 void ControlCenter::showStartupGreeting()
@@ -10915,14 +11724,13 @@ void ControlCenter::updateAlerts(const SystemStatus &sample)
         [&](const QString &id) { return !state->lastAlerts.headphones.contains(id); });
     const bool switchedHeadphones = sample.outputId != state->lastAlerts.outputId
         && sample.headphones.contains(sample.outputId);
-    const bool lowBattery = sample.battery >= 0 && sample.battery <= 20 && !sample.charging;
     const auto &previous = state->lastAlerts;
-    if (lowBattery && (previous.battery < 0 || previous.battery > 20 || previous.charging))
-        showStatus(QStringLiteral("Battery low · %1%").arg(sample.battery));
-    else if (state->haveAlertSample && sample.microphoneMuted == 1 && previous.microphoneMuted == 0)
-        showStatus(QStringLiteral("Mic muted"));
-    else if (state->haveAlertSample && (newHeadphones || switchedHeadphones))
-        showStatus(newHeadphones ? QStringLiteral("Headphones connected") : QStringLiteral("Headphones selected"));
+    if (!state->updateBatteryNotice(sample.battery) && state->haveAlertSample) {
+        if (sample.microphoneMuted == 1 && previous.microphoneMuted == 0)
+            showStatus(QStringLiteral("Mic muted"));
+        else if (newHeadphones || switchedHeadphones)
+            showStatus(newHeadphones ? QStringLiteral("Headphones connected") : QStringLiteral("Headphones selected"));
+    }
     state->lastAlerts = sample;
     state->haveAlertSample = true;
 }
@@ -11264,6 +12072,7 @@ void ControlCenter::showEvent(QShowEvent *event)
     state->setPageVisibility(state->view);
     place();
     state->syncFullscreenCheck();
+    state->syncUsbAlerts();
     state->applyCapturePreference();
     state->syncAudioMeter();
     state->syncReceiveRefresh();
@@ -11279,6 +12088,7 @@ void ControlCenter::showEvent(QShowEvent *event)
 void ControlCenter::hideEvent(QHideEvent *event)
 {
     QWidget::hideEvent(event);
+    state->syncUsbAlerts();
     state->shortcutDrop.stop();
     state->finishWelcomeDrop();
     state->stopShortcutSession();

@@ -50,7 +50,8 @@ public:
     bool hasPinnedVolume() const;
     bool hasPinnedBrightness() const;
     bool wantsBrightnessPins() const;
-    void showAudioOutputs(const QVector<AudioOutput> &outputs);
+    void showAudioOutputs(const QVector<AudioEndpoint> &outputs);
+    void showAudioInputs(const QVector<AudioEndpoint> &inputs);
     void showStatus(const QString &message);
 #ifdef WINLOOK_TEST_FIXTURE
     void showWindowsNotificationForTest(WindowsNotification item);
@@ -82,6 +83,10 @@ signals:
     void muteRequested();
     void audioOutputsRequested();
     void audioOutputSelected(const QString &id);
+    void audioInputsRequested();
+    void audioInputSelected(const QString &id);
+    void microphoneMuteRequested();
+    void powerStatusChanged();
     void pinnedControlsChanged();
     void brightnessRequested(const QString &id, int percent);
     void radioRequested(RadioControl radio);

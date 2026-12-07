@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.10 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.11 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -50,12 +50,22 @@ foreach(module WinLookNetworkMeter WinLookVideoBookmarks)
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/optional-plugins")
 endforeach()
 target_link_libraries(WinLookNetworkMeter PRIVATE iphlpapi)
+set(WINLOOK_PUBLISHED_PLUGIN_DIR "" CACHE PATH "Folder with verified, compatible release plugin DLLs")
+if(WINLOOK_PUBLISHED_PLUGIN_DIR)
+    set(network_dll "${WINLOOK_PUBLISHED_PLUGIN_DIR}/WinLookNetworkMeter.dll")
+    set(bookmarks_dll "${WINLOOK_PUBLISHED_PLUGIN_DIR}/WinLookVideoBookmarks.dll")
+    set(plugin_digest_dependencies "${network_dll}" "${bookmarks_dll}")
+else()
+    set(network_dll "$<TARGET_FILE:WinLookNetworkMeter>")
+    set(bookmarks_dll "$<TARGET_FILE:WinLookVideoBookmarks>")
+    set(plugin_digest_dependencies WinLookNetworkMeter WinLookVideoBookmarks)
+endif()
 set(plugin_digests "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/plugin_digests.h")
 add_custom_command(OUTPUT "${plugin_digests}"
     COMMAND "${CMAKE_COMMAND}"
-        "-DNETWORK_DLL=$<TARGET_FILE:WinLookNetworkMeter>" "-DBOOKMARKS_DLL=$<TARGET_FILE:WinLookVideoBookmarks>"
+        "-DNETWORK_DLL=${network_dll}" "-DBOOKMARKS_DLL=${bookmarks_dll}"
         "-DOUTPUT=${plugin_digests}" -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/plugin-digests.cmake"
-    DEPENDS WinLookNetworkMeter WinLookVideoBookmarks packaging/plugin-digests.cmake
+    DEPENDS ${plugin_digest_dependencies} packaging/plugin-digests.cmake
     VERBATIM)
 set(winlook_entry src/main.cpp)
 if(WINLOOK_TEST_FIXTURE)
@@ -116,7 +126,7 @@ endif()
 target_compile_definitions(WinLook PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
     WINLOOK_VERSION="${PROJECT_VERSION}" WINLOOK_UPDATE_REPOSITORY="${WINLOOK_UPDATE_REPOSITORY}"
     WINLOOK_UPDATE_SIGNER_SHA256="${WINLOOK_UPDATE_SIGNER_SHA256}")
-target_link_libraries(WinLook PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network winlook_yaml gdi32
+target_link_libraries(WinLook PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network winlook_yaml cfgmgr32 gdi32
     crypt32 dwmapi dxva2 imagehlp netapi32 oleacc wbemuuid windowsapp ole32 oleaut32 shell32 taskschd uuid winmm wintrust wtsapi32 xaudio2
     mfuuid)
 file(GLOB_RECURSE DESIGN_ASSETS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

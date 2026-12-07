@@ -1,6 +1,6 @@
 # WinLook
 
-WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. In **All settings → Pill displays**, choose which monitors show the pill.
+WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. In **All settings → More settings → Displays**, choose which monitors show the pill.
 
 ## Screenshots
 
@@ -20,7 +20,7 @@ WinLook uses a per-user Windows logon task with no configured delay. If it canno
 
 ## Pill shortcut and visibility
 
-Press **Ctrl+Alt+Space** from any app to reveal the compact pill on the displays selected in **Pill displays**. Click or hover to expand it according to your **Window and sound** setting. Change the key combination and visibility in **All settings → Pill shortcut**.
+Press **Ctrl+Alt+Space** from any app to reveal the compact pill on the displays selected in **Pill displays**. Choose click or hover to expand under **All settings → Window and sound**. Change the key combination and visibility under **Pill shortcut**.
 
 Enable **Open Control center directly** in **Pill shortcut** to open the expanded panel in one keypress. Press the shortcut again to collapse it.
 
@@ -42,7 +42,7 @@ When an update is available, choose **Install update** in the pill or under **Al
 
 ## Windows notifications
 
-Turn on **All settings → Notifications → Show Windows notifications in the pill** to show new Windows app notifications. The pill expands to fit the text and collapses after a few seconds. If the shortcut had hidden the pill, it retracts after the banner collapses when animations are enabled. WinLook keeps the preview in memory and leaves the original notification in Windows Notification Center.
+Turn on **Show Windows notifications in the pill** under **All settings → More settings → Alerts** to show new Windows app notifications. The pill expands to fit the text and collapses after a few seconds. If the shortcut had hidden the pill, it retracts after the banner collapses when animations are enabled. WinLook keeps the preview in memory and leaves the original notification in Windows Notification Center.
 
 In the same settings card, **Show when the pill is hidden** allows banners in shortcut modes. **Show in fullscreen** lets banners appear even when fullscreen normally hides the pill. **Include in screenshots and recordings** allows the notification banner to be captured when the pill itself is excluded. It applies to Windows capture tools that honor the pill’s exclusion setting.
 
@@ -100,7 +100,7 @@ The converter workflow was inspired by Filee, developed by Myeonggu Kim (KnifeLe
 
 ## Network Meter
 
-In **All settings → Plugins**, select **Install** on Network Meter. For an offline install, use **Install from file** with `WinLookNetworkMeter.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases). Turn on **Show network meter** in the plugin details or under **All settings → Network meter** to see live download and upload rates in the compact pill. Expand the pill to see the measured adapter, session totals, and elapsed time. Use **Panel layout → Network Meter** to hide the expanded card and keep the compact rates. **Reset session** clears both totals and restarts the session clock. A new session starts when you turn the meter on or launch WinLook with it enabled.
+In **All settings → Plugins**, select **Install** on Network Meter. For an offline install, use **Install from file** with `WinLookNetworkMeter.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases). Turn on **Show network meter** in the plugin details to see live download and upload rates in the compact pill. Expand the pill to see the measured adapter, session totals, and elapsed time. Use **Panel layout → Network Meter** to hide the expanded card and keep the compact rates. **Reset session** clears both totals and restarts the session clock. A new session starts when you turn the meter on or launch WinLook with it enabled.
 
 Automatic selection prefers a connected physical adapter and uses Windows default-route metrics to choose between adapters of the same kind. Use the **Adapter** selector to measure a particular connection, including a VPN. WinLook reads Windows byte counters for one adapter at a time, so rates include local traffic on that adapter and can differ from internet-only usage. The meter makes no network requests and stops sampling when switched off. Switching adapters keeps the session totals and starts with a fresh counter baseline. The pill shows **Disconnected** when no eligible adapter is available for the current selection.
 
@@ -111,9 +111,12 @@ Compact rates appear when the pill is idle. Sampling continues while the pill sh
 - **Media.** Click the player name in the music card to choose a Windows media session or **Follow active player**. Playback controls, the waveform, and desktop lyrics follow your selection. WinLook automatically builds the full waveform when it finds a matching readable local file, including in Apple Music’s default library, or when the Chrome companion can read the YouTube track. For streams that only expose live levels, the waveform fills in as the selected player plays, and the shape stays available when you replay the track during the same session.
 - **Desktop lyrics.** Open **All settings → Desktop lyrics** to choose a style, animation, monitor, and placement. In the music card, use **Lyrics** to turn lyrics on or off globally or for the current song. WinLook remembers the per-song setting. Smart placement avoids windows and desktop icons and uses a compact caption in tight spaces. **Word lighting** lifts sung words and gives held notes a soft glow. Load a local `.lrc` or `.ttml` file, or enable [LRCLIB](https://lrclib.net/docs) lookup. **Try more lyrics sources** enables fallback lookups with LyricsPlus and Zarz LRC. The fallback sends song details to LyricsPlus and Apple’s public catalog, and a matched track ID to Zarz LRC. WinLook uses word timing when available and falls back to line timing. The timing adjustment is saved per song. The widget and online lookup start off.
 - **Volume and brightness.** Adjust the default audio output and each detected display. Pin volume, brightness, or the focus timer for access while the pill is collapsed. With interface sounds enabled, small slider movements play a short tick and fast sweeps use a longer sound, including on the return pass.
+- **Microphone.** Select the Microphone tile to mute or unmute the default Windows input. Its corner arrow opens the input picker. Reorder or hide the tile under **All settings → Quick actions**.
+- **Battery alerts.** On a PC with a battery, the pill briefly shows charger connections and disconnections, low and critical battery, and full charge. Open **More settings → Alerts** to choose **Soft swell**, **Double ripple**, or **Rolling ribbon** and replay the preview. The wave fills to the current percentage. Set the low and charge targets or turn alerts off on the same page.
+- **USB device alerts.** The pill briefly shows when a USB device connects or disconnects. Open **More settings → Devices** to change the name or pick an icon used for both alerts. WinLook saves those preferences locally by Windows device ID. Turn alerts off under **More settings → Alerts → USB device alerts**.
 - **Instrumental countdown.** Three dots fill before the first vocal and during confirmed breaks between lines. They follow the playback position and the song’s timing adjustment.
-- **Focus and weather.** Set a timer up to 25 minutes, or choose a city to show the forecast and the next four hours. Turn hourly weather on or off in **All settings → Panel layout**.
-- **Customize.** In **All settings → Panel layout**, choose one to four columns separately for the control center and settings. Reorder or hide cards, including Desktop Lyrics and Chrome companion. Smaller displays can use fewer columns to fit.
+- **Focus and weather.** Set a timer up to 25 minutes, or choose a city to show the forecast and the next four hours. Turn hourly weather on or off under **All settings → Panel layout**.
+- **Customize.** Open **All settings → Panel layout** to reorder or hide cards and set separate column counts for the control center and Settings overview. Control center and Settings can use up to four columns, with fewer on smaller displays.
 
 ## Optional Chrome companion
 

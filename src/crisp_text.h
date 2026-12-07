@@ -156,15 +156,25 @@ protected:
     {
         QStyleOptionToolButton option;
         initStyleOption(&option);
+        const bool iconBesideText = option.toolButtonStyle == Qt::ToolButtonTextBesideIcon && !option.icon.isNull();
+        const auto glyph = option.icon;
+        if (iconBesideText)
+            option.icon = {};
         option.text.clear();
         QStylePainter painter(this);
         painter.drawComplexControl(QStyle::CC_ToolButton, option);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setFont(font());
         painter.setOpacity(isEnabled() ? 1.0 : 0.45);
-        const auto labelArea = rect().adjusted(8, 0, -8, 0);
+        auto labelArea = rect().adjusted(8, 0, -8, 0);
+        if (iconBesideText) {
+            const auto side = iconSize().boundedTo(QSize(18, labelArea.height()));
+            const QRect iconArea(QPoint(labelArea.left(), rect().center().y() - side.height() / 2), side);
+            glyph.paint(&painter, iconArea);
+            labelArea.setLeft(iconArea.right() + 9);
+        }
         painter.setClipRect(labelArea);
-        drawCrispText(painter, labelArea, Qt::AlignCenter,
+        drawCrispText(painter, labelArea, iconBesideText ? Qt::AlignLeft : Qt::AlignCenter,
                       fontMetrics().elidedText(text(), Qt::ElideRight, labelArea.width()), ink);
     }
 

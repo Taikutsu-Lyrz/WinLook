@@ -62,10 +62,17 @@ struct MediaSource {
 enum class MediaCommand { Previous, Toggle, Next, Seek, Shuffle, Repeat };
 enum class RadioControl { Wifi, Bluetooth };
 
-struct AudioOutput {
+struct AudioEndpoint {
     QString id;
     QString name;
     bool current = false;
+};
+
+enum class PowerSource { Unknown, Battery, AC };
+struct BatteryStatus {
+    int percent = -1;
+    PowerSource source = PowerSource::Unknown;
+    bool charging = false;
 };
 
 struct SystemStatus {
@@ -75,8 +82,7 @@ struct SystemStatus {
     int microphoneMuted = -1;
     int volume = -1;
     bool muted = false;
-    int battery = -1;
-    bool charging = false;
+    BatteryStatus battery;
     int wifi = -1;
     QString wifiName;
     int bluetooth = -1;
@@ -133,6 +139,9 @@ public:
     void setVolume(int percent);
     void requestAudioOutputs();
     void selectAudioOutput(const QString &id);
+    void requestAudioInputs();
+    void selectAudioInput(const QString &id);
+    void toggleMicrophoneMute();
     void refreshAlerts();
     void toggleMute();
     void toggleRadio(RadioControl radio);
@@ -142,8 +151,10 @@ public:
 signals:
     void statusChanged(const SystemStatus &status);
     void volumeApplied(int requested);
-    void audioOutputsChanged(const QVector<AudioOutput> &outputs);
+    void audioOutputsChanged(const QVector<AudioEndpoint> &outputs);
+    void audioInputsChanged(const QVector<AudioEndpoint> &inputs);
     void audioOutputFailed();
+    void microphoneChangeFailed();
     void alertsChanged(const SystemStatus &status);
     void radioSettingsNeeded(RadioControl radio);
     void audioPeak(float peak);
@@ -156,6 +167,25 @@ private:
 
 void requestRadioToggle(SystemWorker *worker, RadioControl radio);
 void openAppleMusic();
+
+struct UsbDeviceChange {
+    QString path;
+    bool connected = false;
+};
+
+enum class UsbIcon { Generic, Mouse, Headphones, Keyboard };
+struct UsbDevice {
+    QString id;
+    QString name;
+    UsbIcon icon = UsbIcon::Generic;
+    QString interfaceId;
+};
+
+quintptr watchUsbDevices(quintptr window);
+void unwatchUsbDevices(quintptr subscription);
+UsbDeviceChange usbDeviceChange(quintptr reason, qintptr details);
+UsbDevice describeUsbDevice(const QString &path);
+QVector<UsbDevice> presentUsbDevices();
 
 bool windowsAnimationsEnabled();
 void setWindowAlwaysOnTop(quintptr handle, bool enabled);

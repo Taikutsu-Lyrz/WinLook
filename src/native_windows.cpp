@@ -15,11 +15,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cwchar>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <dbt.h>
 #include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -46,6 +50,9 @@
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Networking.Connectivity.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <usbiodef.h>
 
 using namespace std::chrono_literals;
 using namespace winrt::Windows::Media::Control;
@@ -1617,6 +1624,158 @@ void MediaWorker::shutdown()
     state.reset();
 }
 
+quintptr watchUsbDevices(quintptr window)
+{
+    DEV_BROADCAST_DEVICEINTERFACE_W filter{};
+    filter.dbcc_size = sizeof(filter);
+    filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    filter.dbcc_classguid = GUID_DEVINTERFACE_USB_DEVICE;
+    return reinterpret_cast<quintptr>(
+        RegisterDeviceNotificationW(reinterpret_cast<HWND>(window), &filter, DEVICE_NOTIFY_WINDOW_HANDLE));
+}
+
+void unwatchUsbDevices(quintptr subscription)
+{
+    if (subscription)
+        UnregisterDeviceNotification(reinterpret_cast<HDEVNOTIFY>(subscription));
+}
+
+UsbDeviceChange usbDeviceChange(quintptr reason, qintptr details)
+{
+    if (!details || (reason != DBT_DEVICEARRIVAL && reason != DBT_DEVICEREMOVECOMPLETE))
+        return {};
+    const auto *header = reinterpret_cast<const DEV_BROADCAST_HDR *>(details);
+    constexpr auto nameOffset = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+    if (header->dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE || header->dbch_size < nameOffset + sizeof(wchar_t))
+        return {};
+    const auto *device = reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE_W *>(details);
+    if (device->dbcc_classguid != GUID_DEVINTERFACE_USB_DEVICE)
+        return {};
+    const auto *name = device->dbcc_name;
+    const auto length = (header->dbch_size - nameOffset) / sizeof(wchar_t);
+    if (length > 4096)
+        return {};
+    const auto *end = std::find(name, name + length, L'\0');
+    if (end == name || end == name + length)
+        return {};
+    return {QString::fromWCharArray(name, end - name), reason == DBT_DEVICEARRIVAL};
+}
+
+namespace {
+UsbIcon usbIconFromName(const QString &name)
+{
+    const auto label = name.toCaseFolded();
+    if (label.contains(QStringLiteral("headset")) || label.contains(QStringLiteral("headphon")) ||
+        label.contains(QStringLiteral("earbuds")))
+        return UsbIcon::Headphones;
+    if (label.contains(QStringLiteral("keyboard")))
+        return UsbIcon::Keyboard;
+    if (label.contains(QStringLiteral("mouse")) || label.contains(QStringLiteral("trackball")))
+        return UsbIcon::Mouse;
+    return UsbIcon::Generic;
+}
+}
+
+UsbDevice describeUsbDevice(const QString &path)
+{
+    const auto interfaceId = path.toCaseFolded();
+    UsbDevice device{interfaceId, {}, UsbIcon::Generic, interfaceId};
+    const auto nativePath = path.toStdWString();
+    const auto readString = [](auto readProperty) {
+        wchar_t buffer[512]{};
+        ULONG bytes = sizeof(buffer);
+        DEVPROPTYPE type{};
+        if (readProperty(&type, reinterpret_cast<PBYTE>(buffer), &bytes) != CR_SUCCESS ||
+            type != DEVPROP_TYPE_STRING || bytes < sizeof(wchar_t) || bytes > sizeof(buffer))
+            return QString{};
+        const auto length = bytes / sizeof(wchar_t);
+        const auto end = std::find(buffer, buffer + length, L'\0');
+        return QString::fromWCharArray(buffer, end - buffer).simplified();
+    };
+    const auto interfaceProperty = [&](const DEVPROPKEY &key) {
+        return readString([&](auto *type, auto *data, auto *bytes) {
+            return CM_Get_Device_Interface_PropertyW(nativePath.c_str(), &key, type, data, bytes, 0);
+        });
+    };
+    const auto instanceId = interfaceProperty(DEVPKEY_Device_InstanceId);
+    if (!instanceId.isEmpty())
+        device.id = instanceId.toCaseFolded();
+    auto id = instanceId.toStdWString();
+    DEVINST node{};
+    if (id.empty() || CM_Locate_DevNodeW(&node, id.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+        device.name = interfaceProperty(DEVPKEY_NAME);
+        device.icon = usbIconFromName(device.name);
+        return device;
+    }
+
+    const auto property = [&](DEVINST item, const DEVPROPKEY &key) {
+        return readString([&](auto *type, auto *data, auto *bytes) {
+            return CM_Get_DevNode_PropertyW(item, &key, type, data, bytes, 0);
+        });
+    };
+    for (const auto *key : {&DEVPKEY_Device_FriendlyName, &DEVPKEY_Device_BusReportedDeviceDesc, &DEVPKEY_NAME}) {
+        device.name = property(node, *key);
+        if (!device.name.isEmpty())
+            break;
+    }
+    device.icon = usbIconFromName(device.name);
+    if (device.icon != UsbIcon::Generic ||
+        property(node, DEVPKEY_Device_Service).startsWith(QStringLiteral("usbhub"), Qt::CaseInsensitive))
+        return device;
+
+    // USB composite devices expose the functional setup classes on their child nodes.
+    bool mouse = false;
+    bool keyboard = false;
+    QVector<DEVINST> nodes{node};
+    for (qsizetype index = 0; index < nodes.size(); ++index) {
+        const auto item = nodes[index];
+        const auto kind = property(item, DEVPKEY_Device_Class).toCaseFolded();
+        const auto inferred = usbIconFromName(property(item, DEVPKEY_NAME));
+        if (inferred == UsbIcon::Headphones ||
+            (kind == QStringLiteral("media") &&
+             property(item, DEVPKEY_Device_Service).startsWith(QStringLiteral("usbaudio"), Qt::CaseInsensitive))) {
+            device.icon = UsbIcon::Headphones;
+            return device;
+        }
+        mouse |= kind == QStringLiteral("mouse") || inferred == UsbIcon::Mouse;
+        keyboard |= kind == QStringLiteral("keyboard") || inferred == UsbIcon::Keyboard;
+        DEVINST child{};
+        if (nodes.size() < 64 && CM_Get_Child(&child, item, 0) == CR_SUCCESS) {
+            do {
+                nodes.append(child);
+            } while (nodes.size() < 64 && CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
+        }
+    }
+    device.icon = mouse ? UsbIcon::Mouse : keyboard ? UsbIcon::Keyboard : UsbIcon::Generic;
+    return device;
+}
+
+QVector<UsbDevice> presentUsbDevices()
+{
+    GUID interfaceClass = GUID_DEVINTERFACE_USB_DEVICE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ULONG size = 0;
+        constexpr auto flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+        if (CM_Get_Device_Interface_List_SizeW(&size, &interfaceClass, nullptr, flags) != CR_SUCCESS ||
+            size < 2 || size > 256 * 1024)
+            return {};
+        std::vector<wchar_t> paths(size);
+        const auto result = CM_Get_Device_Interface_ListW(&interfaceClass, nullptr, paths.data(), size, flags);
+        if (result == CR_BUFFER_SMALL)
+            continue;
+        if (result != CR_SUCCESS)
+            return {};
+        QVector<UsbDevice> devices;
+        for (auto *path = paths.data(); *path; path += std::wcslen(path) + 1) {
+            auto device = describeUsbDevice(QString::fromWCharArray(path));
+            if (!device.id.isEmpty())
+                devices.append(std::move(device));
+        }
+        return devices;
+    }
+    return {};
+}
+
 bool windowsAnimationsEnabled()
 {
     BOOL enabled = TRUE;
@@ -1801,15 +1960,15 @@ struct SystemWorker::State {
         return volumeFor(defaultDevice(eRender).get());
     }
 
-    QVector<AudioOutput> outputs(QStringList *headphones = nullptr) const
+    QVector<AudioEndpoint> devices(EDataFlow flow, QStringList *headphones = nullptr) const
     {
-        QVector<AudioOutput> result;
+        QVector<AudioEndpoint> result;
         winrt::com_ptr<IMMDeviceCollection> devices;
         UINT count = 0;
-        if (!audio || FAILED(audio->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, devices.put()))
+        if (!audio || FAILED(audio->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, devices.put()))
             || FAILED(devices->GetCount(&count)))
             return result;
-        const auto current = deviceId(defaultDevice(eRender).get());
+        const auto current = deviceId(defaultDevice(flow).get());
         for (UINT index = 0; index < count; ++index) {
             winrt::com_ptr<IMMDevice> device;
             if (FAILED(devices->Item(index, device.put())))
@@ -1822,9 +1981,37 @@ struct SystemWorker::State {
             const auto name = deviceName(properties.get());
             if (headphones && isHeadphones(properties.get(), name))
                 headphones->append(id);
-            result.append({id, name.isEmpty() ? QStringLiteral("Audio output") : name, id == current});
+            const auto fallback = flow == eCapture ? QStringLiteral("Microphone") : QStringLiteral("Audio output");
+            result.append({id, name.isEmpty() ? fallback : name, id == current});
         }
         return result;
+    }
+
+    bool selectEndpoint(EDataFlow flow, const QString &id) const
+    {
+        const auto available = devices(flow);
+        if (std::none_of(available.cbegin(), available.cend(), [&](const auto &device) { return device.id == id; }))
+            return false;
+        constexpr CLSID policyClient{0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+        winrt::com_ptr<AudioPolicyConfig> policy;
+        if (FAILED(CoCreateInstance(policyClient, nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(AudioPolicyConfig), policy.put_void())))
+            return false;
+        const auto endpoint = id.toStdWString();
+        if (FAILED(policy->SetDefaultEndpoint(endpoint.c_str(), eMultimedia)))
+            return false;
+        policy->SetDefaultEndpoint(endpoint.c_str(), eConsole);
+        return true;
+    }
+
+    void refreshMicrophone()
+    {
+        status.microphoneMuted = -1;
+        if (const auto endpoint = volumeFor(defaultDevice(eCapture).get())) {
+            BOOL muted = FALSE;
+            if (SUCCEEDED(endpoint->GetMute(&muted)))
+                status.microphoneMuted = muted ? 1 : 0;
+        }
     }
 
     void discoverMeters()
@@ -1950,11 +2137,12 @@ void SystemWorker::refresh(bool includeRadios)
             backend.status.muted = muted;
     }
     SYSTEM_POWER_STATUS power{};
-    backend.status.battery = -1;
-    backend.status.charging = false;
+    backend.status.battery = {};
     if (GetSystemPowerStatus(&power) && power.BatteryLifePercent <= 100 && power.BatteryFlag != 128) {
-        backend.status.battery = power.BatteryLifePercent;
-        backend.status.charging = power.ACLineStatus == 1;
+        backend.status.battery.percent = power.BatteryLifePercent;
+        backend.status.battery.source = power.ACLineStatus == 1 ? PowerSource::AC
+            : power.ACLineStatus == 0 ? PowerSource::Battery : PowerSource::Unknown;
+        backend.status.battery.charging = power.ACLineStatus == 1 && power.BatteryFlag != 255 && (power.BatteryFlag & 8);
     }
     if (includeRadios)
         backend.refreshRadios();
@@ -1965,43 +2153,48 @@ void SystemWorker::refreshAlerts()
 {
     auto &backend = ensureState();
     backend.status.headphones.clear();
-    backend.outputs(&backend.status.headphones);
-    backend.status.microphoneMuted = -1;
-    if (const auto microphone = State::volumeFor(backend.defaultDevice(eCapture).get())) {
-        BOOL muted = FALSE;
-        if (SUCCEEDED(microphone->GetMute(&muted)))
-            backend.status.microphoneMuted = muted ? 1 : 0;
-    }
+    backend.devices(eRender, &backend.status.headphones);
+    backend.refreshMicrophone();
     refresh(false);
     emit alertsChanged(backend.status);
 }
 
 void SystemWorker::requestAudioOutputs()
 {
-    emit audioOutputsChanged(ensureState().outputs());
+    emit audioOutputsChanged(ensureState().devices(eRender));
 }
 
 void SystemWorker::selectAudioOutput(const QString &id)
 {
-    const auto outputs = ensureState().outputs();
-    const auto output = std::find_if(outputs.cbegin(), outputs.cend(), [&](const auto &device) {
-        return device.id == id;
-    });
-    constexpr CLSID policyClient{0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
-    winrt::com_ptr<AudioPolicyConfig> policy;
-    if (output == outputs.cend()
-        || FAILED(CoCreateInstance(policyClient, nullptr, CLSCTX_INPROC_SERVER,
-                                   __uuidof(AudioPolicyConfig), policy.put_void()))) {
+    if (!ensureState().selectEndpoint(eRender, id)) {
         emit audioOutputFailed();
         return;
     }
-    const auto endpoint = id.toStdWString();
-    if (FAILED(policy->SetDefaultEndpoint(endpoint.c_str(), eMultimedia))) {
-        emit audioOutputFailed();
-        return;
-    }
-    policy->SetDefaultEndpoint(endpoint.c_str(), eConsole);
     refresh(false);
+}
+
+void SystemWorker::requestAudioInputs()
+{
+    emit audioInputsChanged(ensureState().devices(eCapture));
+}
+
+void SystemWorker::selectAudioInput(const QString &id)
+{
+    auto &backend = ensureState();
+    if (!backend.selectEndpoint(eCapture, id))
+        emit microphoneChangeFailed();
+    backend.refreshMicrophone();
+    refresh(false);
+}
+
+void SystemWorker::toggleMicrophoneMute()
+{
+    auto &backend = ensureState();
+    const auto microphone = State::volumeFor(backend.defaultDevice(eCapture).get());
+    BOOL muted = FALSE;
+    if (!microphone || FAILED(microphone->GetMute(&muted)) || FAILED(microphone->SetMute(!muted, nullptr)))
+        emit microphoneChangeFailed();
+    refreshAlerts();
 }
 
 void SystemWorker::setVolume(int percent)

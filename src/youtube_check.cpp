@@ -43,6 +43,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QKeyEvent>
@@ -69,6 +70,8 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <windows.h>
+#include <dbt.h>
+#include <usbiodef.h>
 #include <wtsapi32.h>
 #include <lm.h>
 #include <cstdlib>
@@ -243,6 +246,8 @@ int main(int argc, char **argv)
 
         QTemporaryDir directory;
         check(directory.isValid(), "create isolated network meter settings");
+        check(QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf")) >= 0,
+              "load the same Nunito font as WinLook");
         qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
         QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
         settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
@@ -265,13 +270,21 @@ int main(int argc, char **argv)
         {
             ControlCenter panel(settings);
             panel.show();
-            auto *rates = panel.findChild<QLabel *>(QStringLiteral("CompactNetworkRates"));
+            auto *rates = panel.findChild<QWidget *>(QStringLiteral("CompactNetworkRates"));
             check(rates && !rates->isVisible(), "Network Meter starts hidden");
             panel.toggle();
             wait(440);
             auto *allSettings = button(panel, QStringLiteral("All settings"));
             check(allSettings, "open settings from the expanded pill");
             allSettings->click();
+            wait(440);
+            auto *plugins = button(panel, QStringLiteral("Open plugins"));
+            check(plugins, "find the Plugins page");
+            plugins->click();
+            wait(440);
+            auto *meter = button(panel, QStringLiteral("View Network Meter"));
+            check(meter, "open the Network Meter plugin details");
+            meter->click();
             wait(440);
             auto *toggle = button(panel, QStringLiteral("Show network meter"));
             check(toggle && !toggle->isChecked(), "the Network Meter toggle is off by default");
@@ -285,15 +298,63 @@ int main(int argc, char **argv)
             ControlCenter panel(settings);
             panel.show();
             wait(400);
-            auto *rates = panel.findChild<QLabel *>(QStringLiteral("CompactNetworkRates"));
-            check(rates && rates->isVisible() && !rates->text().isEmpty(), "launch with the saved setting shows the compact rates");
-            for (const auto &line : rates->text().split(u'\n'))
-                check(rates->fontMetrics().horizontalAdvance(line) <= rates->width(), "compact rates fit without clipping");
+            auto *rates = panel.findChild<QWidget *>(QStringLiteral("CompactNetworkRates"));
+            check(rates && rates->isVisible(), "launch with the saved setting shows the compact rates");
+            const QRect area = panel.screen()->availableGeometry();
+            const int pillLeft = rates->mapToGlobal(QPoint()).x();
+            check(qAbs(2 * (pillLeft - area.left()) + rates->width() - area.width()) <= 2,
+                  "the compact pill stays horizontally centered on its display");
+            auto *downloadRate = rates->findChild<QLabel *>(QStringLiteral("CompactDownloadRate"));
+            auto *uploadRate = rates->findChild<QLabel *>(QStringLiteral("CompactUploadRate"));
+            check(downloadRate && uploadRate, "use separate slots for upload and download");
+            if (downloadRate->isVisible()) {
+                check(downloadRate->alignment() == Qt::AlignCenter && uploadRate->alignment() == Qt::AlignCenter,
+                      "center the download and upload text in their slots");
+                check(downloadRate->height() == uploadRate->height() && downloadRate->width() == uploadRate->width(),
+                      "give compact rates equal-sized slots");
+                const auto downloadSlot = downloadRate->geometry();
+                const auto uploadSlot = uploadRate->geometry();
+                check(downloadSlot.y() == uploadSlot.y() && downloadSlot.right() < uploadSlot.left(),
+                      "normal compact width shows both rates on one line");
+                check(downloadSlot.left() == rates->width() - uploadSlot.right() - 1,
+                      "leave the same outer margin on both sides");
+                downloadRate->setText(QStringLiteral("↓ 1000 Mbps"));
+                uploadRate->setText(QStringLiteral("↑ 1 bps"));
+                app.processEvents();
+                check(downloadRate->geometry() == downloadSlot && uploadRate->geometry() == uploadSlot &&
+                      downloadRate->fontMetrics().horizontalAdvance(downloadRate->text()) <= downloadSlot.width(),
+                      "a four-digit rate fits without moving either slot");
+                downloadRate->setText(QStringLiteral("↓ 1 bps"));
+                uploadRate->setText(QStringLiteral("↑ 1000 Mbps"));
+                app.processEvents();
+                check(downloadRate->geometry() == downloadSlot && uploadRate->geometry() == uploadSlot &&
+                      uploadRate->fontMetrics().horizontalAdvance(uploadRate->text()) <= uploadSlot.width(),
+                      "a wide upload rate keeps the exact spacing");
+            }
             std::printf("Compact rates fit in %d px on a %d px logical display.\n", rates->width(), panel.screen()->size().width());
             panel.toggle();
             wait(440);
             auto *reset = button(panel, QStringLiteral("Reset session"));
             check(reset, "the expanded pill shows the reset control");
+            auto *card = panel.findChild<QWidget *>(QStringLiteral("NetworkMeterCard"));
+            check(card && card->isVisible(), "find the Network Meter card in Control center");
+            auto *grid = qobject_cast<QGridLayout *>(card->parentWidget()->layout());
+            check(grid, "the Network Meter shares the panel grid");
+            int row, column, rows, columns;
+            grid->getItemPosition(grid->indexOf(card), &row, &column, &rows, &columns);
+            const int width = area.width();
+            check(rows == 1 && column == 0 && columns == (width >= 756 ? 2 : 1),
+                  "the meter uses a single row spanning the two available columns");
+            const auto labels = card->findChildren<QLabel *>();
+            const auto description = std::find_if(labels.cbegin(), labels.cend(), [](const auto *label) {
+                return label->text() == QStringLiteral("Includes local network traffic.");
+            });
+            const auto downloaded = std::find_if(labels.cbegin(), labels.cend(), [](const auto *label) {
+                return label->text() == QStringLiteral("Downloaded");
+            });
+            check(description != labels.cend() && downloaded != labels.cend(), "find the live and session details");
+            check(((*downloaded)->mapTo(card, QPoint()).x() > (*description)->mapTo(card, QPoint()).x()) == (columns == 2),
+                  "details sit side by side at wide widths and stack at narrow widths");
             reset->click();
             check(settings.value(key).toBool(), "reset leaves the meter enabled");
             auto *allSettings = button(panel, QStringLiteral("All settings"));
@@ -318,7 +379,7 @@ int main(int argc, char **argv)
             ControlCenter panel(reopened);
             panel.show();
             wait(440);
-            auto *rates = panel.findChild<QLabel *>(QStringLiteral("CompactNetworkRates"));
+            auto *rates = panel.findChild<QWidget *>(QStringLiteral("CompactNetworkRates"));
             check(rates && rates->isVisible(), "the compact meter is still visible after restart");
             Playback music;
             music.identity = QStringLiteral("fixture-music");
@@ -554,15 +615,17 @@ int main(int argc, char **argv)
         edit.title = QStringLiteral("Edited title");
         edit.note = QStringLiteral("A note");
         edit.seconds = VideoBookmark::parseTimestamp(QStringLiteral("00:02:06.25")).value_or(-1);
+        const auto action = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>())
+                if (button->isVisible() && (button->text() == name || button->accessibleName() == name))
+                    return button;
+            return nullptr;
+        };
         const auto click = [&](const QString &name) {
-            for (auto *button : panel.findChildren<QAbstractButton *>()) {
-                if (button->isVisible() && (button->text() == name || button->accessibleName() == name)) {
-                    button->click();
-                    wait(550);
-                    return;
-                }
-            }
-            check(false, "find the bookmark page action");
+            auto *button = action(name);
+            check(button, "find the bookmark page action");
+            button->click();
+            wait(550);
         };
         click(QStringLiteral("All settings"));
         click(QStringLiteral("Bookmark"));
@@ -641,6 +704,12 @@ int main(int argc, char **argv)
         checkRestart(QStringLiteral("deleted"));
         click(QStringLiteral("Undo deletion"));
         check(store.entries().size() == 1, "restore a deleted bookmark");
+        click(QStringLiteral("Done"));
+        check(action(QStringLiteral("View bookmarks")), "Done returns from history to the bookmark plugin");
+        click(QStringLiteral("Done"));
+        check(action(QStringLiteral("View Video Bookmarks")), "Done returns from plugin details to the catalog");
+        click(QStringLiteral("Done"));
+        check(action(QStringLiteral("Open plugins")), "Done returns from the catalog to All settings");
         click(QStringLiteral("Done"));
         const auto finishCapture = [&](const QJsonObject &result) {
             click(QStringLiteral("Bookmark"));
@@ -1528,6 +1597,356 @@ int main(int argc, char **argv)
                   island.notificationCaptureExcludedForTest(), "restore hidden and capture settings after the banners");
         }
         std::puts("Notification visibility overrides and capture privacy passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--power-and-microphone")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create isolated power and microphone settings");
+        QSettings settings(directory.filePath(QStringLiteral("controls.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+        settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        settings.setValue(QStringLiteral("Island/BatteryChargeAlert"), 80);
+        QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+        ControlCenter island(settings);
+        island.show();
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        auto *banner = island.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        check(banner, "find the shared transient banner");
+        SystemStatus status;
+        const auto power = [&](int percent, PowerSource source, bool charging = false) {
+            status.battery = {percent, source, charging};
+            island.setSystemStatus(status);
+            island.updateAlerts(status);
+        };
+        const auto shows = [banner](const QString &label) {
+            return banner->isVisible() && banner->accessibleName() == label;
+        };
+        power(79, PowerSource::AC, true);
+        check(!banner->isVisible() && island.windowOpacity() == 0, "startup while charging keeps the compact pill hidden");
+        power(79, PowerSource::Battery);
+        check(shows(QStringLiteral("Charger disconnected · 79%")) && island.windowOpacity() == 1,
+              "unplugging briefly reveals the hidden pill");
+        power(79, PowerSource::AC, true);
+        check(shows(QStringLiteral("Charging · 79%")), "show the charging banner immediately after connecting");
+        power(80, PowerSource::AC, true);
+        check(shows(QStringLiteral("Charge target reached · 80%")), "show the user’s configured charge target");
+        power(100, PowerSource::AC);
+        check(shows(QStringLiteral("Battery fully charged · 100%")), "show the full transition once");
+        wait(1400);
+        const auto fill = banner->grab().toImage();
+        check(fill.pixelColor(fill.width() * 3 / 4, fill.height() / 4) == QColor(QStringLiteral("#60D294")),
+              "green fill reaches the right side at full charge");
+        wait(3500);
+        check(!banner->isVisible() && island.windowOpacity() == 0, "the battery notice collapses and hides the shortcut pill");
+        power(99, PowerSource::AC, true);
+        power(100, PowerSource::AC);
+        check(!banner->isVisible(), "top-off cycling on AC does not repeat a full-charge alert");
+        power(21, PowerSource::Battery);
+        power(20, PowerSource::Battery);
+        check(shows(QStringLiteral("Battery low · 20%")), "show the low battery threshold when discharging");
+        power(10, PowerSource::Battery);
+        check(shows(QStringLiteral("Battery critical · 10%")), "show a separate critical battery alert");
+        power(9, PowerSource::Battery);
+        check(shows(QStringLiteral("Battery critical · 10%")), "repeated low readings leave the notice alone");
+        power(-1, PowerSource::Unknown);
+        check(shows(QStringLiteral("Battery critical · 10%")), "an unknown reading does not synthesize a new alert");
+
+        island.toggle();
+        wait(500);
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : island.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && (item->accessibleName() == name || item->text() == name))
+                    return item;
+            }
+            return nullptr;
+        };
+        status.microphoneMuted = 0;
+        island.setSystemStatus(status);
+        int muteRequests = 0;
+        QObject::connect(&island, &ControlCenter::microphoneMuteRequested, &island, [&] { ++muteRequests; });
+        auto *mic = button(QStringLiteral("Mute microphone"));
+        check(mic, "show the live microphone tile");
+        mic->click();
+        status.microphoneMuted = 1;
+        island.setSystemStatus(status);
+        mic = button(QStringLiteral("Unmute microphone"));
+        check(mic && muteRequests == 1, "mute requests and the muted state reach the quick tile");
+        QObject::connect(&island, &ControlCenter::audioInputsRequested, &island, [&] {
+            island.showAudioInputs({{QStringLiteral("default"), QStringLiteral("Built-in microphone"), true},
+                                    {QStringLiteral("usb"), QStringLiteral("USB microphone"), false}});
+        });
+        auto *picker = button(QStringLiteral("Choose microphone input"));
+        check(picker, "find the separate microphone picker");
+        picker->click();
+        wait(240);
+        auto *usb = button(QStringLiteral("USB microphone"));
+        auto *current = button(QStringLiteral("Built-in microphone"));
+        check(usb && usb->isEnabled() && current && !current->isEnabled(),
+              "show the microphone choices and distinguish the current input");
+        QString selection;
+        QObject::connect(&island, &ControlCenter::audioInputSelected, &island, [&](const QString &id) { selection = id; });
+        usb->click();
+        check(selection == QStringLiteral("usb") && muteRequests == 1,
+              "choosing an input does not toggle mute");
+        auto *allSettings = button(QStringLiteral("All settings"));
+        check(allSettings, "open the settings from Control center");
+        allSettings->click();
+        wait(500);
+        check(button(QStringLiteral("Settings columns")) && button(QStringLiteral("Pill shortcut")) &&
+              !button(QStringLiteral("Low battery alert")), "keep common controls on Settings and group battery alerts");
+        auto *alerts = button(QStringLiteral("Open alerts"));
+        check(alerts, "open the Alerts category");
+        alerts->click();
+        wait(440);
+        auto *low = button(QStringLiteral("Low battery alert"));
+        check(low, "show the configurable low battery threshold");
+        low->click();
+        auto *off = button(QStringLiteral("Off"));
+        check(off, "offer an off option for battery thresholds");
+        off->click();
+        check(settings.value(QStringLiteral("Island/BatteryLowAlert"), -1).toInt() == 0,
+              "save the edited threshold");
+        auto *style = button(QStringLiteral("Charger wave"));
+        auto *preview = island.findChild<QWidget *>(QStringLiteral("BatteryWavePreview"));
+        check(style && preview && style->accessibleDescription() == QStringLiteral("Soft swell"),
+              "start with Soft swell and show a sample battery pill");
+        const QStringList waves{QStringLiteral("Double ripple"), QStringLiteral("Rolling ribbon"), QStringLiteral("Soft swell")};
+        QList<QImage> frames;
+        for (const auto &name : waves) {
+            style->click();
+            auto *choice = button(name);
+            check(choice && choice->accessibleDescription() != QStringLiteral("Current selection"),
+                  "offer each distinct charger wave");
+            choice->click();
+            check(style->accessibleDescription() == name, "show the chosen wave on its trigger");
+            wait(200);
+            frames.append(preview->grab().toImage());
+        }
+        if (windowsAnimationsEnabled()) {
+            check(frames[0] != frames[1] && frames[1] != frames[2] && frames[0] != frames[2],
+                  "the three choices render distinct frames during the sweep");
+        }
+        style->click();
+        auto *ribbon = button(QStringLiteral("Rolling ribbon"));
+        check(ribbon, "reselect Rolling ribbon");
+        ribbon->click();
+        settings.sync();
+        QSettings reopened(settings.fileName(), QSettings::IniFormat);
+        check(reopened.value(QStringLiteral("Island/BatteryWave")).toInt() == 2, "persist the charger wave in the profile");
+        auto *back = button(QStringLiteral("Back"));
+        auto *replay = button(QStringLiteral("Preview wave"));
+        check(back && replay, "the category provides Back and replay actions");
+        wait(1300);
+        if (windowsAnimationsEnabled()) {
+            const auto settled = preview->grab().toImage();
+            replay->click();
+            wait(200);
+            check(preview->grab().toImage() != settled, "the replay button restarts the saved wave");
+        }
+        back->click();
+        wait(440);
+        check(button(QStringLiteral("Open alerts")) && button(QStringLiteral("Open plugins")) &&
+              !button(QStringLiteral("Charger wave")), "Back restores the grouped settings overview");
+        for (const auto &page : {QStringLiteral("Open displays"), QStringLiteral("Open alerts"), QStringLiteral("Open devices")}) {
+            auto *entry = button(page);
+            check(entry, "find the settings category");
+            entry->click();
+            wait(440);
+            auto *done = button(QStringLiteral("Done"));
+            check(done && button(QStringLiteral("Back")) && !button(page), "the category has its own Done button");
+            done->click();
+            wait(440);
+            check(button(page) && button(QStringLiteral("Settings columns")), "Done returns to All settings");
+        }
+        button(QStringLiteral("Done"))->click();
+        wait(440);
+        check(button(QStringLiteral("All settings")), "Done in All settings returns to Control center");
+        std::puts("Charger transitions, all three wave previews, grouped settings, and microphone controls passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--usb-device-inventory")) {
+        const auto devices = presentUsbDevices();
+        const std::array types{"USB", "Mouse", "Headphones", "Keyboard"};
+        for (const auto &device : devices)
+            std::printf("%s | %s\n", qPrintable(device.name), types.at(int(device.icon)));
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--usb-alerts")) {
+        QTemporaryDir directory;
+        check(directory.isValid(), "create an isolated USB alert profile");
+        QSettings settings(directory.filePath(QStringLiteral("usb.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/ShowWindowsNotifications"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+        struct UsbFixture : ControlCenter {
+            using ControlCenter::ControlCenter;
+            using ControlCenter::nativeEvent;
+        } island(settings);
+        island.show();
+        struct DeviceMessage {
+            DEV_BROADCAST_HDR header;
+            GUID interfaceClass;
+            wchar_t name[128];
+        } message{};
+        message.header.dbch_size = sizeof(message);
+        message.header.dbch_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        message.interfaceClass = GUID_DEVINTERFACE_USB_DEVICE;
+        constexpr wchar_t path[] = L"FixtureUSB#SampleDevice";
+        std::copy(std::begin(path), std::end(path), message.name);
+        const auto send = [&](WPARAM reason) {
+            MSG event{};
+            event.message = WM_DEVICECHANGE;
+            event.wParam = reason;
+            event.lParam = reinterpret_cast<LPARAM>(&message);
+            qintptr result = 0;
+            island.nativeEvent(QByteArrayLiteral("windows_generic_MSG"), &event, &result);
+        };
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        auto *banner = island.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        const auto shows = [&](const QString &text = QStringLiteral("USB device"),
+                               const QString &event = QStringLiteral("Device connected")) {
+            const auto labels = banner->findChildren<QLabel *>();
+            const auto has = [&](const QString &value) {
+                return std::any_of(labels.cbegin(), labels.cend(), [&](const QLabel *label) {
+                    return label->isVisible() && label->text() == value;
+                });
+            };
+            return banner->isVisible() && has(text) && has(event);
+        };
+        check(banner && !banner->isVisible() && island.windowOpacity() == 0, "USB watching starts quietly");
+        message.interfaceClass = {};
+        send(DBT_DEVICEARRIVAL);
+        wait(500);
+        check(!banner->isVisible(), "ignore other device interface classes");
+        message.interfaceClass = GUID_DEVINTERFACE_USB_DEVICE;
+        send(DBT_DEVICEARRIVAL);
+        send(DBT_DEVICEARRIVAL);
+        wait(650);
+        check(shows() && island.windowOpacity() == 1, "a USB arrival briefly reveals the hidden pill");
+        const auto *logo = banner->findChild<QLabel *>(QStringLiteral("NotificationAppIcon"));
+        check(logo && logo->pixmap().width() == qRound(42 * logo->devicePixelRatioF()),
+              "render USB artwork directly at the banner’s device pixel size");
+        const auto originalIcon = logo->pixmap().toImage();
+        wait(4500);
+        check(!banner->isVisible() && island.windowOpacity() == 0, "duplicate arrivals show just one banner and retract");
+        send(DBT_DEVICEREMOVECOMPLETE);
+        send(DBT_DEVICEREMOVECOMPLETE);
+        wait(450);
+        check(shows(QStringLiteral("USB device"), QStringLiteral("Device disconnected")),
+              "one removal alert reveals the pill for the tracked device");
+        send(DBT_DEVICEARRIVAL);
+        send(DBT_DEVICEREMOVECOMPLETE);
+        wait(500);
+        check(shows(QStringLiteral("USB device"), QStringLiteral("Device disconnected")),
+              "a transient arrival cannot replace the device’s unplugged state");
+        send(DBT_DEVICEARRIVAL);
+        wait(650);
+        check(shows(), "reconnecting the same USB device shows a fresh alert");
+
+        island.toggle();
+        wait(450);
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : island.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && item->accessibleName() == name)
+                    return item;
+            }
+            return nullptr;
+        };
+        auto *all = button(QStringLiteral("All settings"));
+        check(all, "open Settings");
+        all->click();
+        wait(450);
+        auto *alerts = button(QStringLiteral("Open alerts"));
+        check(alerts, "open Alerts from More settings");
+        alerts->click();
+        wait(450);
+        auto *usb = button(QStringLiteral("USB device alerts"));
+        check(usb && usb->isChecked(), "USB alerts are on by default");
+        auto *windowsSwitch = button(QStringLiteral("Show Windows notifications in the pill"));
+        check(windowsSwitch &&
+              usb->parentWidget()->findChild<QLabel *>()->mapTo(&island, QPoint()).x() ==
+              windowsSwitch->parentWidget()->findChild<QLabel *>()->mapTo(&island, QPoint()).x(),
+              "USB and Windows alert labels align as peer settings");
+        usb->click();
+        check(!settings.value(QStringLiteral("Island/UsbConnectionAlerts")).toBool(), "save the USB alert preference");
+        island.toggle();
+        wait(450);
+        send(DBT_DEVICEREMOVECOMPLETE);
+        send(DBT_DEVICEARRIVAL);
+        wait(650);
+        check(!banner->isVisible(), "a disabled USB alert does not reveal the pill");
+
+        const auto profileKey = QStringLiteral("Island/UsbDevices");
+        const auto deviceId = QString::fromWCharArray(path).toCaseFolded();
+        auto profiles = settings.value(profileKey).toMap();
+        check(profiles.contains(deviceId), "the USB device was saved using a stable ID");
+        auto device = profiles.value(deviceId).toMap();
+        device.insert(QStringLiteral("name"), QStringLiteral("Fixture USB device"));
+        profiles.insert(deviceId, device);
+        settings.setValue(profileKey, profiles);
+        settings.setValue(QStringLiteral("Island/UsbConnectionAlerts"), true);
+        island.toggle();
+        wait(440);
+        check(button(QStringLiteral("All settings")), "return to Settings");
+        button(QStringLiteral("All settings"))->click();
+        wait(440);
+        auto *devices = button(QStringLiteral("Open devices"));
+        check(devices, "open Devices from More settings");
+        devices->click();
+        wait(650);
+        QLineEdit *name = nullptr;
+        for (auto *field : island.findChildren<QLineEdit *>()) {
+            if (field->isVisible() && field->accessibleDescription() == QStringLiteral("Fixture USB device"))
+                name = field;
+        }
+        check(name, "find the device’s saved name editor");
+        name->setText(QStringLiteral("My office keyboard"));
+        name->setModified(true);
+        QMetaObject::invokeMethod(name, "editingFinished");
+        QAbstractButton *icon = nullptr;
+        for (auto *item : name->parentWidget()->findChildren<QAbstractButton *>()) {
+            if (item->accessibleName() == QStringLiteral("Alert icon"))
+                icon = item;
+        }
+        check(icon, "find the device’s icon picker");
+        check(icon->mapTo(&island, QPoint()).x() == name->mapTo(&island, QPoint()).x() &&
+              icon->height() == name->height(), "align the name field and icon button on one shared column");
+        icon->click();
+        auto *keyboard = button(QStringLiteral("Keyboard"));
+        check(keyboard && button(QStringLiteral("Mouse")) && button(QStringLiteral("Headphones")),
+              "offer the mouse, headphones, and keyboard icons");
+        keyboard->click();
+        settings.sync();
+        QSettings reopened(settings.fileName(), QSettings::IniFormat);
+        const auto saved = reopened.value(profileKey).toMap().value(deviceId).toMap();
+        check(saved.value(QStringLiteral("customName")).toString() == QStringLiteral("My office keyboard") &&
+              saved.value(QStringLiteral("customIcon")).toInt() == int(UsbIcon::Keyboard),
+              "save both preferences with the same device ID");
+        island.toggle();
+        wait(440);
+        send(DBT_DEVICEREMOVECOMPLETE);
+        send(DBT_DEVICEARRIVAL);
+        wait(650);
+        check(shows(QStringLiteral("My office keyboard")) && logo->pixmap().toImage() != originalIcon,
+              "reconnecting uses the chosen device name and icon");
+        const auto customIcon = logo->pixmap().toImage();
+        send(DBT_DEVICEREMOVECOMPLETE);
+        wait(450);
+        check(shows(QStringLiteral("My office keyboard"), QStringLiteral("Device disconnected")) &&
+              logo->pixmap().toImage() == customIcon, "disconnecting uses the same saved name and icon");
+        std::puts("USB arrivals, removals, device preferences, and aligned settings passed.");
         return 0;
     }
     const bool shortcutNotification = app.arguments().value(1) == QStringLiteral("--shortcut-notification");
@@ -2565,6 +2984,10 @@ int main(int argc, char **argv)
         check(button(QStringLiteral("All settings")), "full settings button present");
         button(QStringLiteral("All settings"))->click();
         wait(440);
+        auto *updatesPage = button(QStringLiteral("Open updates"));
+        check(updatesPage, "open the grouped Updates page");
+        updatesPage->click();
+        wait(440);
         for (auto *action : {&daily, &startup, &allowUnsigned}) {
             auto *toggle = button(action->text());
             check(toggle && toggle->isChecked() == action->isChecked(), "update toggle mirrors its tray action");
@@ -2670,11 +3093,14 @@ int main(int argc, char **argv)
             std::puts("Compact and expanded update actions and post-update welcome passed.");
             return 0;
         }
+        auto *back = button(QStringLiteral("Back"));
+        check(back, "return to the Settings overview");
+        back->click();
+        wait(440);
         QList<QWidget *> stacks;
         for (const auto &title : {QStringLiteral("Quick actions"), QStringLiteral("Panel layout"),
-                                  QStringLiteral("Window and sound"), QStringLiteral("Updates"),
-                                  QStringLiteral("Pill displays"), QStringLiteral("Brightness sliders"),
-                                  QStringLiteral("Plugins"), QStringLiteral("Notifications")}) {
+                                  QStringLiteral("Window and sound"), QStringLiteral("Pill shortcut"),
+                                  QStringLiteral("More settings"), QStringLiteral("Plugins")}) {
             auto *heading = label(title);
             check(heading, "settings card heading present");
             auto *card = heading->parentWidget();
@@ -2693,9 +3119,8 @@ int main(int argc, char **argv)
         check(heights.size() == 3, "settings fill three columns");
         const auto limits = std::minmax_element(heights.cbegin(), heights.cend());
         std::printf("Settings column heights %d, %d, %d.\n", heights[0], heights[1], heights[2]);
-        const int notificationCardHeight = label(QStringLiteral("Notifications"))->parentWidget()->height();
-        check(*limits.second - *limits.first <= qMax(110, notificationCardHeight),
-              "settings column ends are within one notification card height");
+        const int groupHeight = label(QStringLiteral("More settings"))->parentWidget()->height();
+        check(*limits.second - *limits.first <= qMax(110, groupHeight), "settings card columns are balanced");
         check(!label(QStringLiteral("Installing WinLook 0.3…")) || panel.isExpanded(), "update status survives opening settings");
         auto image = panel.grab(QRect((panel.width() - 1215) / 2, 0, 1215, qMin(930, panel.height())));
         check(image.save(QStringLiteral("update-settings-columns.png")), "capture column layout for review");
@@ -3072,6 +3497,17 @@ int main(int argc, char **argv)
               "Qt closes the popup and suppresses replay only over its own anchor");
     };
 
+    const auto clickSettingsPage = [&](const QString &name) {
+        for (auto *button : pill.findChildren<QAbstractButton *>()) {
+            if (button->isVisible() && (button->text().compare(name, Qt::CaseInsensitive) == 0 ||
+                                       button->accessibleName().compare(name, Qt::CaseInsensitive) == 0)) {
+                button->click();
+                wait(430);
+                return;
+            }
+        }
+        check(false, qPrintable(name));
+    };
     auto *columns = findButton(QStringLiteral("Control center columns"));
     auto *settingsColumns = findButton(QStringLiteral("Settings columns"));
     check(columns && settingsColumns, "settings column selectors are present");
@@ -3087,17 +3523,6 @@ int main(int argc, char **argv)
     settingsColumns->click();
     check(!QApplication::activePopupWidget(), "the same button toggles on keyboard activation too");
 
-    const auto clickSettingsPage = [&](const QString &name) {
-        for (auto *button : pill.findChildren<QAbstractButton *>()) {
-            if (button->isVisible() && (button->text().compare(name, Qt::CaseInsensitive) == 0 ||
-                                       button->accessibleName().compare(name, Qt::CaseInsensitive) == 0)) {
-                button->click();
-                wait(430);
-                return;
-            }
-        }
-        check(false, qPrintable(name));
-    };
     clickSettingsPage(QStringLiteral("Open plugins"));
     clickSettingsPage(QStringLiteral("View Desktop lyrics"));
     auto *style = findButton(QStringLiteral("Style"));

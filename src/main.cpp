@@ -332,6 +332,13 @@ int main(int argc, char *argv[])
     QObject::connect(&island, &ControlCenter::audioOutputsRequested, system, &SystemWorker::requestAudioOutputs);
     QObject::connect(&island, &ControlCenter::audioOutputSelected, system, &SystemWorker::selectAudioOutput);
     QObject::connect(system, &SystemWorker::audioOutputsChanged, &island, &ControlCenter::showAudioOutputs);
+    QObject::connect(&island, &ControlCenter::audioInputsRequested, system, &SystemWorker::requestAudioInputs);
+    QObject::connect(&island, &ControlCenter::audioInputSelected, system, &SystemWorker::selectAudioInput);
+    QObject::connect(&island, &ControlCenter::microphoneMuteRequested, system, &SystemWorker::toggleMicrophoneMute);
+    QObject::connect(system, &SystemWorker::audioInputsChanged, &island, &ControlCenter::showAudioInputs);
+    QObject::connect(system, &SystemWorker::microphoneChangeFailed, &island, [&island] {
+        island.showStatus(QStringLiteral("Couldn’t change the microphone"));
+    });
     QObject::connect(system, &SystemWorker::alertsChanged, &island, &ControlCenter::updateAlerts);
     QObject::connect(system, &SystemWorker::audioOutputFailed, &island, [&island] {
         island.showStatus(QStringLiteral("Couldn’t switch audio output"));
@@ -398,6 +405,7 @@ int main(int argc, char *argv[])
         QMetaObject::invokeMethod(system, &SystemWorker::refreshAlerts, Qt::QueuedConnection);
     };
     QObject::connect(&alerts, &QTimer::timeout, &app, refreshAlerts);
+    QObject::connect(&island, &ControlCenter::powerStatusChanged, &app, refreshAlerts);
     QTimer pinnedRefresh;
     pinnedRefresh.setInterval(850);
     pinnedRefresh.setTimerType(Qt::CoarseTimer);
