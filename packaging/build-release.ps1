@@ -58,7 +58,7 @@ $helper = Join-Path $PWD 'build/deps/LanDrop'
 $optionalModules = @('WinLookVideoBookmarks.dll', 'WinLookNetworkMeter.dll')
 $pluginOptions = @()
 $publishedPlugins = ''
-if ($version -eq '0.2.11') {
+if ($version -in @('0.2.11', '0.2.12')) {
     # The modules are unchanged from 0.2.10. Preserve their exact bytes for existing installs and catalog downloads.
     $publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
     New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
