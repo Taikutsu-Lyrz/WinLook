@@ -62,6 +62,7 @@ public:
     void setPeripheralBatteriesForTest(const QList<PeripheralBatteryInfo> &devices);
     void setSystemMonitorSampleForTest(const SystemMonitorSample &sample);
     QWidget *desktopWidgetForTest(const QString &id) const;
+    void recordYouTubeDownloadForTest(const QString &title, const QString &filePath, const QString &url, bool mp3);
     int shortcutDropDirectionForTest() const;
     void setPrimaryFullscreenForTest(bool fullscreen);
     QRectF paintedShellForTest() const;

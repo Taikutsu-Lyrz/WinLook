@@ -89,6 +89,8 @@ qt_add_executable(WinLook WIN32
     src/peripheral_battery.h
     src/screen_tools.cpp
     src/screen_tools.h
+    src/youtube_downloader.cpp
+    src/youtube_downloader.h
     src/local_plugin.cpp
     src/local_plugin.h
     "${plugin_digests}"
@@ -133,7 +135,7 @@ target_compile_definitions(WinLook PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
     WINLOOK_VERSION="${PROJECT_VERSION}" WINLOOK_UPDATE_REPOSITORY="${WINLOOK_UPDATE_REPOSITORY}"
     WINLOOK_UPDATE_SIGNER_SHA256="${WINLOOK_UPDATE_SIGNER_SHA256}")
 target_link_libraries(WinLook PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network winlook_yaml cfgmgr32 gdi32
-    crypt32 dwmapi dxva2 imagehlp iphlpapi netapi32 oleacc wbemuuid windowsapp ole32 oleaut32 shell32 taskschd uuid winmm wintrust wtsapi32 xaudio2
+    crypt32 dwmapi dxva2 hid imagehlp iphlpapi netapi32 oleacc setupapi wbemuuid windowsapp ole32 oleaut32 shell32 taskschd uuid winmm wintrust wtsapi32 xaudio2
     mfuuid)
 file(GLOB_RECURSE DESIGN_ASSETS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/*.svg")

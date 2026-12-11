@@ -40,6 +40,15 @@ compile_commands.json
 *.ini
 *.tmp
 
+# Local media downloads and cookie files (never commit auth cookies)
+*cookies*.txt
+*.mp4
+*.mp3
+*.m4a
+*.webm
+*.part
+*.ytdl
+
 # Editor and Windows metadata
 /.vs/
 /.vscode/

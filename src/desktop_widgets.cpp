@@ -468,16 +468,19 @@ public:
         if (retryConnect) {
             lastConnectAttempt.start();
             lhmAvailable = probeNamespace(L"root\\LibreHardwareMonitor");
-            if (!lhmAvailable)
-                ohmAvailable = probeNamespace(L"root\\OpenHardwareMonitor");
-            if (!lhmAvailable && !ohmAvailable)
-                acpiAvailable = probeNamespace(L"root\\WMI");
+            ohmAvailable = probeNamespace(L"root\\OpenHardwareMonitor");
+            acpiAvailable = probeNamespace(L"root\\WMI");
         }
 
-        if (lhmAvailable) {
+        if (lhmAvailable)
             queryHardwareMonitor(L"root\\LibreHardwareMonitor", out);
-        } else if (ohmAvailable) {
-            queryHardwareMonitor(L"root\\OpenHardwareMonitor", out);
+        if (ohmAvailable && (out.cpuTempC < 0 || out.gpuTempC < 0)) {
+            Readings ohmOut;
+            queryHardwareMonitor(L"root\\OpenHardwareMonitor", ohmOut);
+            if (out.cpuTempC < 0 && ohmOut.cpuTempC >= 0)
+                out.cpuTempC = ohmOut.cpuTempC;
+            if (out.gpuTempC < 0 && ohmOut.gpuTempC >= 0)
+                out.gpuTempC = ohmOut.gpuTempC;
         }
         if (out.cpuTempC < 0 && acpiAvailable)
             out.cpuTempC = queryAcpiThermalZone();
@@ -628,6 +631,408 @@ private:
     bool lhmAvailable = false;
     bool ohmAvailable = false;
     bool acpiAvailable = false;
+};
+
+// ---------- Zero-admin Shared Memory thermal readers (HWiNFO64, MSI Afterburner, AIDA64) ----------
+class SharedMemoryThermalReader {
+public:
+    struct Readings {
+        int cpuTempC = -1;
+        int gpuTempC = -1;
+    };
+
+    static Readings read()
+    {
+        Readings out;
+        readHwinfo(out);
+        if (out.cpuTempC < 0 || out.gpuTempC < 0)
+            readAfterburner(out);
+        if (out.cpuTempC < 0 || out.gpuTempC < 0)
+            readAida64(out);
+        return out;
+    }
+
+private:
+#pragma pack(push, 1)
+    struct HwinfoHeader {
+        DWORD signature;
+        DWORD version;
+        DWORD revision;
+        qint64 pollTime;
+        DWORD offsetOfSensorSection;
+        DWORD sizeOfSensorElement;
+        DWORD numSensorElements;
+        DWORD offsetOfReadingSection;
+        DWORD sizeOfReadingElement;
+        DWORD numReadingElements;
+    };
+
+    struct HwinfoReadingPrefix {
+        DWORD readingType; // 1 = TEMP
+        DWORD sensorIndex;
+        DWORD readingId;
+        char labelOrig[128];
+        char labelUser[128];
+        char unit[16];
+        double value;
+    };
+
+    struct MahmHeader {
+        DWORD signature; // 'MAHM' = 0x4D41484D
+        DWORD version;
+        DWORD headerSize;
+        DWORD numEntries;
+        DWORD entrySize;
+        DWORD time;
+    };
+
+    struct MahmEntryPrefix {
+        char srcName[MAX_PATH];
+        char srcUnits[MAX_PATH];
+        char localizedSrcName[MAX_PATH];
+        char localizedSrcUnits[MAX_PATH];
+        char recommendedFormat[MAX_PATH];
+        float data;
+    };
+#pragma pack(pop)
+
+    static int cpuLabelPriority(const QString &label)
+    {
+        if (label.contains(QStringLiteral("Tctl/Tdie"), Qt::CaseInsensitive) ||
+            label.contains(QStringLiteral("CPU Package"), Qt::CaseInsensitive) ||
+            label.compare(QStringLiteral("CPU temperature"), Qt::CaseInsensitive) == 0)
+            return 4;
+        if (label.contains(QStringLiteral("CPU (Tdie)"), Qt::CaseInsensitive) ||
+            label.contains(QStringLiteral("CPU Die"), Qt::CaseInsensitive) ||
+            label.contains(QStringLiteral("Core Average"), Qt::CaseInsensitive) ||
+            label.contains(QStringLiteral("Core Temperatures"), Qt::CaseInsensitive))
+            return 3;
+        if (label.contains(QStringLiteral("CPU"), Qt::CaseInsensitive) &&
+            !label.contains(QStringLiteral("GPU"), Qt::CaseInsensitive) &&
+            !label.contains(QStringLiteral("Fan"), Qt::CaseInsensitive))
+            return 2;
+        return -1;
+    }
+
+    static int gpuLabelPriority(const QString &label)
+    {
+        if (label.compare(QStringLiteral("GPU temperature"), Qt::CaseInsensitive) == 0 ||
+            label.contains(QStringLiteral("GPU Core"), Qt::CaseInsensitive) ||
+            label.contains(QStringLiteral("GPU Edge"), Qt::CaseInsensitive))
+            return 3;
+        if (label.contains(QStringLiteral("GPU Temperature"), Qt::CaseInsensitive))
+            return 2;
+        return -1;
+    }
+
+    static void readHwinfo(Readings &out)
+    {
+        const HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Global\\HWiNFO_SENS_SM2");
+        if (!map)
+            return;
+        const void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        if (!view) {
+            CloseHandle(map);
+            return;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        const size_t region = VirtualQuery(view, &mbi, sizeof(mbi)) ? mbi.RegionSize : 0;
+        if (region >= sizeof(HwinfoHeader)) {
+            const auto *hdr = static_cast<const HwinfoHeader *>(view);
+            if (hdr->signature == 0x53695748u && hdr->sizeOfReadingElement >= sizeof(HwinfoReadingPrefix) &&
+                hdr->numReadingElements <= 4096) {
+                const auto *bytes = static_cast<const BYTE *>(view);
+                int bestCpuPrio = -1;
+                int bestGpuPrio = -1;
+                for (DWORD i = 0; i < hdr->numReadingElements; ++i) {
+                    const size_t off = size_t(hdr->offsetOfReadingSection) + size_t(i) * size_t(hdr->sizeOfReadingElement);
+                    if (off + sizeof(HwinfoReadingPrefix) > region)
+                        break;
+                    const auto *elem = reinterpret_cast<const HwinfoReadingPrefix *>(bytes + off);
+                    if (elem->readingType != 1 || !std::isfinite(elem->value))
+                        continue;
+                    const int c = qRound(elem->value);
+                    if (c < 10 || c > 130)
+                        continue;
+                    const QString label = QString::fromLocal8Bit(elem->labelOrig,
+                        int(strnlen(elem->labelOrig, sizeof(elem->labelOrig))));
+                    if (out.cpuTempC < 0 || bestCpuPrio >= 0) {
+                        const int cp = cpuLabelPriority(label);
+                        if (cp > bestCpuPrio) {
+                            bestCpuPrio = cp;
+                            out.cpuTempC = c;
+                        }
+                    }
+                    if (out.gpuTempC < 0 || bestGpuPrio >= 0) {
+                        const int gp = gpuLabelPriority(label);
+                        if (gp > bestGpuPrio) {
+                            bestGpuPrio = gp;
+                            out.gpuTempC = c;
+                        }
+                    }
+                }
+            }
+        }
+        UnmapViewOfFile(view);
+        CloseHandle(map);
+    }
+
+    static void readAfterburner(Readings &out)
+    {
+        const HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"MAHMSharedMemory");
+        if (!map)
+            return;
+        const void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        if (!view) {
+            CloseHandle(map);
+            return;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        const size_t region = VirtualQuery(view, &mbi, sizeof(mbi)) ? mbi.RegionSize : 0;
+        if (region >= sizeof(MahmHeader)) {
+            const auto *hdr = static_cast<const MahmHeader *>(view);
+            if (hdr->signature == 0x4D41484Du && hdr->entrySize >= sizeof(MahmEntryPrefix) &&
+                hdr->numEntries <= 1024) {
+                const auto *bytes = static_cast<const BYTE *>(view);
+                int bestCpuPrio = -1;
+                int bestGpuPrio = -1;
+                for (DWORD i = 0; i < hdr->numEntries; ++i) {
+                    const size_t off = size_t(hdr->headerSize) + size_t(i) * size_t(hdr->entrySize);
+                    if (off + sizeof(MahmEntryPrefix) > region)
+                        break;
+                    const auto *entry = reinterpret_cast<const MahmEntryPrefix *>(bytes + off);
+                    if (!std::isfinite(entry->data) || entry->data >= 1e6f)
+                        continue;
+                    const int c = qRound(entry->data);
+                    if (c < 10 || c > 130)
+                        continue;
+                    const QString name = QString::fromLocal8Bit(entry->srcName,
+                        int(strnlen(entry->srcName, sizeof(entry->srcName))));
+                    if (!name.contains(QStringLiteral("temp"), Qt::CaseInsensitive))
+                        continue;
+                    if (out.cpuTempC < 0 || bestCpuPrio >= 0) {
+                        const int cp = cpuLabelPriority(name);
+                        if (cp > bestCpuPrio) {
+                            bestCpuPrio = cp;
+                            out.cpuTempC = c;
+                        }
+                    }
+                    if (out.gpuTempC < 0 || bestGpuPrio >= 0) {
+                        const int gp = gpuLabelPriority(name);
+                        if (gp > bestGpuPrio) {
+                            bestGpuPrio = gp;
+                            out.gpuTempC = c;
+                        }
+                    }
+                }
+            }
+        }
+        UnmapViewOfFile(view);
+        CloseHandle(map);
+    }
+
+    static void readAida64(Readings &out)
+    {
+        const HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"AIDA64_SensorValues");
+        if (!map)
+            return;
+        const void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        if (!view) {
+            CloseHandle(map);
+            return;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        const size_t region = VirtualQuery(view, &mbi, sizeof(mbi)) ? mbi.RegionSize : 0;
+        const size_t cap = qMin<size_t>(region, 256 * 1024);
+        const auto *raw = static_cast<const char *>(view);
+        const QString xml = QString::fromLocal8Bit(raw, int(strnlen(raw, cap)));
+        UnmapViewOfFile(view);
+        CloseHandle(map);
+        if (xml.isEmpty())
+            return;
+
+        int pos = 0;
+        while ((pos = xml.indexOf(QStringLiteral("<temp>"), pos, Qt::CaseInsensitive)) >= 0) {
+            const int end = xml.indexOf(QStringLiteral("</temp>"), pos, Qt::CaseInsensitive);
+            if (end < 0)
+                break;
+            const QString chunk = xml.mid(pos, end - pos);
+            pos = end + 7;
+            const auto extractTag = [&chunk](const QString &tag) -> QString {
+                const QString open = QStringLiteral("<%1>").arg(tag);
+                const QString close = QStringLiteral("</%1>").arg(tag);
+                const int s = chunk.indexOf(open, 0, Qt::CaseInsensitive);
+                const int e = s >= 0 ? chunk.indexOf(close, s + open.size(), Qt::CaseInsensitive) : -1;
+                return (s >= 0 && e > s) ? chunk.mid(s + open.size(), e - s - open.size()).trimmed() : QString();
+            };
+            const QString id = extractTag(QStringLiteral("id"));
+            const QString label = extractTag(QStringLiteral("label"));
+            bool ok = false;
+            const int val = qRound(extractTag(QStringLiteral("value")).toDouble(&ok));
+            if (!ok || val < 10 || val > 130)
+                continue;
+            if (out.cpuTempC < 0 && (id.compare(QStringLiteral("TCPUDIO"), Qt::CaseInsensitive) == 0 ||
+                                     id.compare(QStringLiteral("TCPUPKG"), Qt::CaseInsensitive) == 0 ||
+                                     id.compare(QStringLiteral("TCPU"), Qt::CaseInsensitive) == 0 ||
+                                     cpuLabelPriority(label) > 0)) {
+                out.cpuTempC = val;
+            }
+            if (out.gpuTempC < 0 && (id.startsWith(QStringLiteral("TGPU"), Qt::CaseInsensitive) ||
+                                     gpuLabelPriority(label) > 0)) {
+                out.gpuTempC = val;
+            }
+        }
+    }
+};
+
+// ---------- Official AMD Ryzen Master SDK reader (used automatically when WinLook runs elevated) ----------
+class AmdRyzenMasterReader {
+public:
+    ~AmdRyzenMasterReader() { shutdown(); }
+
+    int readCpuTemperatureC()
+    {
+        if (!initialized)
+            init();
+        if (!cpuDevice)
+            return -1;
+        double temp = -1.0;
+        if (cpuDevice->GetCurrentTemperature(temp) == 0 && std::isfinite(temp)) {
+            const int c = qRound(temp);
+            if (c >= 10 && c <= 130)
+                return c;
+        }
+        return -1;
+    }
+
+private:
+    struct RmDevice {
+        virtual bool Init(unsigned long) = 0;
+        virtual bool UnInit() = 0;
+        virtual const wchar_t *GetName() = 0;
+        virtual const wchar_t *GetDescription() = 0;
+        virtual const wchar_t *GetVendor() = 0;
+        virtual const wchar_t *GetRole() = 0;
+        virtual const wchar_t *GetClassName() = 0;
+        virtual int GetType() = 0;
+        virtual unsigned long GetIndex() = 0;
+        virtual ~RmDevice() = default;
+    };
+
+    struct RmCpuEx : RmDevice {
+        virtual int GetL1DataCache(void *) = 0;
+        virtual int GetL1InstructionCache(void *) = 0;
+        virtual int GetL2Cache(void *) = 0;
+        virtual int GetL3Cache(void *) = 0;
+        virtual int GetCoreCount(unsigned int &) = 0;
+        virtual int GetCorePark(unsigned int &) = 0;
+        virtual const wchar_t *GetPackage() = 0;
+        virtual int GetCPUParameters(void *) = 0;
+        virtual int GetChipsetName(wchar_t *) = 0;
+        virtual int GetFamily(unsigned long &) = 0;
+        virtual int GetStepping(unsigned long &) = 0;
+        virtual int GetModel(unsigned long &) = 0;
+        virtual int GetBaseFamily(unsigned long &) = 0;
+        virtual int GetExtendedFamily(unsigned long &) = 0;
+        virtual int GetBaseModel(unsigned long &) = 0;
+        virtual int GetExtendedModel(unsigned long &) = 0;
+        virtual const wchar_t *GetRevision() = 0;
+        virtual int GetInstructionSets(void *) = 0;
+        virtual int GetCurrentFrequency(double &) = 0;
+        virtual int GetEffectiveFrequency(double *, bool *) = 0;
+        virtual int GetCurrentVoltage(unsigned int, double &) = 0;
+        virtual int IsOverClockable(bool &) = 0;
+        virtual int GetCurrentFID(unsigned int, unsigned int &) = 0;
+        virtual int GetCurrentDID(unsigned int, unsigned int &) = 0;
+        virtual int GetCurrentVIDIndex(unsigned int, unsigned int &) = 0;
+        virtual int GetVoltagebyVID(unsigned int, double &) = 0;
+        virtual int GetVIDbyVoltage(double, unsigned int &) = 0;
+        virtual int GetFrequencybyFID(unsigned int, unsigned int, double &) = 0;
+        virtual int GetFIDbyFrequency(double, unsigned int, unsigned int &) = 0;
+        virtual int GetFrequencybyDID(unsigned int, unsigned int, double &) = 0;
+        virtual int GetCurrentPState(unsigned int &) = 0;
+        virtual int GetPstateMaxVal(unsigned int &) = 0;
+        virtual int GetCurPstateLimit(unsigned int &) = 0;
+        virtual int GetVDDCR_SOC(double &) = 0;
+        virtual int GetCurrentTemperature(double &fTemperature) = 0;
+    };
+
+    struct RmDeviceManager {
+        virtual bool Init(const char *, bool) = 0;
+        virtual bool UnInit() = 0;
+        virtual RmDevice *GetDevice(int eDeviceType, unsigned long uIndex) = 0;
+        virtual RmDevice *GetDevice(unsigned long uIndex) = 0;
+        virtual unsigned long GetDeviceCount(int eDeviceType) = 0;
+        virtual unsigned long GetDeviceCount(const wchar_t *pszClassName) = 0;
+        virtual unsigned long GetTotalDeviceCount() = 0;
+    };
+
+    struct RmPlatform {
+        virtual bool Init(const char *pszBoardVendor, bool bUseCPUOnly) = 0;
+        virtual bool UnInit() = 0;
+        virtual RmDeviceManager &GetIDeviceManager() = 0;
+    };
+
+    static bool isElevated()
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+            return false;
+        TOKEN_ELEVATION elev{};
+        DWORD size = 0;
+        const bool ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &size) && elev.TokenIsElevated != 0;
+        CloseHandle(token);
+        return ok;
+    }
+
+    void init()
+    {
+        initialized = true;
+        if (!isElevated())
+            return;
+        QStringList candidates;
+        if (const QString sdkEnv = qEnvironmentVariable("AMDRMSDKPATH").trimmed(); !sdkEnv.isEmpty())
+            candidates.append(sdkEnv + QStringLiteral("\\bin\\Platform.dll"));
+        candidates.append(QStringLiteral("C:\\Program Files\\AMD\\RyzenMasterSDK\\bin\\Platform.dll"));
+        for (const auto &path : candidates) {
+            if (!QFileInfo::exists(path))
+                continue;
+            const auto wide = path.toStdWString();
+            dll = LoadLibraryExW(wide.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (dll)
+                break;
+        }
+        if (!dll)
+            return;
+        using GetPlatformFn = RmPlatform &(*)();
+        const auto getPlatform = reinterpret_cast<GetPlatformFn>(GetProcAddress(dll, "GetPlatform"));
+        if (!getPlatform)
+            return;
+        RmPlatform &plat = getPlatform();
+        if (!plat.Init(nullptr, true))
+            return;
+        platform = &plat;
+        auto *dev = plat.GetIDeviceManager().GetDevice(0 /*dtCPU*/, 0);
+        cpuDevice = static_cast<RmCpuEx *>(dev);
+    }
+
+    void shutdown()
+    {
+        cpuDevice = nullptr;
+        if (platform) {
+            platform->UnInit();
+            platform = nullptr;
+        }
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+
+    bool initialized = false;
+    HMODULE dll = nullptr;
+    RmPlatform *platform = nullptr;
+    RmCpuEx *cpuDevice = nullptr;
 };
 
 // ---------- Anti-cheat-safe read-only Active Game FPS Monitor (RTSS Shared Memory + Windows DXGI ETW) ----------
@@ -1099,6 +1504,19 @@ public:
                 out.gpuTempC = nvidiaNvml.readTemperatureC();
         }
 
+        // Zero-admin shared memory sensors (HWiNFO64, MSI Afterburner, AIDA64) if CPU or GPU temp still missing.
+        if ((wantCpuTemp && out.cpuTempC < 0) || (wantGpuTemp && out.gpuTempC < 0)) {
+            const auto shm = SharedMemoryThermalReader::read();
+            if (wantCpuTemp && out.cpuTempC < 0 && shm.cpuTempC >= 0)
+                out.cpuTempC = shm.cpuTempC;
+            if (wantGpuTemp && out.gpuTempC < 0 && shm.gpuTempC >= 0)
+                out.gpuTempC = shm.gpuTempC;
+        }
+
+        // Official AMD Ryzen Master SDK when WinLook runs elevated on Ryzen CPUs.
+        if (wantCpuTemp && out.cpuTempC < 0)
+            out.cpuTempC = ryzenMaster.readCpuTemperatureC();
+
         // WMI fallback (LibreHardwareMonitor / OpenHardwareMonitor / ACPI) if CPU or GPU temp still missing.
         if ((wantCpuTemp && out.cpuTempC < 0) || (wantGpuTemp && out.gpuTempC < 0)) {
             const auto wmi = wmiThermal.read();
@@ -1238,6 +1656,7 @@ private:
     PrimaryGpuInfo gpuInfo;
     AmdAdlTemperatureReader amdAdl;
     NvidiaNvmlTemperatureReader nvidiaNvml;
+    AmdRyzenMasterReader ryzenMaster;
     WmiThermalReader wmiThermal;
     ActiveFpsMonitor fpsMonitor;
     PDH_HQUERY pdhQuery = nullptr;
@@ -1361,14 +1780,31 @@ public:
     std::function<void()> sizeChanged;
     std::function<void()> toggleLockRequested;
     std::function<void(WidgetLayer)> layerRequested;
+    std::function<void(WidgetBackdrop)> backdropRequested;
+    std::function<void(SystemMonitorStyle)> monitorStyleRequested;
     std::function<void()> resetPositionRequested;
     std::function<void()> resetSizeRequested;
     std::function<void()> customizeRequested;
     std::function<void()> removeRequested;
 
+    void setMonitorStyleForMenu(SystemMonitorStyle style, bool showMenu)
+    {
+        menuMonitorStyle = style;
+        hasMonitorStyleMenu = showMenu;
+    }
+
 protected:
     virtual QSize contentSize() const = 0;
     virtual void paintContent(QPainter &painter, const QRectF &box) = 0;
+
+    void drawOverlayText(QPainter &painter, const QRectF &rect, Qt::Alignment alignment, const QString &text, const QColor &ink) const
+    {
+        if (backdrop == WidgetBackdrop::Transparent || backdrop == WidgetBackdrop::Minimal) {
+            const QColor shadow = theme.dark ? QColor(0, 0, 0, 165) : QColor(255, 255, 255, 165);
+            drawCrispText(painter, rect.translated(0.0, 1.0), alignment, text, shadow);
+        }
+        drawCrispText(painter, rect, alignment, text, ink);
+    }
 
     void applyNativeWindowLayer()
     {
@@ -1613,6 +2049,48 @@ protected:
             });
         }
 
+        auto *backdropMenu = menu.addMenu(QStringLiteral("Background style"));
+        backdropMenu->setStyleSheet(menu.styleSheet());
+        auto *backdropGroup = new QActionGroup(backdropMenu);
+        const std::array<std::pair<WidgetBackdrop, const char *>, 4> backdropChoices{{
+            {WidgetBackdrop::Solid, "Solid card"},
+            {WidgetBackdrop::Translucent, "Translucent"},
+            {WidgetBackdrop::Minimal, "Minimal"},
+            {WidgetBackdrop::Transparent, "Transparent"}
+        }};
+        for (const auto &[style, label] : backdropChoices) {
+            auto *act = backdropMenu->addAction(QString::fromLatin1(label));
+            act->setCheckable(true);
+            act->setChecked(backdrop == style);
+            backdropGroup->addAction(act);
+            QObject::connect(act, &QAction::triggered, this, [this, style] {
+                if (backdropRequested)
+                    backdropRequested(style);
+            });
+        }
+
+        if (hasMonitorStyleMenu) {
+            auto *styleMenu = menu.addMenu(QStringLiteral("Display style"));
+            styleMenu->setStyleSheet(menu.styleSheet());
+            auto *styleGroup = new QActionGroup(styleMenu);
+            const std::array<std::pair<SystemMonitorStyle, const char *>, 4> styleChoices{{
+                {SystemMonitorStyle::Bars, "Bars"},
+                {SystemMonitorStyle::Rings, "Pie & rings"},
+                {SystemMonitorStyle::Line, "Line graph"},
+                {SystemMonitorStyle::MinimalText, "Minimal text"}
+            }};
+            for (const auto &[style, label] : styleChoices) {
+                auto *act = styleMenu->addAction(QString::fromLatin1(label));
+                act->setCheckable(true);
+                act->setChecked(menuMonitorStyle == style);
+                styleGroup->addAction(act);
+                QObject::connect(act, &QAction::triggered, this, [this, style] {
+                    if (monitorStyleRequested)
+                        monitorStyleRequested(style);
+                });
+            }
+        }
+
         if (resizable && customContent.isValid()) {
             menu.addAction(QStringLiteral("Reset size"), this, [this] {
                 if (resetSizeRequested)
@@ -1646,7 +2124,7 @@ protected:
         const QRectF box = QRectF(rect()).adjusted(shadowPad, shadowPad, -shadowPad, -shadowPad);
         const qreal radius = compact ? qMin(20.0, box.height() / 2.0) : 22.0;
 
-        if (backdrop != WidgetBackdrop::Minimal) {
+        if (backdrop == WidgetBackdrop::Solid || backdrop == WidgetBackdrop::Translucent) {
             for (int layerIdx = 7; layerIdx >= 1; layerIdx -= 2) {
                 const qreal spread = layerIdx * 0.9;
                 const int alpha = theme.dark ? 8 : 6;
@@ -1660,13 +2138,22 @@ protected:
                 border.setAlpha(theme.dark ? 185 : 195);
             }
             drawRounded(painter, box, fill, radius, border);
-        } else {
+        } else if (backdrop == WidgetBackdrop::Minimal) {
             // Minimal backdrop: keep a subtle hit target and hover frame so it remains easy to drag/resize.
             QColor fill = theme.shell;
             fill.setAlpha(hovered || dragging || resizing ? (theme.dark ? 110 : 120) : 14);
             QColor border = theme.outline;
             border.setAlpha(hovered || dragging || resizing ? 150 : 0);
             drawRounded(painter, box, fill, radius, border.alpha() > 0 ? border : QColor());
+        } else {
+            // Transparent backdrop: completely invisible at rest; keep a 1-alpha hit target while unlocked so it stays draggable.
+            if (!locked) {
+                const bool activeHandle = hovered || dragging || resizing;
+                QColor fill(0, 0, 0, activeHandle ? 24 : 1);
+                QColor border = theme.outline;
+                border.setAlpha(activeHandle ? 120 : 0);
+                drawRounded(painter, box, fill, radius, border.alpha() > 0 ? border : QColor());
+            }
         }
 
         paintContent(painter, box);
@@ -1710,6 +2197,8 @@ protected:
     QSize minContent{140, 52};
     QSize maxContent{720, 340};
     QSize customContent;
+    bool hasMonitorStyleMenu = false;
+    SystemMonitorStyle menuMonitorStyle = SystemMonitorStyle::Bars;
 };
 
 class SystemMonitorOverlay final : public DesktopOverlayBase {
@@ -1736,6 +2225,15 @@ public:
         updateGeometryAndPaint();
     }
 
+    void setDisplayStyle(SystemMonitorStyle next)
+    {
+        displayStyle = next;
+        setMonitorStyleForMenu(next, true);
+        updateGeometryAndPaint();
+    }
+
+    SystemMonitorStyle currentDisplayStyle() const { return displayStyle; }
+
     void pushSample(const SystemMonitorSample &next)
     {
         sample = next;
@@ -1743,7 +2241,7 @@ public:
             if (value < 0)
                 return;
             series.append(qBound(0, value, 100));
-            while (series.size() > 24)
+            while (series.size() > 36)
                 series.removeFirst();
         };
         record(cpuHistory, next.cpuPercent);
@@ -1776,9 +2274,25 @@ protected:
             }
             return {qMax(150, totalW), 44};
         }
-        const int barRows = barRowCount();
+        const int metricCount = qMax(1, barRowCount());
         const int telemetryRows = int(showNet) + int(showFps);
-        const int totalH = 42 + qMax(1, barRows) * 44 + telemetryRows * 30 + (telemetryRows > 0 ? 6 : 0) + 8;
+        const int extraSep = telemetryRows > 0 ? 8 : 0;
+        if (displayStyle == SystemMonitorStyle::Rings) {
+            const int cols = metricCount == 1 ? 1 : 2;
+            const int gridRows = (metricCount + cols - 1) / cols;
+            const int w = cols == 1 ? 176 : 286;
+            const int h = 42 + gridRows * 96 + telemetryRows * 28 + extraSep + 8;
+            return {w, h};
+        }
+        if (displayStyle == SystemMonitorStyle::Line) {
+            const int h = 42 + metricCount * 62 + telemetryRows * 28 + extraSep + 8;
+            return {296, h};
+        }
+        if (displayStyle == SystemMonitorStyle::MinimalText) {
+            const int h = 40 + metricCount * 26 + telemetryRows * 26 + extraSep + 8;
+            return {264, h};
+        }
+        const int totalH = 42 + metricCount * 44 + telemetryRows * 30 + (telemetryRows > 0 ? 6 : 0) + 8;
         return {286, totalH};
     }
 
@@ -1812,13 +2326,13 @@ protected:
                 if (!s.label.isEmpty()) {
                     const qreal lw = lm.horizontalAdvance(s.label) + 4.0;
                     painter.setFont(labelFont);
-                    drawCrispText(painter, QRectF(curX, box.top(), lw, box.height()),
-                                  Qt::AlignLeft | Qt::AlignVCenter, s.label, theme.subtle);
+                    drawOverlayText(painter, QRectF(curX, box.top(), lw, box.height()),
+                                    Qt::AlignLeft | Qt::AlignVCenter, s.label, theme.subtle);
                     curX += lw + 2.0;
                 }
                 painter.setFont(valueFont);
-                drawCrispText(painter, QRectF(curX, box.top(), qMax(10.0, x + slotW - curX - 8.0), box.height()),
-                              Qt::AlignRight | Qt::AlignVCenter, s.value, s.valueColor);
+                drawOverlayText(painter, QRectF(curX, box.top(), qMax(10.0, x + slotW - curX - 8.0), box.height()),
+                                Qt::AlignRight | Qt::AlignVCenter, s.value, s.valueColor);
                 if (i + 1 < slotsList.size()) {
                     painter.setPen(QPen(theme.outline, 1));
                     const qreal sepX = x + slotW - 1.0;
@@ -1832,8 +2346,8 @@ protected:
         const qreal inset = 16.0;
         const QRectF headerRect(box.left() + inset, box.top() + 12.0, box.width() - 2 * inset, 20.0);
         painter.setFont(uiFont(12, QFont::Bold));
-        drawCrispText(painter, headerRect, Qt::AlignLeft | Qt::AlignVCenter,
-                      QStringLiteral("System Monitor"), theme.foreground);
+        drawOverlayText(painter, headerRect, Qt::AlignLeft | Qt::AlignVCenter,
+                        QStringLiteral("System Monitor"), theme.foreground);
         QString badge;
         if (layer == WidgetLayer::GameOverlay)
             badge = locked ? QStringLiteral("Game HUD · Locked") : QStringLiteral("Game HUD");
@@ -1843,12 +2357,13 @@ protected:
             badge = QStringLiteral("Desktop");
         if (!badge.isEmpty()) {
             painter.setFont(uiFont(10, QFont::DemiBold));
-            drawCrispText(painter, headerRect, Qt::AlignRight | Qt::AlignVCenter, badge, theme.subtle);
+            drawOverlayText(painter, headerRect, Qt::AlignRight | Qt::AlignVCenter, badge, theme.subtle);
         }
 
         struct MetricItem {
             QString name;
             QString detail;
+            QString shortDetail;
             QString readout;
             QColor readoutColor;
             int percent;
@@ -1858,13 +2373,18 @@ protected:
         QVector<MetricItem> items;
         if (showCpu || showCpuTemp) {
             QString readout;
+            QString shortSub;
             if (showCpu && showCpuTemp) {
                 const QString pct = sample.cpuPercent >= 0 ? QStringLiteral("%1%").arg(sample.cpuPercent) : QStringLiteral("—");
-                readout = sample.cpuTempC >= 0 ? QStringLiteral("%1 · %2°C").arg(pct).arg(sample.cpuTempC) : pct;
+                readout = sample.cpuTempC >= 0 ? QStringLiteral("%1 · %2°C").arg(pct).arg(sample.cpuTempC)
+                                               : QStringLiteral("%1 · --°C").arg(pct);
+                shortSub = sample.cpuTempC >= 0 ? QStringLiteral("%1°C").arg(sample.cpuTempC) : QStringLiteral("--°C");
             } else if (showCpu) {
                 readout = sample.cpuPercent >= 0 ? QStringLiteral("%1%").arg(sample.cpuPercent) : QStringLiteral("—");
+                shortSub = QStringLiteral("Load");
             } else {
-                readout = sample.cpuTempC >= 0 ? QStringLiteral("%1°C").arg(sample.cpuTempC) : QStringLiteral("N/A");
+                readout = sample.cpuTempC >= 0 ? QStringLiteral("%1°C").arg(sample.cpuTempC) : QStringLiteral("--°C");
+                shortSub = readout;
             }
             const int pctVal = showCpu ? sample.cpuPercent
                                        : (sample.cpuTempC >= 0 ? qBound(0, sample.cpuTempC, 100) : -1);
@@ -1874,14 +2394,16 @@ protected:
                                : (pctVal >= 0 ? theme.foreground : theme.subtle);
             items.append({QStringLiteral("CPU"),
                           showCpu ? QStringLiteral("Processor") : QStringLiteral("Temperature"),
-                          readout, ink, pctVal, accent, showCpu ? &cpuHistory : nullptr});
+                          shortSub, readout, ink, pctVal, accent, showCpu ? &cpuHistory : nullptr});
         }
         if (showRam) {
             const auto ramDetail = sample.ramTotalGb > 0.0
                 ? QStringLiteral("%1 / %2 GB").arg(sample.ramUsedGb, 0, 'f', 1).arg(sample.ramTotalGb, 0, 'f', 1)
                 : QStringLiteral("Memory");
+            const auto ramShort = sample.ramTotalGb > 0.0
+                ? QStringLiteral("%1 GB").arg(sample.ramUsedGb, 0, 'f', 1) : QStringLiteral("Memory");
             const QString readout = sample.ramPercent >= 0 ? QStringLiteral("%1%").arg(sample.ramPercent) : QStringLiteral("N/A");
-            items.append({QStringLiteral("RAM"), ramDetail, readout,
+            items.append({QStringLiteral("RAM"), ramDetail, ramShort, readout,
                           sample.ramPercent >= 0 ? theme.foreground : theme.subtle,
                           sample.ramPercent,
                           sample.ramPercent >= 0 ? loadColor(sample.ramPercent) : theme.subtle,
@@ -1890,13 +2412,17 @@ protected:
         if (showGpu || showGpuTemp) {
             const auto gpuDetail = !sample.gpuName.isEmpty() ? sample.gpuName : QStringLiteral("Graphics");
             QString readout;
+            QString shortSub;
             if (showGpu && showGpuTemp) {
                 const QString pct = sample.gpuAvailable ? QStringLiteral("%1%").arg(sample.gpuPercent) : QStringLiteral("—");
                 readout = sample.gpuTempC >= 0 ? QStringLiteral("%1 · %2°C").arg(pct).arg(sample.gpuTempC) : pct;
+                shortSub = sample.gpuTempC >= 0 ? QStringLiteral("%1°C").arg(sample.gpuTempC) : QStringLiteral("GPU");
             } else if (showGpu) {
                 readout = sample.gpuAvailable ? QStringLiteral("%1%").arg(sample.gpuPercent) : QStringLiteral("N/A");
+                shortSub = QStringLiteral("Load");
             } else {
                 readout = sample.gpuTempC >= 0 ? QStringLiteral("%1°C").arg(sample.gpuTempC) : QStringLiteral("N/A");
+                shortSub = readout;
             }
             const int pctVal = showGpu ? (sample.gpuAvailable ? sample.gpuPercent : -1)
                                        : (sample.gpuTempC >= 0 ? qBound(0, sample.gpuTempC, 100) : -1);
@@ -1904,103 +2430,240 @@ protected:
                                           : (sample.gpuTempC >= 0 ? tempColor(sample.gpuTempC) : theme.subtle);
             const QColor ink = (showGpuTemp && sample.gpuTempC >= 80) ? tempColor(sample.gpuTempC)
                                : (pctVal >= 0 ? theme.foreground : theme.subtle);
-            items.append({QStringLiteral("GPU"), gpuDetail, readout, ink, pctVal, accent,
+            items.append({QStringLiteral("GPU"), gpuDetail, shortSub, readout, ink, pctVal, accent,
                           showGpu ? &gpuHistory : nullptr});
         }
         if (showVram) {
             const auto vramDetail = sample.vramAvailable && sample.vramTotalGb > 0.0
                 ? QStringLiteral("%1 / %2 GB").arg(sample.vramUsedGb, 0, 'f', 1).arg(sample.vramTotalGb, 0, 'f', 1)
                 : QStringLiteral("Dedicated memory");
+            const auto vramShort = sample.vramAvailable && sample.vramTotalGb > 0.0
+                ? QStringLiteral("%1 GB").arg(sample.vramUsedGb, 0, 'f', 1) : QStringLiteral("VRAM");
             const QString readout = sample.vramAvailable && sample.vramPercent >= 0
                 ? QStringLiteral("%1%").arg(sample.vramPercent) : QStringLiteral("N/A");
-            items.append({QStringLiteral("VRAM"), vramDetail, readout,
+            items.append({QStringLiteral("VRAM"), vramDetail, vramShort, readout,
                           sample.vramAvailable ? theme.foreground : theme.subtle,
                           sample.vramAvailable ? sample.vramPercent : -1,
                           sample.vramAvailable ? loadColor(sample.vramPercent) : theme.subtle,
                           &vramHistory});
         }
         if (items.isEmpty() && !showNet && !showFps) {
-            items.append({QStringLiteral("CPU"), QStringLiteral("Processor"),
+            items.append({QStringLiteral("CPU"), QStringLiteral("Processor"), QStringLiteral("Load"),
                           sample.cpuPercent >= 0 ? QStringLiteral("%1%").arg(sample.cpuPercent) : QStringLiteral("—"),
                           theme.foreground, sample.cpuPercent,
                           sample.cpuPercent >= 0 ? loadColor(sample.cpuPercent) : theme.subtle, &cpuHistory});
         }
 
         qreal y = box.top() + 42.0;
-        for (const auto &item : items) {
-            const QRectF rowRect(box.left() + inset, y, box.width() - 2 * inset, 36.0);
-            painter.setFont(uiFont(12, QFont::Bold));
-            const int nameW = qMax(42, QFontMetrics(painter.font()).horizontalAdvance(item.name) + 6);
-            drawCrispText(painter, QRectF(rowRect.left(), rowRect.top(), nameW, 18.0),
-                          Qt::AlignLeft | Qt::AlignVCenter, item.name, theme.foreground);
-
-            const int valW = QFontMetrics(painter.font()).horizontalAdvance(item.readout) + 4;
-            drawCrispText(painter, QRectF(rowRect.right() - valW, rowRect.top(), valW, 18.0),
-                          Qt::AlignRight | Qt::AlignVCenter, item.readout, item.readoutColor);
-
-            painter.setFont(uiFont(10));
-            const qreal detailW = qMax<qreal>(0.0, rowRect.width() - nameW - valW - 8.0);
-            const auto elidedDetail = QFontMetrics(painter.font()).elidedText(item.detail, Qt::ElideRight, qFloor(detailW));
-            drawCrispText(painter, QRectF(rowRect.left() + nameW + 2.0, rowRect.top() + 1.0, detailW, 17.0),
-                          Qt::AlignLeft | Qt::AlignVCenter, elidedDetail, theme.subtle);
-
-            // Progress bar + mini live sparkline side by side.
-            const qreal barY = rowRect.top() + 24.0;
-            const bool hasSpark = item.history && item.history->size() >= 2;
-            const qreal sparkW = hasSpark ? 54.0 : 0.0;
-            const qreal barW = rowRect.width() - (hasSpark ? sparkW + 10.0 : 0.0);
-            const QRectF track(rowRect.left(), barY, barW, 7.0);
-            drawRounded(painter, track, theme.track, 3.5);
-            if (item.percent > 0) {
-                const qreal fillW = qMax<qreal>(6.0, track.width() * item.percent / 100.0);
-                drawRounded(painter, QRectF(track.left(), track.top(), qMin(track.width(), fillW), track.height()),
-                            item.barAccent, 3.5);
-            }
-            if (hasSpark) {
-                const QRectF sparkRect(rowRect.right() - sparkW, rowRect.top() + 18.0, sparkW, 15.0);
-                QPainterPath spark;
-                const auto &pts = *item.history;
-                for (int i = 0; i < pts.size(); ++i) {
-                    const qreal px = sparkRect.left() + sparkRect.width() * i / qMax(1, int(pts.size()) - 1);
-                    const qreal py = sparkRect.bottom() - sparkRect.height() * pts[i] / 100.0;
-                    if (i == 0)
-                        spark.moveTo(px, py);
-                    else
-                        spark.lineTo(px, py);
-                }
+        if (displayStyle == SystemMonitorStyle::Rings) {
+            const int cols = items.size() == 1 ? 1 : 2;
+            const qreal cellW = (box.width() - 2 * inset) / cols;
+            const qreal cellH = 92.0;
+            for (int idx = 0; idx < items.size(); ++idx) {
+                const auto &item = items[idx];
+                const int col = idx % cols;
+                const int rowIdx = idx / cols;
+                const QRectF cell(box.left() + inset + col * cellW, y + rowIdx * 96.0, cellW, cellH);
+                const qreal diameter = 54.0;
+                const QRectF ringRect(cell.center().x() - diameter / 2.0, cell.top() + 2.0, diameter, diameter);
+                const qreal penW = 5.5;
+                QColor trackCol = theme.track;
+                if (backdrop == WidgetBackdrop::Transparent)
+                    trackCol.setAlpha(155);
                 painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(item.barAccent, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                painter.drawPath(spark);
+                painter.setPen(QPen(trackCol, penW, Qt::SolidLine, Qt::RoundCap));
+                painter.drawArc(ringRect.adjusted(penW / 2, penW / 2, -penW / 2, -penW / 2), 0, 360 * 16);
+                if (item.percent > 0) {
+                    const int span = -qRound(qBound(0, item.percent, 100) * 3.6 * 16.0);
+                    painter.setPen(QPen(item.barAccent, penW, Qt::SolidLine, Qt::RoundCap));
+                    painter.drawArc(ringRect.adjusted(penW / 2, penW / 2, -penW / 2, -penW / 2), 90 * 16, span);
+                }
+                const QString centerText = item.percent >= 0 ? QStringLiteral("%1%").arg(item.percent) : QStringLiteral("—");
+                painter.setFont(uiFont(12, QFont::Bold));
+                drawOverlayText(painter, ringRect, Qt::AlignCenter, centerText, item.readoutColor);
+                painter.setFont(uiFont(11, QFont::Bold));
+                drawOverlayText(painter, QRectF(cell.left(), ringRect.bottom() + 4.0, cell.width(), 15.0),
+                                Qt::AlignCenter, item.name, theme.foreground);
+                painter.setFont(uiFont(10));
+                drawOverlayText(painter, QRectF(cell.left(), ringRect.bottom() + 19.0, cell.width(), 14.0),
+                                Qt::AlignCenter, item.shortDetail, theme.subtle);
             }
-            y += 44.0;
+            const int gridRows = (int(items.size()) + cols - 1) / cols;
+            y += gridRows * 96.0;
+        } else if (displayStyle == SystemMonitorStyle::Line) {
+            for (const auto &item : items) {
+                const QRectF rowRect(box.left() + inset, y, box.width() - 2 * inset, 56.0);
+                painter.setFont(uiFont(12, QFont::Bold));
+                const int nameW = qMax(42, QFontMetrics(painter.font()).horizontalAdvance(item.name) + 6);
+                drawOverlayText(painter, QRectF(rowRect.left(), rowRect.top(), nameW, 18.0),
+                                Qt::AlignLeft | Qt::AlignVCenter, item.name, theme.foreground);
+                const int valW = QFontMetrics(painter.font()).horizontalAdvance(item.readout) + 4;
+                drawOverlayText(painter, QRectF(rowRect.right() - valW, rowRect.top(), valW, 18.0),
+                                Qt::AlignRight | Qt::AlignVCenter, item.readout, item.readoutColor);
+                painter.setFont(uiFont(10));
+                const qreal detailW = qMax<qreal>(0.0, rowRect.width() - nameW - valW - 8.0);
+                const auto elidedDetail = QFontMetrics(painter.font()).elidedText(item.detail, Qt::ElideRight, qFloor(detailW));
+                drawOverlayText(painter, QRectF(rowRect.left() + nameW + 2.0, rowRect.top() + 1.0, detailW, 17.0),
+                                Qt::AlignLeft | Qt::AlignVCenter, elidedDetail, theme.subtle);
+
+                const QRectF chart(rowRect.left(), rowRect.top() + 21.0, rowRect.width(), 32.0);
+                QColor chartBg = theme.track;
+                chartBg.setAlpha(backdrop == WidgetBackdrop::Transparent ? 85 : 140);
+                drawRounded(painter, chart, chartBg, 6.0);
+                QColor gridCol = theme.outline;
+                gridCol.setAlpha(90);
+                painter.setPen(QPen(gridCol, 1, Qt::DotLine));
+                painter.drawLine(QPointF(chart.left() + 4.0, chart.center().y()),
+                                 QPointF(chart.right() - 4.0, chart.center().y()));
+
+                const QRectF plot = chart.adjusted(3.0, 4.0, -3.0, -3.0);
+                QVector<int> pts;
+                if (item.history && !item.history->isEmpty())
+                    pts = *item.history;
+                else if (item.percent >= 0)
+                    pts.append(item.percent);
+                if (pts.size() == 1)
+                    pts.append(pts.first());
+                if (pts.size() >= 2) {
+                    QPainterPath linePath;
+                    QPainterPath areaPath;
+                    QPointF lastPt;
+                    for (int i = 0; i < pts.size(); ++i) {
+                        const qreal px = plot.left() + plot.width() * i / qMax(1, int(pts.size()) - 1);
+                        const qreal py = plot.bottom() - plot.height() * qBound(0, pts[i], 100) / 100.0;
+                        if (i == 0) {
+                            linePath.moveTo(px, py);
+                            areaPath.moveTo(px, plot.bottom());
+                            areaPath.lineTo(px, py);
+                        } else {
+                            linePath.lineTo(px, py);
+                            areaPath.lineTo(px, py);
+                        }
+                        lastPt = QPointF(px, py);
+                    }
+                    areaPath.lineTo(lastPt.x(), plot.bottom());
+                    areaPath.closeSubpath();
+                    QLinearGradient fillGrad(plot.topLeft(), plot.bottomLeft());
+                    QColor topCol = item.barAccent;
+                    topCol.setAlpha(92);
+                    QColor botCol = item.barAccent;
+                    botCol.setAlpha(8);
+                    fillGrad.setColorAt(0.0, topCol);
+                    fillGrad.setColorAt(1.0, botCol);
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(fillGrad);
+                    painter.drawPath(areaPath);
+
+                    painter.setBrush(Qt::NoBrush);
+                    painter.setPen(QPen(item.barAccent, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    painter.drawPath(linePath);
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(item.barAccent);
+                    painter.drawEllipse(lastPt, 2.6, 2.6);
+                }
+                y += 62.0;
+            }
+        } else if (displayStyle == SystemMonitorStyle::MinimalText) {
+            y = box.top() + 40.0;
+            for (const auto &item : items) {
+                const QRectF rowRect(box.left() + inset, y, box.width() - 2 * inset, 22.0);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(item.barAccent);
+                painter.drawEllipse(QPointF(rowRect.left() + 4.0, rowRect.center().y()), 3.5, 3.5);
+                painter.setFont(uiFont(11, QFont::Bold));
+                drawOverlayText(painter, QRectF(rowRect.left() + 14.0, rowRect.top(), 46.0, rowRect.height()),
+                                Qt::AlignLeft | Qt::AlignVCenter, item.name, theme.foreground);
+                painter.setFont(uiFont(11, QFont::DemiBold));
+                const QString combined = item.name == QStringLiteral("RAM") || item.name == QStringLiteral("VRAM")
+                    ? QStringLiteral("%1 (%2)").arg(item.shortDetail, item.readout) : item.readout;
+                drawOverlayText(painter, QRectF(rowRect.left() + 62.0, rowRect.top(), rowRect.width() - 62.0, rowRect.height()),
+                                Qt::AlignRight | Qt::AlignVCenter, combined, item.readoutColor);
+                y += 26.0;
+            }
+        } else {
+            for (const auto &item : items) {
+                const QRectF rowRect(box.left() + inset, y, box.width() - 2 * inset, 36.0);
+                painter.setFont(uiFont(12, QFont::Bold));
+                const int nameW = qMax(42, QFontMetrics(painter.font()).horizontalAdvance(item.name) + 6);
+                drawOverlayText(painter, QRectF(rowRect.left(), rowRect.top(), nameW, 18.0),
+                                Qt::AlignLeft | Qt::AlignVCenter, item.name, theme.foreground);
+
+                const int valW = QFontMetrics(painter.font()).horizontalAdvance(item.readout) + 4;
+                drawOverlayText(painter, QRectF(rowRect.right() - valW, rowRect.top(), valW, 18.0),
+                                Qt::AlignRight | Qt::AlignVCenter, item.readout, item.readoutColor);
+
+                painter.setFont(uiFont(10));
+                const qreal detailW = qMax<qreal>(0.0, rowRect.width() - nameW - valW - 8.0);
+                const auto elidedDetail = QFontMetrics(painter.font()).elidedText(item.detail, Qt::ElideRight, qFloor(detailW));
+                drawOverlayText(painter, QRectF(rowRect.left() + nameW + 2.0, rowRect.top() + 1.0, detailW, 17.0),
+                                Qt::AlignLeft | Qt::AlignVCenter, elidedDetail, theme.subtle);
+
+                // Progress bar + mini live sparkline side by side.
+                const qreal barY = rowRect.top() + 24.0;
+                const bool hasSpark = item.history && item.history->size() >= 2;
+                const qreal sparkW = hasSpark ? 54.0 : 0.0;
+                const qreal barW = rowRect.width() - (hasSpark ? sparkW + 10.0 : 0.0);
+                const QRectF track(rowRect.left(), barY, barW, 7.0);
+                QColor trackCol = theme.track;
+                if (backdrop == WidgetBackdrop::Transparent)
+                    trackCol.setAlpha(150);
+                drawRounded(painter, track, trackCol, 3.5);
+                if (item.percent > 0) {
+                    const qreal fillW = qMax<qreal>(6.0, track.width() * item.percent / 100.0);
+                    drawRounded(painter, QRectF(track.left(), track.top(), qMin(track.width(), fillW), track.height()),
+                                item.barAccent, 3.5);
+                }
+                if (hasSpark) {
+                    const QRectF sparkRect(rowRect.right() - sparkW, rowRect.top() + 18.0, sparkW, 15.0);
+                    QPainterPath spark;
+                    const auto &pts = *item.history;
+                    for (int i = 0; i < pts.size(); ++i) {
+                        const qreal px = sparkRect.left() + sparkRect.width() * i / qMax(1, int(pts.size()) - 1);
+                        const qreal py = sparkRect.bottom() - sparkRect.height() * pts[i] / 100.0;
+                        if (i == 0)
+                            spark.moveTo(px, py);
+                        else
+                            spark.lineTo(px, py);
+                    }
+                    painter.setBrush(Qt::NoBrush);
+                    painter.setPen(QPen(item.barAccent, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    painter.drawPath(spark);
+                }
+                y += 44.0;
+            }
         }
 
+        const qreal teleStep = displayStyle == SystemMonitorStyle::MinimalText ? 26.0
+            : (displayStyle == SystemMonitorStyle::Bars ? 30.0 : 28.0);
         if (showNet || showFps) {
             if (!items.isEmpty()) {
-                painter.setPen(QPen(theme.outline, 1));
+                QColor lineCol = theme.outline;
+                if (backdrop == WidgetBackdrop::Transparent)
+                    lineCol.setAlpha(120);
+                painter.setPen(QPen(lineCol, 1));
                 painter.drawLine(QPointF(box.left() + inset, y - 2.0), QPointF(box.right() - inset, y - 2.0));
                 y += 4.0;
             }
             if (showNet) {
-                const QRectF netRow(box.left() + inset, y, box.width() - 2 * inset, 24.0);
+                const QRectF netRow(box.left() + inset, y, box.width() - 2 * inset, 22.0);
                 painter.setFont(uiFont(11, QFont::Bold));
-                drawCrispText(painter, QRectF(netRow.left(), netRow.top(), 38.0, netRow.height()),
-                              Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("NET"), theme.foreground);
+                drawOverlayText(painter, QRectF(netRow.left(), netRow.top(), 38.0, netRow.height()),
+                                Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("NET"), theme.foreground);
                 const QString netText = sample.netAvailable
                     ? QStringLiteral("↓ %1  ↑ %2").arg(formatNetRate(sample.netDownBps, false),
                                                        formatNetRate(sample.netUpBps, false))
                     : QStringLiteral("Offline");
                 painter.setFont(uiFont(11, QFont::DemiBold));
-                drawCrispText(painter, QRectF(netRow.left() + 40.0, netRow.top(), netRow.width() - 40.0, netRow.height()),
-                              Qt::AlignRight | Qt::AlignVCenter, netText,
-                              sample.netAvailable ? theme.foreground : theme.subtle);
-                y += 30.0;
+                drawOverlayText(painter, QRectF(netRow.left() + 40.0, netRow.top(), netRow.width() - 40.0, netRow.height()),
+                                Qt::AlignRight | Qt::AlignVCenter, netText,
+                                sample.netAvailable ? theme.foreground : theme.subtle);
+                y += teleStep;
             }
             if (showFps) {
-                const QRectF fpsRow(box.left() + inset, y, box.width() - 2 * inset, 24.0);
+                const QRectF fpsRow(box.left() + inset, y, box.width() - 2 * inset, 22.0);
                 painter.setFont(uiFont(11, QFont::Bold));
-                drawCrispText(painter, QRectF(fpsRow.left(), fpsRow.top(), 36.0, fpsRow.height()),
-                              Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("FPS"), theme.foreground);
+                drawOverlayText(painter, QRectF(fpsRow.left(), fpsRow.top(), 36.0, fpsRow.height()),
+                                Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("FPS"), theme.foreground);
                 QString fpsVal;
                 QColor valColor = theme.subtle;
                 if (sample.activeFps >= 0) {
@@ -2013,14 +2676,14 @@ protected:
                 }
                 painter.setFont(uiFont(12, QFont::Bold));
                 const int valW = QFontMetrics(painter.font()).horizontalAdvance(fpsVal) + 4;
-                drawCrispText(painter, QRectF(fpsRow.right() - valW, fpsRow.top(), valW, fpsRow.height()),
-                              Qt::AlignRight | Qt::AlignVCenter, fpsVal, valColor);
+                drawOverlayText(painter, QRectF(fpsRow.right() - valW, fpsRow.top(), valW, fpsRow.height()),
+                                Qt::AlignRight | Qt::AlignVCenter, fpsVal, valColor);
                 if (!sample.activeFpsApp.isEmpty()) {
                     painter.setFont(uiFont(10));
                     const qreal appW = qMax<qreal>(0.0, fpsRow.width() - 38.0 - valW - 6.0);
                     const auto elided = QFontMetrics(painter.font()).elidedText(sample.activeFpsApp, Qt::ElideRight, qFloor(appW));
-                    drawCrispText(painter, QRectF(fpsRow.left() + 38.0, fpsRow.top(), appW, fpsRow.height()),
-                                  Qt::AlignLeft | Qt::AlignVCenter, elided, theme.subtle);
+                    drawOverlayText(painter, QRectF(fpsRow.left() + 38.0, fpsRow.top(), appW, fpsRow.height()),
+                                    Qt::AlignLeft | Qt::AlignVCenter, elided, theme.subtle);
                 }
             }
         }
@@ -2109,11 +2772,12 @@ private:
         if (showFps && sample.activeFps < 0 && sample.fpsNeedsAdmin)
             notes.append(QStringLiteral("Run WinLook as Administrator (or run RTSS/Afterburner) to measure game FPS."));
         if (showCpuTemp && sample.cpuTempC < 0)
-            notes.append(QStringLiteral("CPU temperature uses Windows thermal zones or LibreHardwareMonitor if installed."));
+            notes.append(QStringLiteral("CPU temperature reads Windows thermal zones, MSI Afterburner, HWiNFO64 (Shared Memory), LibreHardwareMonitor, or AMD Ryzen Master (when run as Admin)."));
         setToolTip(notes.join(u'\n'));
     }
 
     SystemMonitorSample sample;
+    SystemMonitorStyle displayStyle = SystemMonitorStyle::Bars;
     QVector<int> cpuHistory, ramHistory, gpuHistory, vramHistory;
     bool showCpu = true;
     bool showCpuTemp = true;
@@ -2165,7 +2829,7 @@ protected:
         if (compact) {
             if (visible.isEmpty()) {
                 painter.setFont(uiFont(11, QFont::DemiBold));
-                drawCrispText(painter, box, Qt::AlignCenter, QStringLiteral("No peripherals"), theme.subtle);
+                drawOverlayText(painter, box, Qt::AlignCenter, QStringLiteral("No peripherals"), theme.subtle);
                 return;
             }
             const int count = qMin(4, int(visible.size()));
@@ -2181,8 +2845,8 @@ protected:
                 const qreal groupW = 16.0 + 6.0 + pctW;
                 const qreal startX = x + qMax(0.0, (slotW - groupW) / 2.0);
                 painter.drawPixmap(QPointF(startX, box.center().y() - 8.0), icon);
-                drawCrispText(painter, QRectF(startX + 22.0, box.top(), pctW + 4.0, box.height()),
-                              Qt::AlignLeft | Qt::AlignVCenter, pct, batteryFillFor(theme, device, threshold));
+                drawOverlayText(painter, QRectF(startX + 22.0, box.top(), pctW + 4.0, box.height()),
+                                Qt::AlignLeft | Qt::AlignVCenter, pct, batteryFillFor(theme, device, threshold));
                 if (i + 1 < count) {
                     painter.setPen(QPen(theme.outline, 1));
                     painter.drawLine(QPointF(x + slotW, box.top() + 11.0), QPointF(x + slotW, box.bottom() - 11.0));
@@ -2196,19 +2860,19 @@ protected:
         const auto headerIcon = renderSvgIcon(widgetAsset(theme, QStringLiteral("Battery")), dpr, QSize(16, 16));
         painter.drawPixmap(QPointF(headerRect.left(), headerRect.center().y() - 8.0), headerIcon);
         painter.setFont(uiFont(12, QFont::Bold));
-        drawCrispText(painter, headerRect.adjusted(22, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter,
-                      QStringLiteral("Peripheral Battery"), theme.foreground);
+        drawOverlayText(painter, headerRect.adjusted(22, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                        QStringLiteral("Peripheral Battery"), theme.foreground);
         if (locked) {
             painter.setFont(uiFont(10, QFont::DemiBold));
-            drawCrispText(painter, headerRect, Qt::AlignRight | Qt::AlignVCenter,
-                          QStringLiteral("Locked"), theme.subtle);
+            drawOverlayText(painter, headerRect, Qt::AlignRight | Qt::AlignVCenter,
+                            QStringLiteral("Locked"), theme.subtle);
         }
 
         if (visible.isEmpty()) {
             painter.setFont(uiFont(11));
-            drawCrispText(painter, QRectF(box.left() + inset, box.top() + 44.0, box.width() - 2 * inset, 32.0),
-                          Qt::AlignLeft | Qt::AlignVCenter,
-                          QStringLiteral("No battery-reporting peripherals"), theme.subtle);
+            drawOverlayText(painter, QRectF(box.left() + inset, box.top() + 44.0, box.width() - 2 * inset, 32.0),
+                            Qt::AlignLeft | Qt::AlignVCenter,
+                            QStringLiteral("No battery-reporting peripherals"), theme.subtle);
             return;
         }
 
@@ -2225,23 +2889,26 @@ protected:
             const qreal textW = qMax<qreal>(0.0, rowRect.width() - 26.0 - meterW - 10.0);
             painter.setFont(uiFont(12, QFont::DemiBold));
             const auto name = QFontMetrics(painter.font()).elidedText(device.name, Qt::ElideRight, qFloor(textW));
-            drawCrispText(painter, QRectF(textLeft, rowRect.top(), textW, 18.0),
-                          Qt::AlignLeft | Qt::AlignVCenter, name,
-                          device.connected ? theme.foreground : theme.subtle);
+            drawOverlayText(painter, QRectF(textLeft, rowRect.top(), textW, 18.0),
+                            Qt::AlignLeft | Qt::AlignVCenter, name,
+                            device.connected ? theme.foreground : theme.subtle);
 
             painter.setFont(uiFont(10));
             const auto status = QFontMetrics(painter.font()).elidedText(
                 device.statusLabel(threshold), Qt::ElideRight, qFloor(textW));
-            drawCrispText(painter, QRectF(textLeft, rowRect.top() + 18.0, textW, 16.0),
-                          Qt::AlignLeft | Qt::AlignVCenter, status, theme.subtle);
+            drawOverlayText(painter, QRectF(textLeft, rowRect.top() + 18.0, textW, 16.0),
+                            Qt::AlignLeft | Qt::AlignVCenter, status, theme.subtle);
 
             painter.setFont(uiFont(12, QFont::Bold));
-            drawCrispText(painter, QRectF(rowRect.right() - meterW, rowRect.top(), meterW, 18.0),
-                          Qt::AlignRight | Qt::AlignVCenter, device.percentLabel(),
-                          device.connected ? theme.foreground : theme.subtle);
+            drawOverlayText(painter, QRectF(rowRect.right() - meterW, rowRect.top(), meterW, 18.0),
+                            Qt::AlignRight | Qt::AlignVCenter, device.percentLabel(),
+                            device.connected ? theme.foreground : theme.subtle);
 
             const QRectF track(rowRect.right() - 44.0, rowRect.top() + 22.0, 44.0, 7.0);
-            drawRounded(painter, track, theme.track, 3.5);
+            QColor trackCol = theme.track;
+            if (backdrop == WidgetBackdrop::Transparent)
+                trackCol.setAlpha(150);
+            drawRounded(painter, track, trackCol, 3.5);
             if (device.percent >= 0) {
                 const qreal fillW = qMax<qreal>(6.0, track.width() * qBound(0, device.percent, 100) / 100.0);
                 drawRounded(painter, QRectF(track.left(), track.top(), qMin(track.width(), fillW), track.height()),
@@ -2370,29 +3037,20 @@ protected:
         const qreal dateH = hasDate ? box.height() * 0.28 : 0.0;
         const qreal contentTop = hasDate ? box.center().y() - (timeH + dateH) / 2.0 : box.top();
 
-        if (backdrop == WidgetBackdrop::Minimal) {
-            painter.setFont(timeFont);
-            drawCrispText(painter, QRectF(startX, contentTop + 1.5, timeW, timeH),
-                          Qt::AlignLeft | Qt::AlignVCenter, timeText, QColor(0, 0, 0, 145));
-        }
         painter.setFont(timeFont);
-        drawCrispText(painter, QRectF(startX, contentTop, timeW, timeH),
-                      Qt::AlignLeft | Qt::AlignVCenter, timeText, theme.foreground);
+        drawOverlayText(painter, QRectF(startX, contentTop, timeW, timeH),
+                        Qt::AlignLeft | Qt::AlignVCenter, timeText, theme.foreground);
 
         if (!periodText.isEmpty()) {
             painter.setFont(periodFont);
-            drawCrispText(painter, QRectF(startX + timeW + 6.0, contentTop + qMax(2.0, timeH * 0.12), periodW, timeH * 0.78),
-                          Qt::AlignLeft | Qt::AlignVCenter, periodText, theme.subtle);
+            drawOverlayText(painter, QRectF(startX + timeW + 6.0, contentTop + qMax(2.0, timeH * 0.12), periodW, timeH * 0.78),
+                            Qt::AlignLeft | Qt::AlignVCenter, periodText, theme.subtle);
         }
 
         if (hasDate) {
             const QRectF dateRect(box.left() + 10.0, contentTop + timeH - 2.0, box.width() - 20.0, dateH);
-            if (backdrop == WidgetBackdrop::Minimal) {
-                painter.setFont(dateFont);
-                drawCrispText(painter, dateRect.translated(0, 1.0), Qt::AlignCenter, dateText, QColor(0, 0, 0, 145));
-            }
             painter.setFont(dateFont);
-            drawCrispText(painter, dateRect, Qt::AlignCenter, dateText, theme.subtle);
+            drawOverlayText(painter, dateRect, Qt::AlignCenter, dateText, theme.subtle);
         }
     }
 
@@ -2411,7 +3069,8 @@ struct DesktopWidgets::State {
     DesktopWidgets *owner;
     QSettings &settings;
     DesktopWidgetTheme theme;
-    std::shared_ptr<WindowsSystemSampler> sampler = std::make_shared<WindowsSystemSampler>();
+    // Lazy-initialized only while System Monitor widget is active; released when deactivated to save RAM.
+    std::shared_ptr<WindowsSystemSampler> sampler;
     std::atomic_bool pollInFlight{false};
     SystemMonitorSample systemSample;
     QList<PeripheralBatteryInfo> peripherals;
@@ -2504,6 +3163,13 @@ struct DesktopWidgets::State {
         settings.setValue(widgetKey(id, QStringLiteral("Position/") + screen->name()), widget->pos() - area.topLeft());
     }
 
+    std::shared_ptr<WindowsSystemSampler> ensureSampler()
+    {
+        if (!sampler)
+            sampler = std::make_shared<WindowsSystemSampler>();
+        return sampler;
+    }
+
     void pollSystemAsync()
     {
         if (pollInFlight.exchange(true))
@@ -2513,7 +3179,7 @@ struct DesktopWidgets::State {
         const bool wantVram = owner->showVram();
         const bool wantNet = owner->showNetwork();
         const bool wantFps = owner->showFps();
-        auto sharedSampler = sampler;
+        auto sharedSampler = ensureSampler();
         QPointer<DesktopWidgets> guard(owner);
         QThreadPool::globalInstance()->start([this, guard, sharedSampler, wantCpuTemp, wantGpuTemp, wantVram, wantNet, wantFps] {
             const auto sample = sharedSampler->sample(wantCpuTemp, wantGpuTemp, wantVram, wantNet, wantFps);
@@ -2557,6 +3223,16 @@ struct DesktopWidgets::State {
             if (owner->stateChanged)
                 owner->stateChanged();
         };
+        widget->backdropRequested = [this, id](WidgetBackdrop style) {
+            owner->setBackdrop(id, style);
+            if (owner->stateChanged)
+                owner->stateChanged();
+        };
+        widget->monitorStyleRequested = [this](SystemMonitorStyle style) {
+            owner->setSystemMonitorStyle(style);
+            if (owner->stateChanged)
+                owner->stateChanged();
+        };
         widget->resetPositionRequested = [this, id] { owner->resetPosition(id); };
         widget->resetSizeRequested = [this, id] {
             if (id == clockId)
@@ -2575,16 +3251,22 @@ struct DesktopWidgets::State {
 
     void syncTimers()
     {
-        const bool runSystem = !suspended && hostVisible && owner->isActive(systemMonitorId);
+        const bool sysActive = owner->isActive(systemMonitorId);
+        const bool runSystem = !suspended && hostVisible && sysActive;
         systemTimer.setInterval(owner->systemMonitorIntervalMs());
-        sampler->setFpsMonitoringEnabled(runSystem && owner->showFps());
         if (runSystem) {
+            ensureSampler()->setFpsMonitoringEnabled(owner->showFps());
             if (!systemTimer.isActive()) {
                 pollSystemAsync();
                 systemTimer.start();
             }
         } else {
             systemTimer.stop();
+            if (sampler) {
+                sampler->setFpsMonitoringEnabled(false);
+                if (!sysActive)
+                    sampler.reset();
+            }
         }
 
         const bool runClock = !suspended && hostVisible && owner->isActive(clockId);
@@ -2633,6 +3315,7 @@ struct DesktopWidgets::State {
         if (!existing) {
             if (id == systemMonitorId) {
                 systemOverlay = new SystemMonitorOverlay(theme);
+                systemOverlay->setDisplayStyle(owner->systemMonitorStyle());
                 systemOverlay->setMetrics(owner->showCpu(), owner->showCpuTemp(), owner->showRam(),
                                           owner->showGpu(), owner->showGpuTemp(), owner->showVram(),
                                           owner->showNetwork(), owner->showFps());
@@ -2694,7 +3377,10 @@ DesktopWidgets::~DesktopWidgets()
     state->systemTimer.stop();
     state->clockTimer.stop();
     state->gameOverlayKeepAlive.stop();
-    state->sampler->setFpsMonitoringEnabled(false);
+    if (state->sampler) {
+        state->sampler->setFpsMonitoringEnabled(false);
+        state->sampler.reset();
+    }
     for (const auto &id : {systemMonitorId, peripheralBatteryId, clockId}) {
         if (auto *widget = state->overlayFor(id))
             delete widget;
@@ -2788,7 +3474,7 @@ void DesktopWidgets::setAlwaysOnTop(const QString &id, bool onTop)
 
 WidgetBackdrop DesktopWidgets::backdrop(const QString &id) const
 {
-    return WidgetBackdrop(qBound(0, state->settings.value(widgetKey(id, QStringLiteral("Backdrop")), 0).toInt(), 2));
+    return WidgetBackdrop(qBound(0, state->settings.value(widgetKey(id, QStringLiteral("Backdrop")), 0).toInt(), 3));
 }
 
 void DesktopWidgets::setBackdrop(const QString &id, WidgetBackdrop style)
@@ -2926,6 +3612,18 @@ void DesktopWidgets::setSystemMonitorIntervalMs(int ms)
 {
     state->settings.setValue(widgetKey(systemMonitorId, QStringLiteral("IntervalMs")), qBound(500, ms, 10000));
     state->syncTimers();
+}
+
+SystemMonitorStyle DesktopWidgets::systemMonitorStyle() const
+{
+    return SystemMonitorStyle(qBound(0, state->settings.value(widgetKey(systemMonitorId, QStringLiteral("Style")), 0).toInt(), 3));
+}
+
+void DesktopWidgets::setSystemMonitorStyle(SystemMonitorStyle style)
+{
+    state->settings.setValue(widgetKey(systemMonitorId, QStringLiteral("Style")), int(style));
+    if (state->systemOverlay)
+        state->systemOverlay->setDisplayStyle(style);
 }
 
 const SystemMonitorSample &DesktopWidgets::lastSystemSample() const

@@ -150,6 +150,14 @@ private:
 class CrispToolButton : public QToolButton {
 public:
     explicit CrispToolButton(const QColor &ink) : ink(ink) {}
+    QColor inkColor() const { return ink; }
+    void setInk(const QColor &color)
+    {
+        if (ink == color)
+            return;
+        ink = color;
+        update();
+    }
 
 protected:
     void paintEvent(QPaintEvent *) override

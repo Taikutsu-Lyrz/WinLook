@@ -16,10 +16,15 @@
 #include <vector>
 #include <windows.h>
 #include <cfgmgr32.h>
+#include <setupapi.h>
 #include <winioctl.h>
 #include <batclass.h>
 #include <xinput.h>
 #include <objbase.h>
+extern "C" {
+#include <hidsdi.h>
+#include <hidpi.h>
+}
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Devices.Enumeration.h>
@@ -520,6 +525,387 @@ void scanNonSystemBatteries(QList<PeripheralBatteryInfo> &results)
         results.append(std::move(device));
     }
 }
+
+bool queryRazerHidBattery(HANDLE handle, int &outPercent, bool &outCharging)
+{
+    const auto sendQuery = [handle](BYTE txId, BYTE cmdClass, BYTE cmdId, std::vector<BYTE> &reply) -> bool {
+        std::vector<BYTE> pkt(91, 0);
+        pkt[0] = 0x00; // HID report ID
+        pkt[1] = 0x00; // new command
+        pkt[2] = txId;
+        pkt[6] = 0x02; // argument count
+        pkt[7] = cmdClass;
+        pkt[8] = cmdId;
+        BYTE crc = 0;
+        for (size_t i = 3; i <= 88; ++i)
+            crc ^= pkt[i];
+        pkt[89] = crc;
+        if (!HidD_SetFeature(handle, pkt.data(), ULONG(pkt.size())))
+            return false;
+        Sleep(35);
+        reply.assign(91, 0);
+        reply[0] = 0x00;
+        return HidD_GetFeature(handle, reply.data(), ULONG(reply.size())) != FALSE;
+    };
+
+    for (const BYTE txId : {BYTE(0x1F), BYTE(0x3F)}) {
+        std::vector<BYTE> batResp;
+        if (!sendQuery(txId, 0x07, 0x80, batResp))
+            continue;
+        if (batResp.size() < 12 || batResp[1] != 0x02 || batResp[7] != 0x07 || batResp[8] != 0x80)
+            continue;
+        const int rawLevel = int(batResp[10]);
+        bool charging = false;
+        std::vector<BYTE> chgResp;
+        if (sendQuery(txId, 0x07, 0x84, chgResp) && chgResp.size() >= 12 &&
+            chgResp[1] == 0x02 && chgResp[7] == 0x07 && chgResp[8] == 0x84) {
+            charging = chgResp[10] == 0x01;
+        }
+        // Razer 2.4 GHz dongles report raw=0 when the wireless mouse/keyboard is powered off or asleep.
+        if (rawLevel <= 0 && !charging)
+            return false;
+        outPercent = qBound(1, qRound(rawLevel * 100.0 / 255.0), 100);
+        outCharging = charging;
+        return true;
+    }
+    return false;
+}
+
+bool queryStandardHidFeatureBattery(HANDLE handle, PHIDP_PREPARSED_DATA preparsed, const HIDP_CAPS &caps,
+                                    int &outPercent)
+{
+    if (caps.NumberFeatureValueCaps == 0 || caps.FeatureReportByteLength < 2 || caps.FeatureReportByteLength > 512)
+        return false;
+    USHORT valueCapsLen = caps.NumberFeatureValueCaps;
+    std::vector<HIDP_VALUE_CAPS> valueCaps(valueCapsLen);
+    if (HidP_GetValueCaps(HidP_Feature, valueCaps.data(), &valueCapsLen, preparsed) != HIDP_STATUS_SUCCESS)
+        return false;
+    for (USHORT i = 0; i < valueCapsLen; ++i) {
+        const auto &vc = valueCaps[i];
+        if (vc.IsRange)
+            continue;
+        const bool isBatteryStrength = vc.UsagePage == 0x0006 && vc.NotRange.Usage == 0x0020;
+        const bool isPowerBattery = vc.UsagePage == 0x0085 &&
+            (vc.NotRange.Usage == 0x0065 || vc.NotRange.Usage == 0x0066);
+        if (!isBatteryStrength && !isPowerBattery)
+            continue;
+        std::vector<BYTE> report(caps.FeatureReportByteLength, 0);
+        report[0] = vc.ReportID;
+        if (!HidD_GetFeature(handle, report.data(), ULONG(report.size())))
+            continue;
+        ULONG rawVal = 0;
+        if (HidP_GetUsageValue(HidP_Feature, vc.UsagePage, vc.LinkCollection, vc.NotRange.Usage, &rawVal,
+                               preparsed, reinterpret_cast<PCHAR>(report.data()), ULONG(report.size())) != HIDP_STATUS_SUCCESS)
+            continue;
+        int pct = -1;
+        if (vc.LogicalMax > vc.LogicalMin && vc.LogicalMax > 0) {
+            const double span = double(vc.LogicalMax - vc.LogicalMin);
+            pct = qBound(0, qRound(100.0 * (double(LONG(rawVal)) - double(vc.LogicalMin)) / span), 100);
+        } else if (rawVal <= 100) {
+            pct = int(rawVal);
+        }
+        if (pct >= 0 && pct <= 100) {
+            outPercent = pct;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hidppExchange(HANDLE handle, size_t reportLen, const std::vector<BYTE> &request,
+                   BYTE expectedDevIdx, BYTE expectedFeatureIdx, std::vector<BYTE> &response)
+{
+    if (reportLen < 7 || request.size() != reportLen)
+        return false;
+    OVERLAPPED ovWrite{};
+    ovWrite.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ovWrite.hEvent)
+        return false;
+    const auto closeWriteEvent = qScopeGuard([&ovWrite] { CloseHandle(ovWrite.hEvent); });
+    DWORD written = 0;
+    if (!WriteFile(handle, request.data(), DWORD(request.size()), &written, &ovWrite)) {
+        if (GetLastError() != ERROR_IO_PENDING)
+            return false;
+        if (WaitForSingleObject(ovWrite.hEvent, 120) != WAIT_OBJECT_0 ||
+            !GetOverlappedResult(handle, &ovWrite, &written, FALSE)) {
+            CancelIoEx(handle, &ovWrite);
+            return false;
+        }
+    }
+
+    OVERLAPPED ovRead{};
+    ovRead.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ovRead.hEvent)
+        return false;
+    const auto closeReadEvent = qScopeGuard([&ovRead] { CloseHandle(ovRead.hEvent); });
+
+    const ULONGLONG deadline = GetTickCount64() + 180;
+    while (GetTickCount64() < deadline) {
+        ResetEvent(ovRead.hEvent);
+        response.assign(reportLen, 0);
+        DWORD readBytes = 0;
+        if (!ReadFile(handle, response.data(), DWORD(response.size()), &readBytes, &ovRead)) {
+            if (GetLastError() != ERROR_IO_PENDING)
+                return false;
+            const ULONGLONG now = GetTickCount64();
+            const DWORD waitMs = now < deadline ? DWORD(deadline - now) : 0;
+            if (WaitForSingleObject(ovRead.hEvent, waitMs) != WAIT_OBJECT_0 ||
+                !GetOverlappedResult(handle, &ovRead, &readBytes, FALSE)) {
+                CancelIoEx(handle, &ovRead);
+                return false;
+            }
+        }
+        if (readBytes >= 7 && response[1] == expectedDevIdx) {
+            if (response[2] == 0xFF || response[2] == 0x8F)
+                return false; // HID++ error reply
+            if (response[2] == expectedFeatureIdx)
+                return true;
+        }
+    }
+    return false;
+}
+
+void queryLogitechHidppDevices(const wchar_t *path, const HIDP_CAPS &caps, const QString &fallbackName,
+                               QSet<QString> &seenIds, QList<PeripheralBatteryInfo> &results)
+{
+    const size_t reportLen = caps.OutputReportByteLength >= 20 && caps.InputReportByteLength >= 20 ? 20
+        : (caps.OutputReportByteLength >= 7 && caps.InputReportByteLength >= 7 ? 7 : 0);
+    if (reportLen == 0)
+        return;
+    const BYTE reportId = reportLen == 20 ? 0x11 : 0x10;
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    const auto closeHandle = qScopeGuard([h] { CloseHandle(h); });
+
+    constexpr BYTE swId = 0x0A;
+    for (const BYTE devIdx : {BYTE(0xFF), BYTE(1), BYTE(2), BYTE(3), BYTE(4), BYTE(5), BYTE(6)}) {
+        const auto getFeatureIndex = [&](USHORT featureId) -> BYTE {
+            std::vector<BYTE> req(reportLen, 0);
+            req[0] = reportId;
+            req[1] = devIdx;
+            req[2] = 0x00; // IRoot
+            req[3] = swId; // fn 0: getFeature
+            req[4] = BYTE((featureId >> 8) & 0xFF);
+            req[5] = BYTE(featureId & 0xFF);
+            std::vector<BYTE> resp;
+            if (!hidppExchange(h, reportLen, req, devIdx, 0x00, resp) || resp.size() < 5)
+                return 0;
+            return resp[4];
+        };
+
+        int percent = -1;
+        PeripheralPowerState power = PeripheralPowerState::Discharging;
+        if (const BYTE unifiedIdx = getFeatureIndex(0x1004); unifiedIdx != 0) {
+            std::vector<BYTE> req(reportLen, 0);
+            req[0] = reportId;
+            req[1] = devIdx;
+            req[2] = unifiedIdx;
+            req[3] = BYTE((1 << 4) | swId); // get_status
+            std::vector<BYTE> resp;
+            if (hidppExchange(h, reportLen, req, devIdx, unifiedIdx, resp) && resp.size() >= 7) {
+                if (resp[4] <= 100)
+                    percent = int(resp[4]);
+                const BYTE status = resp[6];
+                if (status == 1 || status == 2)
+                    power = PeripheralPowerState::Charging;
+                else if (status == 3)
+                    power = PeripheralPowerState::Full;
+            }
+        } else if (const BYTE batIdx = getFeatureIndex(0x1000); batIdx != 0) {
+            std::vector<BYTE> req(reportLen, 0);
+            req[0] = reportId;
+            req[1] = devIdx;
+            req[2] = batIdx;
+            req[3] = swId; // getBatteryLevelStatus
+            std::vector<BYTE> resp;
+            if (hidppExchange(h, reportLen, req, devIdx, batIdx, resp) && resp.size() >= 7) {
+                if (resp[4] <= 100)
+                    percent = int(resp[4]);
+                const BYTE status = resp[6];
+                if (status == 1 || status == 2)
+                    power = PeripheralPowerState::Charging;
+                else if (status == 3)
+                    power = PeripheralPowerState::Full;
+            }
+        }
+        if (percent < 0)
+            continue;
+
+        QString devName = fallbackName;
+        if (const BYTE nameIdx = getFeatureIndex(0x0005); nameIdx != 0) {
+            std::vector<BYTE> lenReq(reportLen, 0);
+            lenReq[0] = reportId;
+            lenReq[1] = devIdx;
+            lenReq[2] = nameIdx;
+            lenReq[3] = swId; // getCount
+            std::vector<BYTE> lenResp;
+            if (hidppExchange(h, reportLen, lenReq, devIdx, nameIdx, lenResp) && lenResp.size() >= 5 && lenResp[4] > 0) {
+                const int totalLen = qMin<int>(lenResp[4], 48);
+                QByteArray rawName;
+                for (int off = 0; off < totalLen;) {
+                    std::vector<BYTE> chunkReq(reportLen, 0);
+                    chunkReq[0] = reportId;
+                    chunkReq[1] = devIdx;
+                    chunkReq[2] = nameIdx;
+                    chunkReq[3] = BYTE((1 << 4) | swId); // getDeviceName
+                    chunkReq[4] = BYTE(off);
+                    std::vector<BYTE> chunkResp;
+                    if (!hidppExchange(h, reportLen, chunkReq, devIdx, nameIdx, chunkResp) || chunkResp.size() < 5)
+                        break;
+                    const int take = qMin<int>(totalLen - off, int(chunkResp.size()) - 4);
+                    if (take <= 0)
+                        break;
+                    rawName.append(reinterpret_cast<const char *>(chunkResp.data() + 4), take);
+                    off += take;
+                }
+                const auto parsed = PeripheralBatteryMonitor::cleanDeviceName(QString::fromUtf8(rawName));
+                if (!parsed.isEmpty())
+                    devName = parsed;
+            }
+        }
+        if (devName.isEmpty())
+            devName = QStringLiteral("Logitech Wireless");
+        const QString id = QStringLiteral("logihidpp:%1:%2").arg(devName.toCaseFolded()).arg(int(devIdx));
+        if (seenIds.contains(id))
+            continue;
+        seenIds.insert(id);
+
+        PeripheralBatteryInfo item;
+        item.id = id;
+        item.name = devName;
+        item.source = QStringLiteral("2.4 GHz USB");
+        item.kind = PeripheralBatteryMonitor::inferKind(devName);
+        item.percent = percent;
+        item.connected = true;
+        item.power = percent == 100 && power != PeripheralPowerState::Charging ? PeripheralPowerState::Full : power;
+        results.append(std::move(item));
+        if (devIdx == 0xFF)
+            break; // Direct wired/Lightspeed device found; skip receiver slots.
+    }
+}
+
+void scanUsbHidBatteries(QList<PeripheralBatteryInfo> &results)
+{
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE)
+        return;
+    const auto freeSet = qScopeGuard([set] { SetupDiDestroyDeviceInfoList(set); });
+
+    QSet<QString> seenNames;
+    for (const auto &existing : results)
+        seenNames.insert(existing.name.toCaseFolded());
+    QSet<QString> seenRazerKeys;
+    QSet<QString> seenStandardKeys;
+    QSet<QString> seenLogiIds;
+    QSet<QString> probedLogiPaths;
+
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, idx, &ifData); ++idx) {
+        DWORD required = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &ifData, nullptr, 0, &required, nullptr);
+        if (required < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || required > 4096)
+            continue;
+        std::vector<BYTE> detailBuf(required, 0);
+        auto *detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifData, detail, required, nullptr, nullptr))
+            continue;
+
+        const wchar_t *path = detail->DevicePath;
+        HANDLE handle = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            continue;
+        const auto closeHandle = qScopeGuard([handle] { CloseHandle(handle); });
+
+        HIDD_ATTRIBUTES attr{};
+        attr.Size = sizeof(attr);
+        if (!HidD_GetAttributes(handle, &attr))
+            continue;
+        PHIDP_PREPARSED_DATA preparsed = nullptr;
+        if (!HidD_GetPreparsedData(handle, &preparsed) || !preparsed)
+            continue;
+        const auto freePreparsed = qScopeGuard([preparsed] { HidD_FreePreparsedData(preparsed); });
+        HIDP_CAPS caps{};
+        if (HidP_GetCaps(preparsed, &caps) != HIDP_STATUS_SUCCESS)
+            continue;
+
+        wchar_t prodBuf[128]{};
+        QString productName;
+        if (HidD_GetProductString(handle, prodBuf, sizeof(prodBuf)))
+            productName = PeripheralBatteryMonitor::cleanDeviceName(QString::fromWCharArray(prodBuf));
+
+        // 1. Razer 2.4 GHz HyperSpeed / Wireless mice, keyboards, and headsets (VID 0x1532, 91-byte feature report).
+        if (attr.VendorID == 0x1532 && caps.FeatureReportByteLength == 91) {
+            const QString key = QStringLiteral("razer:%1:%2")
+                .arg(attr.VendorID, 4, 16, QLatin1Char('0'))
+                .arg(attr.ProductID, 4, 16, QLatin1Char('0'));
+            if (!seenRazerKeys.contains(key)) {
+                int percent = -1;
+                bool charging = false;
+                if (queryRazerHidBattery(handle, percent, charging)) {
+                    seenRazerKeys.insert(key);
+                    const QString name = !productName.isEmpty() ? productName : QStringLiteral("Razer Wireless");
+                    if (!seenNames.contains(name.toCaseFolded())) {
+                        seenNames.insert(name.toCaseFolded());
+                        PeripheralBatteryInfo item;
+                        item.id = key;
+                        item.name = name;
+                        item.source = QStringLiteral("2.4 GHz USB");
+                        item.kind = PeripheralBatteryMonitor::inferKind(name);
+                        item.percent = percent;
+                        item.connected = true;
+                        item.power = charging ? PeripheralPowerState::Charging
+                            : (percent == 100 ? PeripheralPowerState::Full : PeripheralPowerState::Discharging);
+                        results.append(std::move(item));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Logitech HID++ 2.0 2.4 GHz receivers (Unifying, Bolt, Lightspeed; VID 0x046D, UsagePage 0xFF00).
+        if (attr.VendorID == 0x046D && caps.UsagePage == 0xFF00 &&
+            (caps.OutputReportByteLength >= 7 || caps.OutputReportByteLength >= 20)) {
+            const QString pathKey = QString::fromWCharArray(path).toLower();
+            if (!probedLogiPaths.contains(pathKey)) {
+                probedLogiPaths.insert(pathKey);
+                queryLogitechHidppDevices(path, caps, productName, seenLogiIds, results);
+            }
+            continue;
+        }
+
+        // 3. Standard USB HID Battery Strength (0x0006:0x0020) / Power Battery System (0x0085:0x0065..0x0066).
+        if (caps.NumberFeatureValueCaps > 0 && caps.FeatureReportByteLength >= 2) {
+            const QString key = QStringLiteral("usbhid:%1:%2")
+                .arg(attr.VendorID, 4, 16, QLatin1Char('0'))
+                .arg(attr.ProductID, 4, 16, QLatin1Char('0'));
+            if (!seenStandardKeys.contains(key)) {
+                int percent = -1;
+                if (queryStandardHidFeatureBattery(handle, preparsed, caps, percent)) {
+                    seenStandardKeys.insert(key);
+                    const QString name = !productName.isEmpty() ? productName : QStringLiteral("Wireless HID Device");
+                    if (!seenNames.contains(name.toCaseFolded())) {
+                        seenNames.insert(name.toCaseFolded());
+                        PeripheralBatteryInfo item;
+                        item.id = key;
+                        item.name = name;
+                        item.source = QStringLiteral("2.4 GHz USB");
+                        item.kind = PeripheralBatteryMonitor::inferKind(name);
+                        item.percent = percent;
+                        item.connected = true;
+                        item.power = percent == 100 ? PeripheralPowerState::Full : PeripheralPowerState::Discharging;
+                        results.append(std::move(item));
+                    }
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 QString PeripheralBatteryInfo::statusLabel(int lowThreshold) const
@@ -603,6 +989,7 @@ QList<PeripheralBatteryInfo> PeripheralBatteryMonitor::scanWindowsDevices(bool f
     }
     scanXInputControllers(results, byContainer);
     scanNonSystemBatteries(results);
+    scanUsbHidBatteries(results);
 
     std::stable_sort(results.begin(), results.end(), [](const PeripheralBatteryInfo &a, const PeripheralBatteryInfo &b) {
         return std::tuple(!a.connected, a.percent < 0 ? 101 : a.percent, a.name.toCaseFolded()) <

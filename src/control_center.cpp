@@ -9,6 +9,7 @@
 #include "desktop_widgets.h"
 #include "peripheral_battery.h"
 #include "screen_tools.h"
+#include "youtube_downloader.h"
 #include "file_converter.h"
 #include "landrop_bridge.h"
 #include "landrop_plugin.h"
@@ -133,6 +134,7 @@ const auto videoBookmarksPluginId = QStringLiteral("video-bookmarks");
 const auto networkMeterPluginId = QStringLiteral("network-meter");
 const auto screenToolsPluginId = QStringLiteral("screen-tools");
 const auto peripheralBatteryPluginId = QStringLiteral("peripheral-battery");
+const auto youtubeDownloaderPluginId = QStringLiteral("youtube-downloader");
 constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 392;
 constexpr int quickColumns = 3;
@@ -1353,7 +1355,7 @@ public:
                    const QString &accessible)
         : theme(theme), title(title), iconPath(iconPath), active(active)
     {
-        setFixedHeight(35);
+        setFixedHeight(34);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
@@ -1384,24 +1386,25 @@ protected:
         const QRectF area(rect());
         const qreal hoverAmt = hover.currentValue().toReal();
         if (active) {
-            roundRect(p, area, theme.quick, 10, theme.cardOutline);
-            // Sleek active accent bar on the left.
-            roundRect(p, QRectF(area.left() + 4, area.center().y() - 7, 3, 14), theme.foreground, 1.5);
+            roundRect(p, area, theme.dark ? QColor(255, 255, 255, 16) : QColor(0, 0, 0, 11), 8);
         } else if (hoverAmt > 0.01) {
-            QColor fill = theme.hover;
-            fill.setAlpha(qRound(175 * hoverAmt));
-            roundRect(p, area, fill, 10);
+            QColor fill = theme.dark ? QColor(255, 255, 255, qRound(10 * hoverAmt))
+                                     : QColor(0, 0, 0, qRound(7 * hoverAmt));
+            roundRect(p, area, fill, 8);
         }
-        const auto icon = designPixmap(iconPath, p.device()->devicePixelRatioF(), QSize(16, 16));
+        const auto icon = designPixmap(iconPath, p.device()->devicePixelRatioF(), QSize(15, 15));
         const auto iconSize = icon.deviceIndependentSize();
-        p.drawPixmap(QPointF(area.left() + 21 - iconSize.width() / 2.0, area.center().y() - iconSize.height() / 2.0), icon);
-        p.setFont(uiFont(12, active ? QFont::Bold : QFont::DemiBold));
-        drawCrispText(p, area.adjusted(36, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
+        p.save();
+        p.setOpacity(active ? 1.0 : 0.72);
+        p.drawPixmap(QPointF(area.left() + 18 - iconSize.width() / 2.0, area.center().y() - iconSize.height() / 2.0), icon);
+        p.restore();
+        p.setFont(uiFont(12, active ? QFont::DemiBold : QFont::Normal));
+        drawCrispText(p, area.adjusted(33, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
                       title, active ? theme.foreground : theme.subtle);
         if (hasFocus()) {
             p.setBrush(Qt::NoBrush);
             p.setPen(QPen(theme.subtle, 1, Qt::DotLine));
-            p.drawRoundedRect(area.adjusted(1, 1, -1, -1), 10, 10);
+            p.drawRoundedRect(area.adjusted(1, 1, -1, -1), 8, 8);
         }
     }
 
@@ -1415,8 +1418,8 @@ private:
 
 class SettingsSidebarPanel final : public QWidget {
 public:
-    explicit SettingsSidebarPanel(const Theme &theme, QWidget *parent = nullptr)
-        : QWidget(parent), theme(theme)
+    explicit SettingsSidebarPanel(const Theme &theme, bool fullScreen = false, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme), fullScreen(fullScreen)
     {
         setObjectName(QStringLiteral("SettingsSidebar"));
     }
@@ -1427,14 +1430,39 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF area(rect());
-        QPainterPath tint;
-        tint.addRoundedRect(area.adjusted(1, 1, shellRadius, -1), shellRadius - 1, shellRadius - 1);
-        p.save();
-        p.setClipRect(area);
-        p.fillPath(tint, theme.dark ? QColor(255, 255, 255, 6) : QColor(0, 0, 0, 5));
-        p.restore();
-        p.setPen(QPen(theme.dark ? QColor("#373739") : QColor("#deded9"), 1));
-        p.drawLine(QPointF(width() - 0.5, 14), QPointF(width() - 0.5, height() - 14));
+        const QColor wash = theme.dark ? QColor(255, 255, 255, 4) : QColor(0, 0, 0, 4);
+        if (fullScreen) {
+            p.fillRect(area, wash);
+        } else {
+            QPainterPath tint;
+            tint.addRoundedRect(area.adjusted(1, 1, shellRadius, -1), shellRadius - 1, shellRadius - 1);
+            p.save();
+            p.setClipRect(area);
+            p.fillPath(tint, wash);
+            p.restore();
+        }
+        p.setPen(QPen(theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12), 1));
+        p.drawLine(QPointF(width() - 0.5, fullScreen ? 0.0 : 12.0),
+                   QPointF(width() - 0.5, fullScreen ? double(height()) : double(height() - 12)));
+    }
+
+private:
+    Theme theme;
+    bool fullScreen = false;
+};
+
+class SettingsFooterPanel final : public QWidget {
+public:
+    explicit SettingsFooterPanel(const Theme &theme, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme)
+    {}
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setPen(QPen(theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12), 1));
+        p.drawLine(QPointF(0.0, 0.5), QPointF(double(width()), 0.5));
     }
 
 private:
@@ -2784,14 +2812,14 @@ constexpr int eyedropperTile = 6;
 constexpr int ocrTile = 7;
 enum PanelSection {
     Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection,
-    NetworkSection, PeripheralBatterySection
+    NetworkSection, PeripheralBatterySection, YouTubeDownloaderSection
 };
-constexpr std::array<const char *, 10> sectionNames{
+constexpr std::array<const char *, 11> sectionNames{
     "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics",
-    "Chrome companion", "Network Meter", "Peripheral Battery"};
-constexpr std::array<const char *, 10> sectionAssets{
+    "Chrome companion", "Network Meter", "Peripheral Battery", "YouTube Downloader"};
+constexpr std::array<const char *, 11> sectionAssets{
     "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon",
-    "MusicQueue", "Settings", "LanDrop", "Battery"};
+    "MusicQueue", "Settings", "LanDrop", "Battery", "Download"};
 enum class ReceiveState { Unknown, Stopped, Paused, Receiving };
 
 class LayoutTile : public MotionButton {
@@ -3630,6 +3658,19 @@ struct ControlCenter::State {
     QPointer<QLabel> peripheralPanelSummary;
     QPointer<QToolButton> peripheralPanelRefresh;
     DesktopWidgets desktopWidgets{settings, window};
+    YouTubeDownloader youtubeDownloader{settings, window};
+    QString ytUrlDraft;
+    QString ytLastSavedPath;
+    QPointer<QLineEdit> ytPanelUrl;
+    QPointer<QToolButton> ytPanelUsePlaying;
+    QPointer<QToolButton> ytPanelMp4;
+    QPointer<QToolButton> ytPanelMp3;
+    QPointer<QToolButton> ytPanelQuality;
+    QPointer<QToolButton> ytPanelAction;
+    QPointer<QToolButton> ytPanelInstallFfmpeg;
+    QPointer<QToolButton> ytPanelOpenFile;
+    QPointer<QProgressBar> ytPanelProgress;
+    QPointer<QLabel> ytPanelStatus;
     QString selectedWidget;
     int widgetCatalogScroll = 0;
     bool pluginSearchOpen = false;
@@ -4945,7 +4986,7 @@ struct ControlCenter::State {
     {
         QList<int> defaults = quickActions ? QList<int>{0, 1, lanDropTile, 2}
             : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection,
-                         NetworkSection, PeripheralBatterySection};
+                         NetworkSection, PeripheralBatterySection, YouTubeDownloaderSection};
         if (quickActions && pluginInstalled(videoBookmarksPluginId))
             defaults.append(bookmarkTile);
         if (quickActions)
@@ -5311,32 +5352,29 @@ struct ControlCenter::State {
     QWidget *heading(bool isSettings)
     {
         auto *widget = new QWidget;
-        auto *layout = row(widget, 12);
-        widget->setFixedHeight(47);
+        auto *layout = row(widget, 10);
+        widget->setFixedHeight(isSettings ? 36 : 47);
         if (isSettings) {
-            auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 32, theme.quick, {}, true);
+            auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 30, Qt::transparent, {}, true);
             layout->addWidget(back);
             QObject::connect(back, &QAbstractButton::clicked, window, [this] { changeView(View::Panel); });
+            layout->addWidget(textLabel(QStringLiteral("General"), 19, theme.foreground, QFont::DemiBold), 1);
+            return widget;
         }
         auto *text = new QVBoxLayout;
         text->setSpacing(3);
         text->setAlignment(Qt::AlignVCenter);
-        text->addWidget(textLabel(isSettings ? QStringLiteral("General") : QStringLiteral("Control center"),
-                                  20, theme.foreground, QFont::Bold));
-        auto *subtitle = textLabel(isSettings ? QStringLiteral("Layout, window behavior, sound, and pill shortcut.")
-            : transientStatus.isEmpty() ? QStringLiteral("A little more in control.") : transientStatus, 11, theme.subtle);
+        text->addWidget(textLabel(QStringLiteral("Control center"), 20, theme.foreground, QFont::Bold));
+        auto *subtitle = textLabel(transientStatus.isEmpty() ? QStringLiteral("A little more in control.") : transientStatus, 11, theme.subtle);
         text->addWidget(subtitle);
-        if (!isSettings)
-            panelStatus = subtitle;
+        panelStatus = subtitle;
         layout->addLayout(text, 1);
-        if (!isSettings) {
-            panelReceipt = transferReceiptButton();
-            layout->addWidget(panelReceipt);
-            auto *button = iconButton(QStringLiteral("Collapse island"), QStringLiteral("CollapseChevron"), 32, theme.quick);
-            button->setFocusPolicy(Qt::ClickFocus);
-            layout->addWidget(button);
-            QObject::connect(button, &QAbstractButton::clicked, window, [this] { changeView(View::Compact); });
-        }
+        panelReceipt = transferReceiptButton();
+        layout->addWidget(panelReceipt);
+        auto *button = iconButton(QStringLiteral("Collapse island"), QStringLiteral("CollapseChevron"), 32, theme.quick);
+        button->setFocusPolicy(Qt::ClickFocus);
+        layout->addWidget(button);
+        QObject::connect(button, &QAbstractButton::clicked, window, [this] { changeView(View::Compact); });
         return widget;
     }
 
@@ -5674,7 +5712,8 @@ struct ControlCenter::State {
             section->setVisible(sectionVisible(index) &&
                 !pinned && (index != QuickActions || shownCount > 0) && (index != Brightness || brightnessVisible) &&
                 (index != NetworkSection || networkMeter.isEnabled()) &&
-                (index != PeripheralBatterySection || pluginEnabled(peripheralBatteryPluginId)));
+                (index != PeripheralBatterySection || pluginEnabled(peripheralBatteryPluginId)) &&
+                (index != YouTubeDownloaderSection || pluginEnabled(youtubeDownloaderPluginId)));
         }
         packPanelModules(availablePanelColumns());
     }
@@ -8015,7 +8054,7 @@ struct ControlCenter::State {
     void buildPeripheralBatterySettings(QVBoxLayout *layout)
     {
         auto *prefs = settingsGroup(layout, QStringLiteral("Peripheral battery"),
-            QStringLiteral("Reads Bluetooth, Bluetooth LE GATT, Xbox Controller, and external HID batteries."));
+            QStringLiteral("Reads Bluetooth, Bluetooth LE GATT, 2.4 GHz USB HID (Razer, Logitech, HID), and Xbox controllers."));
         prefs->addWidget(settingsToggle(QStringLiteral("Peripheral battery alerts"),
             QStringLiteral("Show connect, low battery, and full alerts in the pill"), {}, QStringLiteral("EnabledSwitch"),
             option(QStringLiteral("PeripheralBatteryAlerts"), true).toBool(), [this](bool enabled) {
@@ -8115,6 +8154,672 @@ struct ControlCenter::State {
         }
     }
 
+    QString activeBrowserYouTubeUrl() const
+    {
+        if (!browser)
+            return {};
+        const auto match = browser->matching(playback);
+        if (const auto url = YouTubeDownloader::urlForYouTubeVideoId(match.id); !url.isEmpty())
+            return url;
+        for (const auto &track : std::as_const(browser->tracks)) {
+            if (const auto url = YouTubeDownloader::urlForYouTubeVideoId(track.id); !url.isEmpty())
+                return url;
+        }
+        return {};
+    }
+
+    static QString youtubeQualityLabel(MediaDownloadFormat format, const QString &videoQuality, int audioBitrate)
+    {
+        if (format == MediaDownloadFormat::AudioMp3)
+            return QStringLiteral("%1 kbps").arg(audioBitrate);
+        return videoQuality == QStringLiteral("best") ? QStringLiteral("Best MP4") : videoQuality;
+    }
+
+    void styleSegmentButton(QToolButton *button, bool active)
+    {
+        if (!button)
+            return;
+        const auto ink = active ? theme.shell : theme.foreground;
+        const auto surface = active ? theme.foreground : theme.quick;
+        const auto hover = active ? theme.subtle : theme.hover;
+        if (auto *crisp = dynamic_cast<CrispToolButton *>(button))
+            crisp->setInk(ink);
+        button->setStyleSheet(QStringLiteral(
+            "QToolButton { color: %1; background: %2; border: 0; border-radius: 8px; padding: 4px 10px; }"
+            "QToolButton:hover, QToolButton:focus { background: %3; }")
+            .arg(ink.name(), surface.name(), hover.name()));
+    }
+
+    void showYouTubeQualityPicker(QToolButton *anchor)
+    {
+        if (!anchor)
+            return;
+        const bool isMp3 = youtubeDownloader.defaultFormat() == MediaDownloadFormat::AudioMp3;
+        auto *popup = makeSelector(anchor, isMp3 ? QStringLiteral("MP3 audio bitrate") : QStringLiteral("MP4 video quality"));
+        if (!popup)
+            return;
+        if (isMp3) {
+            const QList<int> bitrates{320, 256, 192, 128};
+            auto *list = popup->addList(int(bitrates.size()), int(bitrates.size()));
+            for (const int kbps : bitrates) {
+                const QString label = kbps == 320 ? QStringLiteral("320 kbps (Best)")
+                    : kbps == 192 ? QStringLiteral("192 kbps (Standard)") : QStringLiteral("%1 kbps").arg(kbps);
+                popup->addChoice(list, label, [this, kbps] {
+                    youtubeDownloader.setDefaultAudioBitrate(kbps);
+                    refreshYouTubeDownloaderCard();
+                    if (view == View::Settings && settingsPage == SettingsPage::PluginDetails &&
+                        selectedPlugin == youtubeDownloaderPluginId)
+                        refreshSettingsPage();
+                }, youtubeDownloader.defaultAudioBitrate() == kbps);
+            }
+        } else {
+            const QList<QPair<QString, QString>> qualities{
+                {QStringLiteral("best"), QStringLiteral("Best available (MP4)")},
+                {QStringLiteral("1080p"), QStringLiteral("1080p (Full HD)")},
+                {QStringLiteral("720p"), QStringLiteral("720p (HD)")},
+                {QStringLiteral("480p"), QStringLiteral("480p")}
+            };
+            auto *list = popup->addList(int(qualities.size()), int(qualities.size()));
+            for (const auto &[code, label] : qualities) {
+                popup->addChoice(list, label, [this, code] {
+                    youtubeDownloader.setDefaultVideoQuality(code);
+                    refreshYouTubeDownloaderCard();
+                    if (view == View::Settings && settingsPage == SettingsPage::PluginDetails &&
+                        selectedPlugin == youtubeDownloaderPluginId)
+                        refreshSettingsPage();
+                }, youtubeDownloader.defaultVideoQuality() == code);
+            }
+        }
+        popup->open(230, Qt::AlignRight);
+    }
+
+    QWidget *makeYouTubeDownloaderPanelCard()
+    {
+        auto *surface = new Surface(theme.card, 16, theme.cardOutline);
+        surface->setObjectName(QStringLiteral("YouTubeDownloaderCard"));
+        auto *card = column(surface, QMargins(13, 10, 13, 10), 8);
+
+        auto *header = row(nullptr, 6);
+        header->addWidget(assetLabel(asset(theme, QStringLiteral("Download"))));
+        header->addWidget(textLabel(QStringLiteral("YouTube Downloader"), 12, theme.foreground, QFont::Bold));
+        header->addStretch();
+        card->addLayout(header);
+
+        auto *urlRow = row(nullptr, 6);
+        ytPanelUrl = settingsField(ytUrlDraft, QStringLiteral("Paste YouTube link…"));
+        ytPanelUrl->setObjectName(QStringLiteral("YouTubeUrlField"));
+        ytPanelUrl->setAccessibleName(QStringLiteral("YouTube URL"));
+        ytPanelUrl->setFixedHeight(30);
+        urlRow->addWidget(ytPanelUrl, 1);
+
+        auto *pasteBtn = actionButton(QStringLiteral("Paste"));
+        pasteBtn->setAccessibleName(QStringLiteral("Paste YouTube URL"));
+        urlRow->addWidget(pasteBtn);
+
+        ytPanelUsePlaying = actionButton(QStringLiteral("Playing"));
+        ytPanelUsePlaying->setAccessibleName(QStringLiteral("Use playing YouTube tab"));
+        ytPanelUsePlaying->setToolTip(QStringLiteral("Fill the URL of the active YouTube tab from Chrome companion"));
+        urlRow->addWidget(ytPanelUsePlaying);
+        card->addLayout(urlRow);
+
+        QObject::connect(ytPanelUrl, &QLineEdit::textChanged, window, [this](const QString &text) {
+            ytUrlDraft = text;
+        });
+        QObject::connect(pasteBtn, &QToolButton::clicked, window, [this] {
+            const auto clip = YouTubeDownloader::normalizeUrl(QApplication::clipboard()->text());
+            if (!clip.isEmpty() && ytPanelUrl) {
+                ytPanelUrl->setText(clip);
+            } else {
+                window->showStatus(QStringLiteral("Clipboard doesn’t have a URL"));
+            }
+        });
+        QObject::connect(ytPanelUsePlaying, &QToolButton::clicked, window, [this] {
+            const auto url = activeBrowserYouTubeUrl();
+            if (!url.isEmpty() && ytPanelUrl)
+                ytPanelUrl->setText(url);
+        });
+
+        auto *controls = row(nullptr, 6);
+        ytPanelMp4 = actionButton(QStringLiteral("MP4"));
+        ytPanelMp4->setAccessibleName(QStringLiteral("Download Video MP4"));
+        ytPanelMp3 = actionButton(QStringLiteral("MP3"));
+        ytPanelMp3->setAccessibleName(QStringLiteral("Download Audio MP3"));
+        ytPanelQuality = actionButton(QStringLiteral("1080p"));
+        ytPanelQuality->setAccessibleName(QStringLiteral("YouTube download quality"));
+        ytPanelAction = actionButton(QStringLiteral("Download"), true);
+        ytPanelAction->setAccessibleName(QStringLiteral("Start YouTube download"));
+        controls->addWidget(ytPanelMp4);
+        controls->addWidget(ytPanelMp3);
+        controls->addWidget(ytPanelQuality);
+        controls->addStretch();
+        controls->addWidget(ytPanelAction);
+        card->addLayout(controls);
+
+        QObject::connect(ytPanelMp4, &QToolButton::clicked, window, [this] {
+            youtubeDownloader.setDefaultFormat(MediaDownloadFormat::VideoMp4);
+            refreshYouTubeDownloaderCard();
+        });
+        QObject::connect(ytPanelMp3, &QToolButton::clicked, window, [this] {
+            youtubeDownloader.setDefaultFormat(MediaDownloadFormat::AudioMp3);
+            refreshYouTubeDownloaderCard();
+        });
+        QObject::connect(ytPanelQuality, &QToolButton::clicked, window, [this] {
+            showYouTubeQualityPicker(ytPanelQuality);
+        });
+        QObject::connect(ytPanelAction, &QToolButton::clicked, window, [this] {
+            if (youtubeDownloader.downloading()) {
+                youtubeDownloader.cancelDownload();
+                return;
+            }
+            if (youtubeDownloader.toolBusy()) {
+                youtubeDownloader.cancelToolInstall();
+                return;
+            }
+            if (youtubeDownloader.ytDlpExecutable().isEmpty()) {
+                youtubeDownloader.installYtDlp();
+                return;
+            }
+            QString targetUrl = ytPanelUrl ? ytPanelUrl->text().trimmed() : ytUrlDraft.trimmed();
+            if (targetUrl.isEmpty()) {
+                const QString clip = YouTubeDownloader::normalizeUrl(QApplication::clipboard()->text());
+                if (YouTubeDownloader::isYouTubeUrl(clip)) {
+                    targetUrl = clip;
+                    if (ytPanelUrl)
+                        ytPanelUrl->setText(clip);
+                } else if (const QString playingUrl = activeBrowserYouTubeUrl(); !playingUrl.isEmpty()) {
+                    targetUrl = playingUrl;
+                    if (ytPanelUrl)
+                        ytPanelUrl->setText(playingUrl);
+                }
+            }
+            MediaDownloadRequest req;
+            req.url = targetUrl;
+            req.format = youtubeDownloader.defaultFormat();
+            req.videoQuality = youtubeDownloader.defaultVideoQuality();
+            req.audioBitrateKbps = youtubeDownloader.defaultAudioBitrate();
+            req.outputFolder = youtubeDownloader.saveFolder();
+            req.cookiesBrowser = youtubeDownloader.cookiesBrowser();
+            req.cookiesFile = youtubeDownloader.cookiesFile();
+            req.embedMetadata = youtubeDownloader.embedMetadata();
+            req.allowPlaylist = youtubeDownloader.allowPlaylist();
+            if (youtubeDownloader.startDownload(req)) {
+                window->showStatus(QStringLiteral("Starting download…"));
+            } else if (!youtubeDownloader.lastError().isEmpty()) {
+                window->showStatus(youtubeDownloader.lastError());
+            }
+        });
+
+        ytPanelProgress = new QProgressBar;
+        ytPanelProgress->setObjectName(QStringLiteral("YouTubeDownloadProgress"));
+        ytPanelProgress->setAccessibleName(QStringLiteral("YouTube download progress"));
+        ytPanelProgress->setFixedHeight(5);
+        ytPanelProgress->setTextVisible(false);
+        ytPanelProgress->setStyleSheet(QStringLiteral(
+            "QProgressBar { border: 0; border-radius: 2px; background: %1; }"
+            "QProgressBar::chunk { border-radius: 2px; background: %2; }")
+            .arg(theme.track.name(), theme.foreground.name()));
+        ytPanelProgress->hide();
+        card->addWidget(ytPanelProgress);
+
+        auto *statusRow = row(nullptr, 6);
+        ytPanelStatus = textLabel({}, 10, theme.subtle);
+        ytPanelStatus->setWordWrap(true);
+        statusRow->addWidget(ytPanelStatus, 1);
+
+        ytPanelInstallFfmpeg = actionButton(QStringLiteral("Install ffmpeg"));
+        ytPanelInstallFfmpeg->setAccessibleName(QStringLiteral("Install ffmpeg for MP3"));
+        ytPanelInstallFfmpeg->hide();
+        statusRow->addWidget(ytPanelInstallFfmpeg);
+        QObject::connect(ytPanelInstallFfmpeg, &QToolButton::clicked, window, [this] {
+            youtubeDownloader.installFfmpeg();
+        });
+
+        ytPanelOpenFile = actionButton(QStringLiteral("Open file"));
+        ytPanelOpenFile->setAccessibleName(QStringLiteral("Open downloaded media"));
+        ytPanelOpenFile->hide();
+        statusRow->addWidget(ytPanelOpenFile);
+        QObject::connect(ytPanelOpenFile, &QToolButton::clicked, window, [this] {
+            if (!ytLastSavedPath.isEmpty() && QFileInfo::exists(ytLastSavedPath))
+                QDesktopServices::openUrl(QUrl::fromLocalFile(ytLastSavedPath));
+            else
+                QDesktopServices::openUrl(QUrl::fromLocalFile(youtubeDownloader.saveFolder()));
+        });
+        card->addLayout(statusRow);
+
+        refreshYouTubeDownloaderCard();
+        return surface;
+    }
+
+    void updateYouTubePanelProgressOnly()
+    {
+        if (!youtubeDownloader.downloading())
+            return;
+        const auto &p = youtubeDownloader.progress();
+        if (ytPanelProgress) {
+            ytPanelProgress->setVisible(true);
+            if (p.postProcessing || p.percent < 0) {
+                ytPanelProgress->setRange(0, 0);
+            } else {
+                ytPanelProgress->setRange(0, 100);
+                ytPanelProgress->setValue(p.percent);
+            }
+        }
+        if (ytPanelStatus) {
+            const QString msg = p.title.isEmpty() ? p.phase : QStringLiteral("%1 · %2").arg(p.phase, p.title);
+            ytPanelStatus->setText(msg);
+            ytPanelStatus->setVisible(!msg.isEmpty());
+        }
+    }
+
+    void refreshYouTubeDownloaderCard()
+    {
+        const bool isMp3 = youtubeDownloader.defaultFormat() == MediaDownloadFormat::AudioMp3;
+        const bool hasYtDlp = !youtubeDownloader.ytDlpExecutable().isEmpty();
+        const bool hasFfmpeg = !youtubeDownloader.ffmpegExecutable().isEmpty();
+        const bool busyDl = youtubeDownloader.downloading();
+        const bool busyTool = youtubeDownloader.toolBusy();
+
+        if (ytPanelUsePlaying)
+            ytPanelUsePlaying->setVisible(!activeBrowserYouTubeUrl().isEmpty());
+        if (ytPanelUrl)
+            ytPanelUrl->setEnabled(!busyDl);
+        if (ytPanelMp4 && ytPanelMp3) {
+            styleSegmentButton(ytPanelMp4, !isMp3);
+            styleSegmentButton(ytPanelMp3, isMp3);
+            ytPanelMp4->setEnabled(!busyDl);
+            ytPanelMp3->setEnabled(!busyDl);
+        }
+        if (ytPanelQuality) {
+            ytPanelQuality->setText(youtubeQualityLabel(youtubeDownloader.defaultFormat(),
+                                                        youtubeDownloader.defaultVideoQuality(),
+                                                        youtubeDownloader.defaultAudioBitrate()));
+            ytPanelQuality->setEnabled(!busyDl);
+        }
+        if (ytPanelAction) {
+            if (busyDl || busyTool)
+                ytPanelAction->setText(QStringLiteral("Cancel"));
+            else if (!hasYtDlp)
+                ytPanelAction->setText(QStringLiteral("Install yt-dlp"));
+            else
+                ytPanelAction->setText(isMp3 ? QStringLiteral("Download MP3") : QStringLiteral("Download MP4"));
+        }
+        if (ytPanelProgress) {
+            const bool showBar = busyDl || busyTool;
+            ytPanelProgress->setVisible(showBar);
+            if (busyDl) {
+                const auto &p = youtubeDownloader.progress();
+                if (p.postProcessing || p.percent < 0)
+                    ytPanelProgress->setRange(0, 0);
+                else {
+                    ytPanelProgress->setRange(0, 100);
+                    ytPanelProgress->setValue(p.percent);
+                }
+            } else if (busyTool) {
+                const int pct = youtubeDownloader.toolProgress();
+                if (pct < 0)
+                    ytPanelProgress->setRange(0, 0);
+                else {
+                    ytPanelProgress->setRange(0, 100);
+                    ytPanelProgress->setValue(pct);
+                }
+            }
+        }
+        if (ytPanelInstallFfmpeg)
+            ytPanelInstallFfmpeg->setVisible(!busyDl && !busyTool && hasYtDlp && isMp3 && !hasFfmpeg);
+        if (ytPanelOpenFile)
+            ytPanelOpenFile->setVisible(!busyDl && !busyTool && !ytLastSavedPath.isEmpty() && QFileInfo::exists(ytLastSavedPath));
+        if (ytPanelStatus) {
+            QString msg;
+            if (busyDl) {
+                const auto &p = youtubeDownloader.progress();
+                msg = p.title.isEmpty() ? p.phase : QStringLiteral("%1 · %2").arg(p.phase, p.title);
+            } else if (busyTool) {
+                msg = youtubeDownloader.toolStatus();
+            } else if (!youtubeDownloader.lastError().isEmpty()) {
+                msg = youtubeDownloader.lastError();
+            } else if (!hasYtDlp) {
+                msg = QStringLiteral("Install yt-dlp (official GitHub release) to download MP4 videos and MP3 audio.");
+            } else if (isMp3 && !hasFfmpeg) {
+                msg = QStringLiteral("ffmpeg is needed to convert audio to MP3.");
+            } else if (!youtubeDownloader.toolStatus().isEmpty()) {
+                msg = youtubeDownloader.toolStatus();
+            } else if (!ytLastSavedPath.isEmpty()) {
+                msg = QStringLiteral("Saved: %1").arg(QFileInfo(ytLastSavedPath).fileName());
+            } else {
+                msg = QStringLiteral("Saves to %1").arg(youtubeDownloader.saveFolder());
+            }
+            ytPanelStatus->setText(msg);
+            ytPanelStatus->setVisible(!msg.isEmpty());
+        }
+        if (view == View::Panel && panel && panel->widget())
+            place();
+        if (view == View::Settings && settingsPage == SettingsPage::PluginDetails &&
+            selectedPlugin == youtubeDownloaderPluginId)
+            refreshSettingsPage();
+    }
+
+    void handleYouTubeDownloadFinished(bool ok, const MediaDownloadRecord &record, const QString &error)
+    {
+        if (ok) {
+            ytLastSavedPath = record.filePath;
+            playClickSound();
+            PillNotification notice;
+            notice.app = QStringLiteral("YouTube Downloader");
+            notice.title = record.format == MediaDownloadFormat::AudioMp3
+                ? QStringLiteral("Saved MP3") : QStringLiteral("Saved MP4");
+            notice.body = record.title.isEmpty() ? QFileInfo(record.filePath).fileName() : record.title;
+            notice.iconAssetPath = asset(theme, QStringLiteral("Download"));
+            enqueueNotification(std::move(notice));
+        } else if (!error.isEmpty()) {
+            window->showStatus(error);
+        }
+        refreshYouTubeDownloaderCard();
+    }
+
+    void buildYouTubeDownloaderSettings(QVBoxLayout *layout)
+    {
+        const QString ytDlp = youtubeDownloader.ytDlpExecutable();
+        const QString ffmpeg = youtubeDownloader.ffmpegExecutable();
+        const bool busy = youtubeDownloader.toolBusy() || youtubeDownloader.downloading();
+
+        auto *engines = settingsGroup(layout, QStringLiteral("Download engines"),
+            QStringLiteral("Uses official SHA-256 verified yt-dlp and ffmpeg releases from GitHub."));
+
+        auto *ytRow = row(nullptr, 8);
+        auto *ytLabels = column(nullptr, {}, 1);
+        ytLabels->addWidget(textLabel(QStringLiteral("yt-dlp"), 12, theme.foreground, QFont::DemiBold));
+        auto *ytSub = textLabel(ytDlp.isEmpty() ? QStringLiteral("Not installed") : QStringLiteral("Ready"), 10, theme.subtle);
+        if (!ytDlp.isEmpty())
+            ytSub->setToolTip(ytDlp);
+        ytLabels->addWidget(ytSub);
+        ytRow->addLayout(ytLabels, 1);
+        auto *installYt = actionButton(ytDlp.isEmpty() ? QStringLiteral("Install yt-dlp") : QStringLiteral("Update yt-dlp"), ytDlp.isEmpty());
+        installYt->setEnabled(!busy);
+        auto *browseYt = actionButton(QStringLiteral("Connect…"));
+        browseYt->setAccessibleName(QStringLiteral("Connect yt-dlp executable"));
+        browseYt->setEnabled(!busy);
+        ytRow->addWidget(installYt);
+        ytRow->addWidget(browseYt);
+        engines->addLayout(ytRow);
+        QObject::connect(installYt, &QToolButton::clicked, window, [this] { youtubeDownloader.installYtDlp(); });
+        QObject::connect(browseYt, &QToolButton::clicked, window, [this] {
+            const auto chosen = QFileDialog::getOpenFileName(window, QStringLiteral("Select yt-dlp.exe"),
+                QStandardPaths::writableLocation(QStandardPaths::DownloadLocation), QStringLiteral("yt-dlp (yt-dlp.exe)"));
+            if (chosen.isEmpty())
+                return;
+            if (YouTubeDownloader::validateExecutable(chosen, QStringLiteral("yt-dlp.exe")).isEmpty()) {
+                window->showStatus(QStringLiteral("Select yt-dlp.exe"));
+                return;
+            }
+            youtubeDownloader.setCustomYtDlpPath(chosen);
+            refreshYouTubeDownloaderCard();
+        });
+
+        auto *ffRow = row(nullptr, 8);
+        auto *ffLabels = column(nullptr, {}, 1);
+        ffLabels->addWidget(textLabel(QStringLiteral("ffmpeg (for MP3 & HD MP4)"), 12, theme.foreground, QFont::DemiBold));
+        auto *ffSub = textLabel(ffmpeg.isEmpty() ? QStringLiteral("Not installed · needed for MP3 & 1080p+") : QStringLiteral("Ready"), 10, theme.subtle);
+        if (!ffmpeg.isEmpty())
+            ffSub->setToolTip(ffmpeg);
+        ffLabels->addWidget(ffSub);
+        ffRow->addLayout(ffLabels, 1);
+        auto *installFf = actionButton(ffmpeg.isEmpty() ? QStringLiteral("Install ffmpeg") : QStringLiteral("Update ffmpeg"));
+        installFf->setEnabled(!busy);
+        auto *browseFf = actionButton(QStringLiteral("Connect…"));
+        browseFf->setAccessibleName(QStringLiteral("Connect ffmpeg executable"));
+        browseFf->setEnabled(!busy);
+        ffRow->addWidget(installFf);
+        ffRow->addWidget(browseFf);
+        engines->addLayout(ffRow);
+        QObject::connect(installFf, &QToolButton::clicked, window, [this] { youtubeDownloader.installFfmpeg(); });
+        QObject::connect(browseFf, &QToolButton::clicked, window, [this] {
+            const auto chosen = QFileDialog::getOpenFileName(window, QStringLiteral("Select ffmpeg.exe"),
+                QStandardPaths::writableLocation(QStandardPaths::DownloadLocation), QStringLiteral("ffmpeg (ffmpeg.exe)"));
+            if (chosen.isEmpty())
+                return;
+            if (YouTubeDownloader::validateExecutable(chosen, QStringLiteral("ffmpeg.exe")).isEmpty()) {
+                window->showStatus(QStringLiteral("Select ffmpeg.exe"));
+                return;
+            }
+            youtubeDownloader.setCustomFfmpegPath(chosen);
+            refreshYouTubeDownloaderCard();
+        });
+
+        const QString jsSpec = YouTubeDownloader::findJsRuntime();
+        const QString jsName = YouTubeDownloader::jsRuntimeDisplayName(jsSpec);
+        auto *jsRow = row(nullptr, 8);
+        auto *jsLabels = column(nullptr, {}, 1);
+        jsLabels->addWidget(textLabel(QStringLiteral("JavaScript runtime (YouTube formats)"), 12, theme.foreground, QFont::DemiBold));
+        auto *jsSub = textLabel(jsSpec.isEmpty()
+            ? QStringLiteral("Not found · install Node.js or Deno for YouTube")
+            : QStringLiteral("Ready · %1").arg(jsName), 10, theme.subtle);
+        if (!jsSpec.isEmpty())
+            jsSub->setToolTip(jsSpec.section(u':', 1));
+        jsLabels->addWidget(jsSub);
+        jsRow->addLayout(jsLabels, 1);
+        if (jsSpec.isEmpty()) {
+            auto *getNode = actionButton(QStringLiteral("Get Node.js"));
+            jsRow->addWidget(getNode);
+            QObject::connect(getNode, &QToolButton::clicked, window, [] {
+                QDesktopServices::openUrl(QUrl(QStringLiteral("https://nodejs.org/")));
+            });
+        }
+        engines->addLayout(jsRow);
+
+        if (youtubeDownloader.toolBusy() || !youtubeDownloader.toolStatus().isEmpty()) {
+            addPluginDescription(engines, youtubeDownloader.toolStatus());
+            if (youtubeDownloader.toolBusy()) {
+                auto *bar = new QProgressBar;
+                bar->setFixedHeight(5);
+                bar->setTextVisible(false);
+                const int pct = youtubeDownloader.toolProgress();
+                bar->setRange(0, pct < 0 ? 0 : 100);
+                if (pct >= 0)
+                    bar->setValue(pct);
+                bar->setStyleSheet(QStringLiteral(
+                    "QProgressBar { border: 0; border-radius: 2px; background: %1; }"
+                    "QProgressBar::chunk { border-radius: 2px; background: %2; }")
+                    .arg(theme.track.name(), theme.foreground.name()));
+                engines->addWidget(bar);
+                auto *cancelInstall = actionButton(QStringLiteral("Cancel install"));
+                engines->addWidget(cancelInstall, 0, Qt::AlignLeft);
+                QObject::connect(cancelInstall, &QToolButton::clicked, window, [this] {
+                    youtubeDownloader.cancelToolInstall();
+                });
+            }
+        }
+
+        auto *prefs = settingsGroup(layout, QStringLiteral("Download preferences"), {});
+        auto *folderRow = row(nullptr, 8);
+        auto *folderLabels = column(nullptr, {}, 1);
+        folderLabels->addWidget(textLabel(QStringLiteral("Save folder"), 12, theme.foreground, QFont::DemiBold));
+        auto *folderValue = textLabel({}, 10, theme.subtle);
+        folderValue->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        fitText(folderValue, youtubeDownloader.saveFolder(), 210);
+        folderValue->setToolTip(youtubeDownloader.saveFolder());
+        folderLabels->addWidget(folderValue);
+        folderRow->addLayout(folderLabels, 1);
+        auto *changeFolder = actionButton(QStringLiteral("Change…"));
+        changeFolder->setAccessibleName(QStringLiteral("Change YouTube save folder"));
+        auto *openFolder = actionButton(QStringLiteral("Open"));
+        folderRow->addWidget(changeFolder);
+        folderRow->addWidget(openFolder);
+        prefs->addLayout(folderRow);
+        QObject::connect(changeFolder, &QToolButton::clicked, window, [this] {
+            const auto chosen = QFileDialog::getExistingDirectory(window, QStringLiteral("Save YouTube downloads to"),
+                                                                  youtubeDownloader.saveFolder());
+            if (!chosen.isEmpty()) {
+                youtubeDownloader.setSaveFolder(chosen);
+                refreshYouTubeDownloaderCard();
+            }
+        });
+        QObject::connect(openFolder, &QToolButton::clicked, window, [this] {
+            const QString folder = youtubeDownloader.saveFolder();
+            QDir().mkpath(folder);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+        });
+
+        auto *formatRow = row(nullptr, 10);
+        formatRow->addWidget(textLabel(QStringLiteral("Default format"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *formatBtn = actionButton(youtubeDownloader.defaultFormat() == MediaDownloadFormat::AudioMp3
+                                       ? QStringLiteral("Audio (MP3)") : QStringLiteral("Video (MP4)"));
+        formatBtn->setAccessibleName(QStringLiteral("YouTube default format"));
+        formatRow->addWidget(formatBtn);
+        prefs->addLayout(formatRow);
+        QObject::connect(formatBtn, &QToolButton::clicked, window, [this, formatBtn] {
+            auto *popup = makeSelector(formatBtn, QStringLiteral("Default format"));
+            if (!popup)
+                return;
+            auto *list = popup->addList(2, 2);
+            popup->addChoice(list, QStringLiteral("Video (MP4)"), [this] {
+                youtubeDownloader.setDefaultFormat(MediaDownloadFormat::VideoMp4);
+                refreshYouTubeDownloaderCard();
+            }, youtubeDownloader.defaultFormat() == MediaDownloadFormat::VideoMp4);
+            popup->addChoice(list, QStringLiteral("Audio (MP3)"), [this] {
+                youtubeDownloader.setDefaultFormat(MediaDownloadFormat::AudioMp3);
+                refreshYouTubeDownloaderCard();
+            }, youtubeDownloader.defaultFormat() == MediaDownloadFormat::AudioMp3);
+            popup->open(220, Qt::AlignRight);
+        });
+
+        auto *qualityRow = row(nullptr, 10);
+        qualityRow->addWidget(textLabel(youtubeDownloader.defaultFormat() == MediaDownloadFormat::AudioMp3
+                                        ? QStringLiteral("MP3 bitrate") : QStringLiteral("Video quality"),
+                                        12, theme.foreground, QFont::DemiBold), 1);
+        auto *qualityBtn = actionButton(youtubeQualityLabel(youtubeDownloader.defaultFormat(),
+                                                            youtubeDownloader.defaultVideoQuality(),
+                                                            youtubeDownloader.defaultAudioBitrate()));
+        qualityBtn->setAccessibleName(QStringLiteral("YouTube default quality"));
+        qualityRow->addWidget(qualityBtn);
+        prefs->addLayout(qualityRow);
+        QObject::connect(qualityBtn, &QToolButton::clicked, window, [this, qualityBtn] {
+            showYouTubeQualityPicker(qualityBtn);
+        });
+
+        prefs->addWidget(settingsToggle(QStringLiteral("Embed metadata and cover art"),
+            QStringLiteral("Save title, artist, and thumbnail inside MP3/MP4 files"), {},
+            QStringLiteral("EnabledSwitch"), youtubeDownloader.embedMetadata(), [this](bool enabled) {
+                youtubeDownloader.setEmbedMetadata(enabled);
+                return true;
+            }));
+        prefs->addWidget(settingsToggle(QStringLiteral("Download full playlists"),
+            QStringLiteral("Off downloads only the current video from a playlist link"), {},
+            QStringLiteral("EnabledSwitch"), youtubeDownloader.allowPlaylist(), [this](bool enabled) {
+                youtubeDownloader.setAllowPlaylist(enabled);
+                return true;
+            }));
+
+        auto *auth = settingsGroup(layout, QStringLiteral("YouTube sign-in (optional)"),
+            QStringLiteral("Use your signed-in browser or an exported cookies.txt file when YouTube asks you to sign in."));
+        const QList<QPair<QString, QString>> browsers{
+            {QString(), QStringLiteral("None")},
+            {QStringLiteral("firefox"), QStringLiteral("Firefox")},
+            {QStringLiteral("chrome"), QStringLiteral("Chrome")},
+            {QStringLiteral("edge"), QStringLiteral("Edge")},
+            {QStringLiteral("brave"), QStringLiteral("Brave")},
+            {QStringLiteral("opera"), QStringLiteral("Opera")},
+            {QStringLiteral("vivaldi"), QStringLiteral("Vivaldi")}
+        };
+        const QString savedBrowser = youtubeDownloader.cookiesBrowser();
+        QString browserLabel = QStringLiteral("None");
+        for (const auto &[id, label] : browsers) {
+            if (id == savedBrowser) {
+                browserLabel = label;
+                break;
+            }
+        }
+        auto *browserRow = row(nullptr, 10);
+        browserRow->addWidget(textLabel(QStringLiteral("Browser cookies"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *browserBtn = actionButton(browserLabel);
+        browserBtn->setAccessibleName(QStringLiteral("YouTube cookies browser"));
+        browserRow->addWidget(browserBtn);
+        auth->addLayout(browserRow);
+        QObject::connect(browserBtn, &QToolButton::clicked, window, [this, browserBtn, browsers] {
+            auto *popup = makeSelector(browserBtn, QStringLiteral("Browser cookies"));
+            if (!popup)
+                return;
+            auto *list = popup->addList(int(browsers.size()), int(browsers.size()));
+            for (const auto &[id, label] : browsers) {
+                popup->addChoice(list, label, [this, id] {
+                    youtubeDownloader.setCookiesBrowser(id);
+                    refreshYouTubeDownloaderCard();
+                }, youtubeDownloader.cookiesBrowser() == id);
+            }
+            popup->open(220, Qt::AlignRight);
+        });
+
+        const QString savedCookiesFile = youtubeDownloader.cookiesFile();
+        auto *cookieRow = row(nullptr, 8);
+        auto *cookieLabels = column(nullptr, {}, 1);
+        cookieLabels->addWidget(textLabel(QStringLiteral("Cookies file (cookies.txt)"), 12, theme.foreground, QFont::DemiBold));
+        auto *cookieValue = textLabel({}, 10, theme.subtle);
+        cookieValue->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        fitText(cookieValue, savedCookiesFile.isEmpty() ? QStringLiteral("Not set (recommended if Chrome/Edge is open)")
+                                                        : QFileInfo(savedCookiesFile).fileName(), 200);
+        if (!savedCookiesFile.isEmpty())
+            cookieValue->setToolTip(savedCookiesFile);
+        cookieLabels->addWidget(cookieValue);
+        cookieRow->addLayout(cookieLabels, 1);
+        auto *pickCookie = actionButton(QStringLiteral("Select…"));
+        pickCookie->setAccessibleName(QStringLiteral("Select cookies file"));
+        cookieRow->addWidget(pickCookie);
+        if (!savedCookiesFile.isEmpty()) {
+            auto *clearCookie = actionButton(QStringLiteral("Clear"));
+            clearCookie->setAccessibleName(QStringLiteral("Clear cookies file"));
+            cookieRow->addWidget(clearCookie);
+            QObject::connect(clearCookie, &QToolButton::clicked, window, [this] {
+                youtubeDownloader.setCookiesFile({});
+                refreshYouTubeDownloaderCard();
+            });
+        }
+        auth->addLayout(cookieRow);
+        QObject::connect(pickCookie, &QToolButton::clicked, window, [this] {
+            const auto chosen = QFileDialog::getOpenFileName(window, QStringLiteral("Select YouTube cookies.txt"),
+                QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
+                QStringLiteral("Cookies file (*.txt);;All files (*)"));
+            if (!chosen.isEmpty()) {
+                youtubeDownloader.setCookiesFile(chosen);
+                refreshYouTubeDownloaderCard();
+            }
+        });
+
+        const auto recent = youtubeDownloader.history();
+        if (!recent.isEmpty()) {
+            auto *hist = settingsGroup(layout, QStringLiteral("Recent downloads"), {});
+            const qsizetype showCount = qMin<qsizetype>(recent.size(), 6);
+            for (qsizetype i = 0; i < showCount; ++i) {
+                const auto &item = recent.at(i);
+                auto *entryRow = row(nullptr, 8);
+                auto *info = column(nullptr, {}, 1);
+                auto *title = textLabel({}, 12, theme.foreground, QFont::DemiBold);
+                fitText(title, item.title.isEmpty() ? QFileInfo(item.filePath).fileName() : item.title, 180);
+                const QString kind = item.format == MediaDownloadFormat::AudioMp3
+                    ? QStringLiteral("MP3") : QStringLiteral("MP4");
+                auto *sub = textLabel(kind, 10, theme.subtle);
+                info->addWidget(title);
+                info->addWidget(sub);
+                entryRow->addLayout(info, 1);
+                if (!item.filePath.isEmpty()) {
+                    auto *openBtn = actionButton(QStringLiteral("Open"));
+                    entryRow->addWidget(openBtn);
+                    QObject::connect(openBtn, &QToolButton::clicked, window, [path = item.filePath] {
+                        if (QFileInfo::exists(path))
+                            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                        else
+                            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+                    });
+                }
+                hist->addLayout(entryRow);
+            }
+            auto *clearBtn = actionButton(QStringLiteral("Clear history"));
+            hist->addWidget(clearBtn, 0, Qt::AlignLeft);
+            QObject::connect(clearBtn, &QToolButton::clicked, window, [this] {
+                youtubeDownloader.clearHistory();
+                refreshSettingsPage();
+            });
+        }
+    }
+
     void buildPanel()
     {
         panel = scroller();
@@ -8157,6 +8862,7 @@ struct ControlCenter::State {
         sections[ChromeSection] = makeChromePanelCard();
         sections[NetworkSection] = makeNetworkPanelCard();
         sections[PeripheralBatterySection] = makePeripheralBatteryPanelCard();
+        sections[YouTubeDownloaderSection] = makeYouTubeDownloaderPanelCard();
         arrangeModules();
         layout->addWidget(moduleArea);
         layout->addWidget(makeFooter());
@@ -8211,11 +8917,12 @@ struct ControlCenter::State {
 
     QVBoxLayout *settingsGroup(QVBoxLayout *parent, const QString &title, const QString &description, bool wrapText = false)
     {
-        auto *card = new Surface(theme.dark ? QColor("#272729") : theme.card, 20);
-        auto *layout = column(card, QMargins(14, 14, 14, 14), 12);
+        auto *card = new Surface(theme.dark ? QColor("#212123") : QColor("#ffffff"), 14,
+                                 theme.dark ? QColor(255, 255, 255, 13) : QColor(0, 0, 0, 12));
+        auto *layout = column(card, QMargins(18, 16, 18, 16), 12);
         auto *header = new QVBoxLayout;
         header->setSpacing(3);
-        auto *titleLabel = textLabel(title, 13, theme.foreground, QFont::Bold);
+        auto *titleLabel = textLabel(title, 13, theme.foreground, QFont::DemiBold);
         if (wrapText)
             static_cast<CrispLabel *>(titleLabel)->wrapToWidth();
         header->addWidget(titleLabel);
@@ -8233,14 +8940,14 @@ struct ControlCenter::State {
     QWidget *segments(const QString &first, const QString &second, bool pickSecond,
                         const QString &key)
     {
-        auto *widget = new Surface(theme.hover, 14);
-        auto *layout = row(widget, 4);
-        layout->setContentsMargins(4, 4, 4, 4);
+        auto *widget = new Surface(theme.hover, 10);
+        auto *layout = row(widget, 3);
+        layout->setContentsMargins(3, 3, 3, 3);
         const std::array labels{first, second};
         for (int i = 0; i < 2; ++i) {
             const bool selected = i == static_cast<int>(pickSecond);
-            auto *button = new MotionButton(theme, labels[i], QSize(0, 32), {},
-                selected ? theme.card : QColor(Qt::transparent), selected ? theme.foreground : theme.subtle, 10);
+            auto *button = new MotionButton(theme, labels[i], QSize(0, 30), {},
+                selected ? theme.card : QColor(Qt::transparent), selected ? theme.foreground : theme.subtle, 7);
             button->setCaption(labels[i]);
             button->setCheckable(true);
             button->setChecked(selected);
@@ -8332,13 +9039,13 @@ struct ControlCenter::State {
                             const QString &switchAsset, bool enabled, std::function<bool(bool)> apply)
     {
         auto *widget = new QWidget;
-        widget->setFixedHeight(subtitle.isEmpty() ? 24 : 36);
+        widget->setFixedHeight(subtitle.isEmpty() ? 28 : 38);
         auto *layout = row(widget, 10);
         if (!icon.isEmpty())
             layout->addWidget(assetLabel(asset(theme, icon, true)));
         auto *labels = new QVBoxLayout;
         labels->setSpacing(1);
-        labels->addWidget(textLabel(title, 12, theme.foreground, QFont::DemiBold));
+        labels->addWidget(textLabel(title, 12, theme.foreground, QFont::Medium));
         if (!subtitle.isEmpty()) {
             auto *description = textLabel(subtitle, 10, theme.subtle);
             description->setObjectName(QStringLiteral("SettingDescription"));
@@ -8474,18 +9181,117 @@ struct ControlCenter::State {
         });
     }
 
+    bool settingsFullScreen() const { return option(QStringLiteral("SettingsFullScreen"), false).toBool(); }
+    bool isSettingsFullScreenActive() const { return view == View::Settings && hasSettingsSidebar() && settingsFullScreen(); }
+    bool saveRamIdlePlugins() const { return option(QStringLiteral("SaveRamIdlePlugins"), true).toBool(); }
+
+    void trimWorkingSet() const
+    {
+        if (QGuiApplication::platformName() == QStringLiteral("windows"))
+            SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+    }
+
+    bool pluginInUse(const QString &id) const
+    {
+        if (id == QStringLiteral("landrop"))
+            return receiveState == ReceiveState::Receiving || !activeTransfer.isEmpty() || !helperTransfer.isEmpty();
+        if (id == QStringLiteral("chrome-companion"))
+            return browser && !browser->tracks.isEmpty();
+        if (id == QStringLiteral("desktop-lyrics"))
+            return desktopLyrics && desktopLyrics->hasCurrentSong() && desktopLyrics->isEnabledForAllSongs();
+        if (id == converterPluginId)
+            return view == View::Convert || converterInstalling;
+        if (id == agentStatusPluginId)
+            return !agentStatus.sessions().isEmpty();
+        if (id == networkMeterPluginId)
+            return networkMeter.isEnabled();
+        if (id == screenToolsPluginId)
+            return screenCapturePending || ocrRunning;
+        if (id == peripheralBatteryPluginId)
+            return desktopWidgets.isActive(DesktopWidgets::peripheralBatteryId) || !peripheralBattery.visibleDevices().isEmpty();
+        if (id == youtubeDownloaderPluginId)
+            return youtubeDownloader.downloading() || youtubeDownloader.toolBusy();
+        return false;
+    }
+
+    int disableUnusedPlugins()
+    {
+        int disabled = 0;
+        const QStringList ids{
+            QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
+            QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId,
+            videoBookmarksPluginId, networkMeterPluginId, screenToolsPluginId,
+            peripheralBatteryPluginId, youtubeDownloaderPluginId
+        };
+        for (const auto &id : ids) {
+            if (pluginEnabled(id) && !pluginInUse(id)) {
+                applyPluginState(id, true, false);
+                ++disabled;
+            }
+        }
+        if (saveRamIdlePlugins()) {
+            youtubeDownloader.releaseIdleResources();
+            trimWorkingSet();
+        }
+        window->showStatus(disabled > 0
+            ? QStringLiteral("Disabled %1 unused plugin%2 to save RAM").arg(disabled).arg(disabled == 1 ? QString() : QStringLiteral("s"))
+            : QStringLiteral("All enabled plugins are currently in use"));
+        return disabled;
+    }
+
+    void setSettingsFullScreen(bool enabled)
+    {
+        if (settingsFullScreen() == enabled)
+            return;
+        store(QStringLiteral("SettingsFullScreen"), enabled);
+        if (view == View::Settings && hasSettingsSidebar()) {
+            const int scrollPosition = preferences ? preferences->verticalScrollBar()->value() : 0;
+            const bool updatesWereEnabled = window->updatesEnabled();
+            window->setUpdatesEnabled(false);
+            reveal.stop();
+            finishPageFade();
+            clearRevealMasks();
+            buildSettings();
+            place();
+            if (preferences)
+                preferences->verticalScrollBar()->setValue(scrollPosition);
+            window->setUpdatesEnabled(updatesWereEnabled);
+            window->update();
+        }
+    }
+
     int availableSettingsWidth() const
     {
         const auto *screen = display ? display.data() : QGuiApplication::primaryScreen();
-        return screen ? qMax(1, screen->availableGeometry().width() - 2 * padding) : panelWidth;
+        if (!screen)
+            return panelWidth;
+        return isSettingsFullScreenActive()
+            ? qMax(1, screen->availableGeometry().width())
+            : qMax(1, screen->availableGeometry().width() - 2 * padding);
     }
 
     static constexpr int settingsGap = 16;
-    static constexpr int settingsMargins = 25;
+    static constexpr int settingsMargins = 24;
     static constexpr int settingsSidebarWidth = 168;
+    static constexpr int maxFullscreenSettingsContent = 1040;
 
     bool hasSettingsSidebar() const { return onboarding != Onboarding::Preview; }
     int settingsSidebarSpace() const { return hasSettingsSidebar() ? settingsSidebarWidth : 0; }
+
+    int settingsPageSideMargin() const
+    {
+        if (!isSettingsFullScreenActive())
+            return settingsMargins;
+        const int viewportW = qMax(1, availableSettingsWidth() - settingsSidebarSpace());
+        return qMax(settingsMargins, (viewportW - maxFullscreenSettingsContent) / 2);
+    }
+
+    int settingsViewportWidth(int count) const
+    {
+        if (isSettingsFullScreenActive())
+            return qMax(1, availableSettingsWidth() - settingsSidebarSpace());
+        return settingsContentWidth(hasSettingsSidebar() ? uniformSettingsColumns() : count);
+    }
 
     int availableSettingsColumns() const
     {
@@ -8495,6 +9301,13 @@ struct ControlCenter::State {
     }
 
     int settingsColumns() const { return qMin(availableSettingsColumns(), preferredSettingsColumns()); }
+
+    int uniformSettingsColumns() const
+    {
+        if (!hasSettingsSidebar())
+            return 1;
+        return qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
+    }
 
     int settingsContentWidth(int count) const
     {
@@ -8524,7 +9337,9 @@ struct ControlCenter::State {
             widgets.append(item->widget());
             delete item;
         }
-        const int cardWidth = (settingsContentWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
+        const int contentW = settingsViewportWidth(count);
+        const int sideMargin = settingsPageSideMargin();
+        const int cardWidth = (contentW - 2 * sideMargin - (count - 1) * settingsGap) / count;
         QList<int> sizes;
         QList<int> order;
         for (int i = 0; i < widgets.size(); ++i) {
@@ -8717,6 +9532,38 @@ struct ControlCenter::State {
                 }
                 popup->open(240, Qt::AlignRight);
             });
+
+            auto *windowModeRow = row(nullptr, 8);
+            windowModeRow->addWidget(textLabel(QStringLiteral("Settings window"), 12, theme.foreground, QFont::Medium), 1);
+            auto *windowModeButton = actionButton(settingsFullScreen() ? QStringLiteral("Full screen")
+                                                                       : QStringLiteral("Windowed"));
+            windowModeButton->setAccessibleName(QStringLiteral("Settings window mode"));
+            windowModeButton->setAccessibleDescription(windowModeButton->text());
+            windowModeRow->addWidget(windowModeButton);
+            opening->addLayout(windowModeRow);
+            QObject::connect(windowModeButton, &QToolButton::clicked, window, [this, windowModeButton] {
+                auto *popup = makeSelector(windowModeButton, QStringLiteral("Settings window"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(2, 2);
+                popup->addChoice(list, QStringLiteral("Windowed"), [this] {
+                    setSettingsFullScreen(false);
+                }, !settingsFullScreen());
+                popup->addChoice(list, QStringLiteral("Full screen"), [this] {
+                    setSettingsFullScreen(true);
+                }, settingsFullScreen());
+                popup->open(210, Qt::AlignRight);
+            });
+            opening->addWidget(settingsToggle(QStringLiteral("Auto-suspend idle plugins"),
+                QStringLiteral("Unload unused plugin resources and trim RAM when idle"), {},
+                QStringLiteral("EnabledSwitch"), saveRamIdlePlugins(), [this](bool enabled) {
+                    store(QStringLiteral("SaveRamIdlePlugins"), enabled);
+                    if (enabled) {
+                        youtubeDownloader.releaseIdleResources();
+                        trimWorkingSet();
+                    }
+                    return true;
+                }));
         }
         opening->addWidget(settingsToggle(QStringLiteral("Run at startup"), QStringLiteral("Open WinLook when you sign in"),
             {}, QStringLiteral("EnabledSwitch"), startsAtSignIn(), [this](bool enabled) {
@@ -8772,15 +9619,18 @@ struct ControlCenter::State {
                 }
             }));
         if (!preview) {
+            auto *replays = row(nullptr, 8);
             auto *replay = actionButton(QStringLiteral("Replay welcome animation"));
-            opening->addWidget(replay, 0, Qt::AlignLeft);
+            replays->addWidget(replay);
             QObject::connect(replay, &QToolButton::clicked, window, [this] {
                 changeView(View::Compact);
                 onboarding = Onboarding::Pending;
                 startOnboarding();
             });
             auto *replayWake = actionButton(QStringLiteral("Replay wake greeting"));
-            opening->addWidget(replayWake, 0, Qt::AlignLeft);
+            replays->addWidget(replayWake);
+            replays->addStretch();
+            opening->addLayout(replays);
             QObject::connect(replayWake, &QToolButton::clicked, window, [this] {
                 changeView(View::Compact);
                 lastWakeGreeting.invalidate();
@@ -8898,33 +9748,22 @@ struct ControlCenter::State {
         }
         if (!hasSettingsSidebar())
             return;
-        auto *bar = new SettingsSidebarPanel(theme, window);
+        auto *bar = new SettingsSidebarPanel(theme, isSettingsFullScreenActive(), window);
         settingsSidebar = bar;
-        auto *layout = column(bar, QMargins(10, 22, 10, 18), 4);
+        auto *layout = column(bar, QMargins(12, 22, 12, 14), 3);
 
-        auto *brand = new QWidget;
-        auto *brandLayout = column(brand, QMargins(10, 0, 8, 10), 1);
-        brandLayout->addWidget(textLabel(QStringLiteral("Settings"), 16, theme.foreground, QFont::Bold));
-        brandLayout->addWidget(textLabel(QStringLiteral("WinLook"), 10, theme.subtle));
-        layout->addWidget(brand);
+        auto *title = textLabel(QStringLiteral("Settings"), 15, theme.foreground, QFont::DemiBold);
+        title->setContentsMargins(10, 0, 8, 12);
+        layout->addWidget(title);
 
-        const auto addSectionHeading = [&](const QString &name, int topGap) {
-            if (topGap > 0)
-                layout->addSpacing(topGap);
-            auto *caption = textLabel(name.toUpper(), 10, theme.subtle, QFont::Bold);
-            caption->setContentsMargins(10, 2, 6, 2);
-            layout->addWidget(caption);
-        };
-
-        const auto addNav = [&](const QString &title, const QString &icon, bool active,
+        const auto addNav = [&](const QString &label, const QString &icon, bool active,
                                 const QString &inactiveAccessible, std::function<void()> onClick) {
-            auto *item = new SidebarNavItem(theme, title, asset(theme, icon), active,
-                                            active ? title : inactiveAccessible);
+            auto *item = new SidebarNavItem(theme, label, asset(theme, icon), active,
+                                            active ? label : inactiveAccessible);
             QObject::connect(item, &QAbstractButton::clicked, window, std::move(onClick));
             layout->addWidget(item);
         };
 
-        addSectionHeading(QStringLiteral("Setup"), 0);
         addNav(QStringLiteral("General"), QStringLiteral("Settings"),
                settingsPage == SettingsPage::Overview, QStringLiteral("Open general"),
                [this] {
@@ -8950,7 +9789,7 @@ struct ControlCenter::State {
                        openSettingsPage(SettingsPage::Devices, 0);
                });
 
-        addSectionHeading(QStringLiteral("Extensions"), 10);
+        layout->addSpacing(12);
         const bool onPlugins = settingsPage == SettingsPage::Plugins ||
             settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks;
         addNav(QStringLiteral("Plugins"), QStringLiteral("LanDrop"),
@@ -8969,7 +9808,7 @@ struct ControlCenter::State {
                });
 
         if (checkUpdates) {
-            addSectionHeading(QStringLiteral("App"), 10);
+            layout->addSpacing(12);
             addNav(QStringLiteral("Updates"), QStringLiteral("Repeat"),
                    settingsPage == SettingsPage::Updates, QStringLiteral("Open updates"),
                    [this] {
@@ -8979,6 +9818,14 @@ struct ControlCenter::State {
         }
 
         layout->addStretch();
+        auto *screenToggle = new SidebarNavItem(theme,
+            settingsFullScreen() ? QStringLiteral("Windowed") : QStringLiteral("Full screen"),
+            asset(theme, QStringLiteral("DeviceDesktop")), false,
+            QStringLiteral("Toggle settings full screen"));
+        QObject::connect(screenToggle, &QAbstractButton::clicked, window, [this] {
+            setSettingsFullScreen(!settingsFullScreen());
+        });
+        layout->addWidget(screenToggle);
         bar->setVisible(view == View::Settings);
     }
 
@@ -9581,9 +10428,13 @@ struct ControlCenter::State {
             return;
         }
         const int scrollPosition = preferences->verticalScrollBar()->value();
+        const bool updatesWereEnabled = window->updatesEnabled();
+        window->setUpdatesEnabled(false);
         buildSettings();
         place();
         preferences->verticalScrollBar()->setValue(scrollPosition);
+        window->setUpdatesEnabled(updatesWereEnabled);
+        window->update(shell);
     }
 
     static QString pluginKey(const QString &id, const QString &field)
@@ -9615,7 +10466,7 @@ struct ControlCenter::State {
         if (id == QStringLiteral("chrome-companion"))
             return QFileInfo(appDir + QStringLiteral("/chrome-extension/manifest.json")).isFile();
         return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId ||
-            id == screenToolsPluginId || id == peripheralBatteryPluginId;
+            id == screenToolsPluginId || id == peripheralBatteryPluginId || id == youtubeDownloaderPluginId;
     }
 
     static LocalPlugin *optionalPlugin(const QString &id)
@@ -9631,7 +10482,7 @@ struct ControlCenter::State {
     {
         return id == QStringLiteral("landrop") || id == QStringLiteral("desktop-lyrics") ||
             id == QStringLiteral("chrome-companion") || id == converterPluginId || id == agentStatusPluginId ||
-            id == screenToolsPluginId || id == peripheralBatteryPluginId || optionalPlugin(id);
+            id == screenToolsPluginId || id == peripheralBatteryPluginId || id == youtubeDownloaderPluginId || optionalPlugin(id);
     }
 
     bool pluginInstalled(const QString &id) const
@@ -9665,6 +10516,8 @@ struct ControlCenter::State {
             if (!installed || !enabled) {
                 screenCapturePending = false;
                 screenTools.cancel();
+                recentColors.clear();
+                lastOcrText.clear();
                 applyPillVisibility();
             }
             arrangeModules();
@@ -9674,6 +10527,16 @@ struct ControlCenter::State {
             syncPeripheralBatterySettings();
             arrangeModules();
             updateCompactStatus();
+            place();
+        }
+        if (id == youtubeDownloaderPluginId) {
+            if (!installed || !enabled) {
+                youtubeDownloader.cancelDownload();
+                youtubeDownloader.cancelToolInstall();
+                youtubeDownloader.releaseIdleResources();
+                ytUrlDraft.clear();
+            }
+            arrangeModules();
             place();
         }
         if (id == QStringLiteral("desktop-lyrics") && desktopLyrics)
@@ -9703,6 +10566,8 @@ struct ControlCenter::State {
             updateLanDropTile();
         }
         refreshSettingsPage();
+        if (!enabled && saveRamIdlePlugins())
+            trimWorkingSet();
     }
 
     void changePluginState(const QString &id, bool installed, bool enabled)
@@ -9775,14 +10640,22 @@ struct ControlCenter::State {
         reveal.stop();
         finishPageFade();
         clearRevealMasks();
+        const bool wasSettings = view == View::Settings;
         setPageVisibility(View::Settings);
         settingsPage = page;
         if (page == SettingsPage::Devices)
             scanUsbDevices();
         settingsRefreshPending = false;
+        const bool updatesWereEnabled = window->updatesEnabled();
+        window->setUpdatesEnabled(false);
         buildSettings();
         place();
         preferences->verticalScrollBar()->setValue(scroll);
+        window->setUpdatesEnabled(updatesWereEnabled);
+        if (wasSettings && previousShell.toAlignedRect() == shell) {
+            window->update(shell);
+            return;
+        }
         showLiveView(View::Settings, previousShell, 0.0);
     }
 
@@ -10096,6 +10969,9 @@ struct ControlCenter::State {
         if (id == peripheralBatteryPluginId)
             return {id, QStringLiteral("Peripheral Battery"), QStringLiteral("Show battery percentage, charging status, and low-battery alerts for wireless peripherals."),
                     {}, {}, {}, {}, 0};
+        if (id == youtubeDownloaderPluginId)
+            return {id, QStringLiteral("YouTube Downloader"), QStringLiteral("Download YouTube videos as MP4 or extract audio as MP3 directly from Control center using yt-dlp and ffmpeg."),
+                    {}, {}, {}, {}, 0};
         return {id, QStringLiteral("Plugin"), {}, {}, {}, {}, {}, 0};
     }
 
@@ -10115,11 +10991,11 @@ struct ControlCenter::State {
     QWidget *settingsPageHeading(const QString &title)
     {
         auto *header = new QWidget;
-        auto *layout = row(header, 12);
-        header->setFixedHeight(47);
-        auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 32, theme.quick, {}, true);
+        auto *layout = row(header, 10);
+        header->setFixedHeight(36);
+        auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 30, Qt::transparent, {}, true);
         layout->addWidget(back);
-        layout->addWidget(textLabel(title, 20, theme.foreground, QFont::Bold), 1);
+        layout->addWidget(textLabel(title, 19, theme.foreground, QFont::DemiBold), 1);
         QObject::connect(back, &QAbstractButton::clicked, window, [this] { returnToParentSettingsPage(); });
         if (settingsPage == SettingsPage::Plugins) {
             auto *search = actionButton(QStringLiteral("Search"), pluginSearchOpen || !pluginSearchQuery.isEmpty());
@@ -10139,6 +11015,13 @@ struct ControlCenter::State {
                 refreshSettingsPage();
                 if (pluginSearchOpen && pluginSearchInput)
                     pluginSearchInput->setFocus(Qt::OtherFocusReason);
+            });
+            auto *disableUnused = actionButton(QStringLiteral("Disable unused"));
+            disableUnused->setAccessibleName(QStringLiteral("Disable unused plugins"));
+            disableUnused->setToolTip(QStringLiteral("Disable plugins not currently in use to save RAM"));
+            layout->addWidget(disableUnused);
+            QObject::connect(disableUnused, &QToolButton::clicked, window, [this] {
+                disableUnusedPlugins();
             });
             auto *refresh = actionButton(QStringLiteral("Refresh"));
             refresh->setEnabled(!pluginCatalog.loading());
@@ -10195,7 +11078,8 @@ struct ControlCenter::State {
 
     bool pluginActionBusy() const
     {
-        return pluginCatalog.downloading() || converterInstalling || lanDropPlugin.busy() || lanDropChanging || receiveChanging;
+        return pluginCatalog.downloading() || converterInstalling || lanDropPlugin.busy() || lanDropChanging || receiveChanging ||
+            youtubeDownloader.toolBusy();
     }
 
     void addPluginActivity(QVBoxLayout *card, const QString &id)
@@ -10277,7 +11161,7 @@ struct ControlCenter::State {
         if (optionalPlugin(id))
             return QStringLiteral("1.0");
         if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId ||
-            id == screenToolsPluginId || id == peripheralBatteryPluginId)
+            id == screenToolsPluginId || id == peripheralBatteryPluginId || id == youtubeDownloaderPluginId)
             return QStringLiteral(WINLOOK_VERSION);
         if (id == converterPluginId)
             return !FileConverter::lightweightExecutable().isEmpty() ? QStringLiteral("Image converter installed")
@@ -10312,7 +11196,7 @@ struct ControlCenter::State {
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
-                               networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId}) {
+                               networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId, youtubeDownloaderPluginId}) {
             entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
@@ -10361,8 +11245,18 @@ struct ControlCenter::State {
             addPluginActivity(card, entry.id);
             auto *actions = new QWidget;
             auto *buttons = row(actions, 8);
-            if (!isInstalled)
+            if (!isInstalled) {
                 addPluginQuickAction(buttons, entry);
+            } else if (managedPlugin(entry.id)) {
+                const bool enabled = pluginEnabled(entry.id);
+                auto *quickToggle = actionButton(enabled ? QStringLiteral("Disable") : QStringLiteral("Enable"));
+                quickToggle->setAccessibleName(QStringLiteral("%1 %2").arg(enabled ? QStringLiteral("Disable")
+                                                                                   : QStringLiteral("Enable"), entry.name));
+                quickToggle->setEnabled(!pluginActionBusy());
+                buttons->addWidget(quickToggle);
+                QObject::connect(quickToggle, &QToolButton::clicked, window,
+                    [this, id = entry.id, enabled] { changePluginState(id, true, !enabled); });
+            }
             auto *details = actionButton(QStringLiteral("View details"));
             details->setAccessibleName(QStringLiteral("View %1").arg(entry.name));
             buttons->addWidget(details);
@@ -10708,9 +11602,12 @@ struct ControlCenter::State {
                 return true;
             }));
 
-        const QStringList backdropLabels{QStringLiteral("Solid card"), QStringLiteral("Translucent"), QStringLiteral("Minimal")};
+        const QStringList backdropLabels{
+            QStringLiteral("Solid card"), QStringLiteral("Translucent"),
+            QStringLiteral("Minimal"), QStringLiteral("Transparent")
+        };
         auto *styleRow = row(nullptr, 10);
-        styleRow->addWidget(textLabel(QStringLiteral("Background style"), 12, theme.foreground, QFont::DemiBold), 1);
+        styleRow->addWidget(textLabel(QStringLiteral("Background style"), 12, theme.foreground, QFont::Medium), 1);
         auto *styleButton = actionButton(backdropLabels.at(int(desktopWidgets.backdrop(entry.id))));
         styleButton->setAccessibleName(QStringLiteral("Widget background style"));
         styleRow->addWidget(styleButton);
@@ -10731,11 +11628,40 @@ struct ControlCenter::State {
 
         if (entry.id == DesktopWidgets::systemMonitorId) {
             auto *metrics = settingsGroup(rightCards, QStringLiteral("Metrics"),
-                QStringLiteral("Choose which system stats appear on the overlay."));
+                QStringLiteral("Choose how system stats appear on the overlay."));
+
+            const QStringList chartLabels{
+                QStringLiteral("Bars"), QStringLiteral("Pie & rings"),
+                QStringLiteral("Line graph"), QStringLiteral("Minimal text")
+            };
+            auto *chartRow = row(nullptr, 10);
+            chartRow->addWidget(textLabel(QStringLiteral("Display style"), 12, theme.foreground, QFont::Medium), 1);
+            auto *chartBtn = actionButton(chartLabels.at(int(desktopWidgets.systemMonitorStyle())));
+            chartBtn->setAccessibleName(QStringLiteral("System monitor display style"));
+            chartRow->addWidget(chartBtn);
+            metrics->addLayout(chartRow);
+            QObject::connect(chartBtn, &QToolButton::clicked, window, [this, chartBtn, chartLabels] {
+                auto *popup = makeSelector(chartBtn, QStringLiteral("Display style"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(int(chartLabels.size()), int(chartLabels.size()));
+                for (int i = 0; i < chartLabels.size(); ++i) {
+                    popup->addChoice(list, chartLabels.at(i), [this, chartBtn, label = chartLabels.at(i), i] {
+                        desktopWidgets.setSystemMonitorStyle(SystemMonitorStyle(i));
+                        chartBtn->setText(label);
+                    }, int(desktopWidgets.systemMonitorStyle()) == i);
+                }
+                popup->open(220, Qt::AlignRight);
+            });
+
             metrics->addWidget(settingsToggle(QStringLiteral("Show CPU"), {}, {}, QStringLiteral("EnabledSwitch"),
                 desktopWidgets.showCpu(), [this](bool show) { desktopWidgets.setShowCpu(show); return true; }));
+            const int liveCpuTemp = desktopWidgets.lastSystemSample().cpuTempC;
             metrics->addWidget(settingsToggle(QStringLiteral("Show CPU temperature"),
-                QStringLiteral("Reads Windows thermal sensors or LibreHardwareMonitor"), {}, QStringLiteral("EnabledSwitch"),
+                liveCpuTemp >= 0
+                    ? QStringLiteral("Live: %1°C").arg(liveCpuTemp)
+                    : QStringLiteral("Uses thermal zones, Afterburner, HWiNFO, LHM, or Admin (Ryzen Master)"),
+                {}, QStringLiteral("EnabledSwitch"),
                 desktopWidgets.showCpuTemp(), [this](bool show) { desktopWidgets.setShowCpuTemp(show); return true; }));
             metrics->addWidget(settingsToggle(QStringLiteral("Show RAM"), {}, {}, QStringLiteral("EnabledSwitch"),
                 desktopWidgets.showRam(), [this](bool show) { desktopWidgets.setShowRam(show); return true; }));
@@ -10967,6 +11893,7 @@ struct ControlCenter::State {
                 selectedPlugin == converterPluginId ||
                 selectedPlugin == screenToolsPluginId ||
                 selectedPlugin == peripheralBatteryPluginId ||
+                selectedPlugin == youtubeDownloaderPluginId ||
                 (selectedPlugin == QStringLiteral("desktop-lyrics") && desktopLyrics)));
     }
 
@@ -11219,6 +12146,8 @@ struct ControlCenter::State {
                 buildScreenToolsSettings(sideCards);
             if (sideCards && entry.id == peripheralBatteryPluginId)
                 buildPeripheralBatterySettings(sideCards);
+            if (sideCards && entry.id == youtubeDownloaderPluginId)
+                buildYouTubeDownloaderSettings(sideCards);
             return;
         }
         auto *local = actionButton(QStringLiteral("Install from file…"));
@@ -11227,7 +12156,9 @@ struct ControlCenter::State {
         QObject::connect(local, &QToolButton::clicked, window, [this] { installLanDropFromFile(); });
         if (enabled)
             buildLanDropSettings(cards);
-        const int width = (settingsContentWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
+        const int contentW = settingsViewportWidth(count);
+        const int sideMargin = settingsPageSideMargin();
+        const int width = (contentW - 2 * sideMargin - (count - 1) * settingsGap) / count;
         buildTransferHistory(sideCards, width, layoutHeight(cards, width));
     }
 
@@ -11451,7 +12382,8 @@ struct ControlCenter::State {
             prior->deleteLater();
         }
         auto *content = new QWidget;
-        auto *layout = column(content, QMargins(settingsMargins, 24, settingsMargins, 0), settingsGap);
+        const int sideMargin = settingsPageSideMargin();
+        auto *layout = column(content, QMargins(sideMargin, 22, sideMargin, 16), settingsGap);
         QVBoxLayout cards;
         const bool preview = onboarding == Onboarding::Preview;
         if (preview) {
@@ -11483,15 +12415,17 @@ struct ControlCenter::State {
         settingsVisualColumns = settingsPageColumns();
         if (cards.count() > 0)
             layout->addWidget(settingsCardGrid(cards, settingsVisualColumns));
+        if (!preview && settingsPage != SettingsPage::VideoBookmarks)
+            layout->addStretch(1);
         preferences->setWidget(content);
         content->setAutoFillBackground(false);
         buildSettingsSidebar();
         refreshUpdateCards();
         if (!settingsFooter) {
-            settingsFooter = new QWidget(window);
-            settingsFooter->setFixedHeight(70);
+            settingsFooter = new SettingsFooterPanel(theme, window);
+            settingsFooter->setFixedHeight(56);
             auto *bottom = row(settingsFooter);
-            bottom->setContentsMargins(25, 18, 25, 20);
+            bottom->setContentsMargins(settingsPageSideMargin(), 11, settingsPageSideMargin(), 13);
             if (preview) {
                 auto *all = actionButton(QStringLiteral("All settings"));
                 bottom->addWidget(all);
@@ -11511,8 +12445,8 @@ struct ControlCenter::State {
                 bottom->addWidget(settingsReceipt);
             }
             bottom->addStretch();
-            auto *done = new MotionButton(theme, QStringLiteral("Done"), QSize(78, 32), {},
-                                          theme.inverse, theme.inverseInk, 16);
+            auto *done = new MotionButton(theme, QStringLiteral("Done"), QSize(74, 30), {},
+                                          theme.inverse, theme.inverseInk, 15);
             done->setCaption(QStringLiteral("Done"));
             bottom->addWidget(done);
             QObject::connect(done, &QAbstractButton::clicked, window, [this, preview] {
@@ -11522,6 +12456,8 @@ struct ControlCenter::State {
                     changeView(preview ? View::Compact : View::Panel);
             });
             settingsFooter->hide();
+        } else if (auto *bottom = settingsFooter->layout()) {
+            bottom->setContentsMargins(settingsPageSideMargin(), 11, settingsPageSideMargin(), 13);
         }
     }
 
@@ -11724,6 +12660,8 @@ struct ControlCenter::State {
         play->setAccessibleName(playback.playing ? QStringLiteral("Pause") : QStringLiteral("Play"));
         play->setToolTip(play->accessibleName());
         next->setEnabled(playback.next);
+        if (ytPanelUsePlaying)
+            ytPanelUsePlaying->setVisible(!activeBrowserYouTubeUrl().isEmpty());
         updateTime();
     }
 
@@ -12502,15 +13440,21 @@ struct ControlCenter::State {
         const auto *page = target == View::Panel ? panel : preferences;
         if (!page)
             return 0;
+        const int bannerHeight = incomingOffer.isEmpty() ? 0 : incomingPill.height();
+        if (target == View::Settings && isSettingsFullScreenActive())
+            return qMax(0, window->height() - bannerHeight);
+        const int maxHeight = qMax(0, window->height() - padding * 2 - bannerHeight);
+        if (target == View::Settings && hasSettingsSidebar()) {
+            constexpr int uniformSettingsHeight = 700;
+            const int sidebarHeight = settingsSidebar
+                ? settingsSidebar->layout()->totalSizeHint().height() : 0;
+            return qMin(qMax(uniformSettingsHeight, sidebarHeight), maxHeight);
+        }
         const int footerHeight = target == View::Settings ? settingsFooter->height() : 0;
         const auto *layout = page->widget()->layout();
         const int contentHeight = target == View::Settings && settingsPage == SettingsPage::VideoBookmarks
             ? layoutHeight(layout, settingsContentWidth(settingsVisualColumns)) : layout->totalSizeHint().height();
-        const int sidebarHeight = (target == View::Settings && settingsSidebar && hasSettingsSidebar())
-            ? settingsSidebar->layout()->totalSizeHint().height() : 0;
-        const int height = qMax(contentHeight + footerHeight, sidebarHeight);
-        const int bannerHeight = incomingOffer.isEmpty() ? 0 : incomingPill.height();
-        return qMin(height, qMax(0, window->height() - padding * 2 - bannerHeight));
+        return qMin(contentHeight + footerHeight, maxHeight);
     }
 
     void positionCompact()
@@ -12525,7 +13469,10 @@ struct ControlCenter::State {
         case View::Compact: return compactSize.width();
         case View::Share: return shareWidth;
         case View::Convert: return shareWidth;
-        case View::Settings: return settingsWidth(settingsVisualColumns);
+        case View::Settings:
+            return isSettingsFullScreenActive()
+                ? window->width()
+                : settingsWidth(hasSettingsSidebar() ? uniformSettingsColumns() : settingsVisualColumns);
         case View::Panel: return panelWidthForColumns(qMax(1, packedPanelColumns));
         }
         return panelWidth;
@@ -12547,17 +13494,19 @@ struct ControlCenter::State {
             settingsScroll = preferences->verticalScrollBar()->value();
             buildSettings();
         }
+        const bool fullScreenSettings = isSettingsFullScreenActive();
+        const int settingsTop = fullScreenSettings ? bannerHeight : pageTop;
         const int settingsTotal = heightFor(View::Settings);
         if (preferences && settingsFooter) {
             const int width = viewWidth(View::Settings);
-            const int left = (window->width() - width) / 2;
+            const int left = fullScreenSettings ? 0 : (window->width() - width) / 2;
             const int sidebarW = settingsSidebar && hasSettingsSidebar() ? settingsSidebarWidth : 0;
             if (settingsSidebar && sidebarW > 0)
-                settingsSidebar->setGeometry(left, pageTop, sidebarW, settingsTotal);
+                settingsSidebar->setGeometry(left, settingsTop, sidebarW, settingsTotal);
             const int contentW = qMax(0, width - sidebarW);
             const int settingsHeight = qMax(0, settingsTotal - settingsFooter->height());
-            preferences->setGeometry(left + sidebarW, pageTop, contentW, settingsHeight);
-            settingsFooter->setGeometry(left + sidebarW, settingsHeight + pageTop, contentW, settingsFooter->height());
+            preferences->setGeometry(left + sidebarW, settingsTop, contentW, settingsHeight);
+            settingsFooter->setGeometry(left + sidebarW, settingsHeight + settingsTop, contentW, settingsFooter->height());
             if (settingsScroll >= 0)
                 preferences->verticalScrollBar()->setValue(settingsScroll);
         }
@@ -12569,8 +13518,10 @@ struct ControlCenter::State {
         const int width = viewWidth(view);
         const int height = view == View::Compact ? compactSize.height()
             : bannerHeight + heightFor(view);
-        shell = QRect((window->width() - width) / 2, padding, width, height);
-        primaryPill.incomingCard->setGeometry(shell.x(), padding, width, incomingPill.height());
+        shell = fullScreenSettings
+            ? QRect(0, 0, width, height)
+            : QRect((window->width() - width) / 2, padding, width, height);
+        primaryPill.incomingCard->setGeometry(shell.x(), fullScreenSettings ? 0 : padding, width, incomingPill.height());
     }
 
     void activatePillDisplay(QScreen *screen)
@@ -12645,6 +13596,14 @@ struct ControlCenter::State {
         if (!display)
             return;
         const auto available = display->availableGeometry();
+        if (expanded && isSettingsFullScreenActive()) {
+            if (window->geometry() == available)
+                return;
+            resizingBackingWindow = window->width() != available.width();
+            window->setGeometry(available);
+            resizingBackingWindow = false;
+            return;
+        }
         // Keep the native left edge fixed throughout a reveal. Only the tall part of
         // the backing surface is allocated on demand.
         const int settingsCapacity = qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
@@ -12845,7 +13804,7 @@ struct ControlCenter::State {
     void clipRevealedContent()
     {
         const auto box = paintedShell();
-        const auto radius = qMin(shellRadius, box.height() / 2.0);
+        const auto radius = isSettingsFullScreenActive() ? 0.0 : qMin(shellRadius, box.height() / 2.0);
         QPainterPath outline;
         outline.addRoundedRect(box, radius, radius);
         const QRegion visibleShell(outline.toFillPolygon().toPolygon());
@@ -12882,6 +13841,7 @@ struct ControlCenter::State {
     void showLiveView(View prior, QRectF previousShell, qreal previousOpacity)
     {
         const auto previousOrigin = window->pos();
+        const int previousWidth = window->width();
         const bool updatesWereEnabled = window->updatesEnabled();
         window->setUpdatesEnabled(false);
         sizeWindow(true);
@@ -12892,7 +13852,9 @@ struct ControlCenter::State {
         finishNotificationResize();
         clipCompact();
         clearRevealMasks();
-        const bool animated = window->isVisible() && windowsAnimationsEnabled();
+        const bool fullScreenResize = window->width() != previousWidth && hasSettingsSidebar() &&
+            (prior == View::Settings || view == View::Settings);
+        const bool animated = window->isVisible() && windowsAnimationsEnabled() && !fullScreenResize;
         revealClosing = animated && view == View::Compact;
         revealContent = revealClosing ? prior : view;
         revealStartOpacity = previousOpacity;
@@ -13004,6 +13966,17 @@ struct ControlCenter::State {
         haveSourceRequest = false;
         if (selector)
             selector->close();
+        if (target == View::Compact && saveRamIdlePlugins()) {
+            youtubeDownloader.releaseIdleResources();
+            if (peripheralBattery.isEnabled() && !peripheralBattery.alertsEnabled() &&
+                !desktopWidgets.isActive(DesktopWidgets::peripheralBatteryId)) {
+                peripheralBattery.setSuspended(true);
+            }
+            if (prior == View::Settings)
+                trimWorkingSet();
+        } else if (target != View::Compact && peripheralBattery.isEnabled() && !sessionLocked) {
+            peripheralBattery.setSuspended(false);
+        }
         prepareView();
         showLiveView(prior, previousShell, previousOpacity);
     }
@@ -13104,6 +14077,22 @@ ControlCenter::ControlCenter(QSettings &settings)
     connect(&state->peripheralBattery, &PeripheralBatteryMonitor::alertTriggered, this,
             [this](const PeripheralBatteryAlert &alert) {
         state->showPeripheralBatteryAlert(alert);
+    });
+    connect(&state->youtubeDownloader, &YouTubeDownloader::stateChanged, this, [this] {
+        state->refreshYouTubeDownloaderCard();
+    });
+    connect(&state->youtubeDownloader, &YouTubeDownloader::progressChanged, this, [this](const MediaDownloadProgress &) {
+        state->updateYouTubePanelProgressOnly();
+    });
+    connect(&state->youtubeDownloader, &YouTubeDownloader::downloadFinished, this,
+            [this](bool ok, const MediaDownloadRecord &record, const QString &error) {
+        state->handleYouTubeDownloadFinished(ok, record, error);
+    });
+    connect(&state->youtubeDownloader, &YouTubeDownloader::toolInstallFinished, this,
+            [this](bool, const QString &, const QString &message) {
+        if (!message.isEmpty())
+            showStatus(message);
+        state->refreshYouTubeDownloaderCard();
     });
     state->desktopWidgets.setTheme(state->desktopWidgetTheme());
     state->desktopWidgets.customizeRequested = [this](const QString &id) {
@@ -13417,6 +14406,17 @@ void ControlCenter::setSystemMonitorSampleForTest(const SystemMonitorSample &sam
 QWidget *ControlCenter::desktopWidgetForTest(const QString &id) const
 {
     return state->desktopWidgets.overlayWidget(id);
+}
+
+void ControlCenter::recordYouTubeDownloadForTest(const QString &title, const QString &filePath, const QString &url, bool mp3)
+{
+    MediaDownloadRecord record;
+    record.title = title;
+    record.filePath = filePath;
+    record.url = url;
+    record.format = mp3 ? MediaDownloadFormat::AudioMp3 : MediaDownloadFormat::VideoMp4;
+    record.completedAtMs = QDateTime::currentMSecsSinceEpoch();
+    state->youtubeDownloader.recordCompletedForTest(record);
 }
 
 QRectF ControlCenter::paintedShellForTest() const
@@ -13753,6 +14753,11 @@ void ControlCenter::paintEvent(QPaintEvent *event)
     }
     const bool settingsShell = state->view == View::Settings ||
         (state->reveal.state() == QAbstractAnimation::Running && state->revealContent == View::Settings);
+    if (state->isSettingsFullScreenActive()) {
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(event->rect(), state->theme.shell);
+        return;
+    }
     const auto highlight = state->view == View::Compact || state->dragOver ? state->dropHighlight.currentValue().toReal() : 0;
     const auto box = state->paintedShell();
     paintIsland(p, event->rect(), box, state->theme, highlight,

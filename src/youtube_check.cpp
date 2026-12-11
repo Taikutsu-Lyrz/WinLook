@@ -1,6 +1,7 @@
 #include "browser_bridge.h"
 #include "agent_status.h"
 #include "control_center.h"
+#include "crisp_text.h"
 #include "desktop_lyrics.h"
 #include "desktop_widgets.h"
 #include "file_converter.h"
@@ -17,6 +18,7 @@
 #include "update_installer.h"
 #include "windows_notifications.h"
 #include "video_bookmarks.h"
+#include "youtube_downloader.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -135,6 +137,256 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--youtube-downloader")) {
+        // 1. URL normalization, validation, and YouTube ID resolution.
+        check(YouTubeDownloader::normalizeUrl(QStringLiteral("youtu.be/dQw4w9WgXcQ")) ==
+              QStringLiteral("https://youtu.be/dQw4w9WgXcQ"), "normalize bare youtu.be link");
+        check(YouTubeDownloader::isYouTubeUrl(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ")) &&
+              YouTubeDownloader::isYouTubeUrl(QStringLiteral("https://music.youtube.com/watch?v=dQw4w9WgXcQ")) &&
+              YouTubeDownloader::isValidMediaUrl(QStringLiteral("https://example.com/clip.mp4")),
+              "accept valid YouTube and media URLs");
+        check(!YouTubeDownloader::isValidMediaUrl(QStringLiteral("--exec=calc.exe")) &&
+              !YouTubeDownloader::isValidMediaUrl(QStringLiteral("file:///C:/Windows/win.ini")) &&
+              !YouTubeDownloader::isValidMediaUrl(QStringLiteral("https://youtu.be/abc def")),
+              "reject option injection, local file URLs, and whitespace URLs");
+        check(YouTubeDownloader::urlForYouTubeVideoId(QStringLiteral("dQw4w9WgXcQ")) ==
+              QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ") &&
+              YouTubeDownloader::urlForYouTubeVideoId(QStringLiteral("../bad")).isEmpty(),
+              "build canonical YouTube watch URLs only for valid 11-character IDs");
+
+        // 2. Official GitHub checksum parser.
+        const QByteArray sampleSums =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp.exe\n"
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *ffmpeg-master-latest-win64-gpl.zip\n";
+        check(YouTubeDownloader::parseChecksumFile(sampleSums, QStringLiteral("yt-dlp.exe")) ==
+              QByteArray("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+              "parse SHA2-256SUMS entry for yt-dlp.exe");
+        check(YouTubeDownloader::parseChecksumFile(sampleSums, QStringLiteral("ffmpeg-master-latest-win64-gpl.zip")) ==
+              QByteArray("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
+              "parse checksums.sha256 entry with asterisk prefix");
+
+        // 3. CLI arguments for MP4 video and MP3 audio extraction.
+        {
+            MediaDownloadRequest mp4Req;
+            mp4Req.url = QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+            mp4Req.format = MediaDownloadFormat::VideoMp4;
+            mp4Req.videoQuality = QStringLiteral("1080p");
+            mp4Req.outputFolder = QStringLiteral("C:/Temp/Media");
+            mp4Req.embedMetadata = true;
+            mp4Req.allowPlaylist = false;
+            const auto args = YouTubeDownloader::buildArguments(mp4Req, QStringLiteral("C:/Tools/ffmpeg.exe"),
+                                                                QStringLiteral("node:C:/Tools/node.exe"));
+            check(args.contains(QStringLiteral("--no-exec")) &&
+                  args.contains(QStringLiteral("--no-playlist")) &&
+                  args.contains(QStringLiteral("--js-runtimes")) &&
+                  args.contains(QStringLiteral("node:C:/Tools/node.exe")) &&
+                  args.contains(QStringLiteral("--merge-output-format")) &&
+                  args.contains(QStringLiteral("mp4")) &&
+                  args.contains(QStringLiteral("--ffmpeg-location")) &&
+                  args.size() >= 2 && args.at(args.size() - 2) == QStringLiteral("--") &&
+                  args.last() == mp4Req.url,
+                  "build safe MP4 1080p yt-dlp arguments with JS runtime, ffmpeg location, and -- separator");
+            check(YouTubeDownloader::jsRuntimeDisplayName(QStringLiteral("node:C:/Tools/node.exe")) == QStringLiteral("Node.js") &&
+                  YouTubeDownloader::jsRuntimeDisplayName(QStringLiteral("deno:C:/Tools/deno.exe")) == QStringLiteral("Deno"),
+                  "format JS runtime display names cleanly");
+        }
+        {
+            MediaDownloadRequest mp3Req;
+            mp3Req.url = QStringLiteral("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+            mp3Req.format = MediaDownloadFormat::AudioMp3;
+            mp3Req.audioBitrateKbps = 320;
+            mp3Req.outputFolder = QStringLiteral("C:/Temp/Media");
+            mp3Req.cookiesBrowser = QStringLiteral("firefox");
+            mp3Req.embedMetadata = true;
+            const auto args = YouTubeDownloader::buildArguments(mp3Req, QStringLiteral("C:/Tools/ffmpeg.exe"));
+            check(args.contains(QStringLiteral("-f")) &&
+                  args.contains(QStringLiteral("bestaudio/best")) &&
+                  args.contains(QStringLiteral("-x")) &&
+                  args.contains(QStringLiteral("--audio-format")) &&
+                  args.contains(QStringLiteral("mp3")) &&
+                  args.contains(QStringLiteral("320K")) &&
+                  args.contains(QStringLiteral("--cookies-from-browser")) &&
+                  args.contains(QStringLiteral("firefox")) &&
+                  args.contains(QStringLiteral("--encoding")) &&
+                  args.contains(QStringLiteral("--embed-metadata")) &&
+                  args.contains(QStringLiteral("--embed-thumbnail")),
+                  "build MP3 320kbps extraction arguments with explicit bestaudio selector, cookie auth, UTF-8 encoding, and metadata");
+            mp3Req.cookiesBrowser = QStringLiteral("bad;rm");
+            const auto badArgs = YouTubeDownloader::buildArguments(mp3Req, QStringLiteral("C:/Tools/ffmpeg.exe"));
+            check(!badArgs.contains(QStringLiteral("--cookies-from-browser")),
+                  "reject unrecognized browser names for cookie extraction");
+        }
+
+        // 4. Progress parser for startup phases, download percentage, and post-processing stages.
+        {
+            MediaDownloadProgress state;
+            const auto p0 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[youtube] dQw4w9WgXcQ: Downloading webpage"), state);
+            check(p0 && p0->active && p0->phase.contains(QStringLiteral("Connecting")),
+                  "detect YouTube webpage connecting startup phase");
+            const auto pJs = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[youtube] [jsc:node] Solving JS challenges using node"), *p0);
+            check(pJs && pJs->active && pJs->phase.contains(QStringLiteral("Resolving")),
+                  "detect YouTube JS stream resolution startup phase");
+            const auto pDest = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[download] Destination: C:\\Media\\WinLook Demo Track [dQw4w9WgXcQ].mp4"), *pJs);
+            check(pDest && pDest->active && !pDest->title.isEmpty(),
+                  "extract title from download destination line before first percent tick");
+            const auto p1 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("WLPROG| 47.6%|  5.2MiB/s|00:11|WinLook Demo Track"), *pDest);
+            check(p1 && p1->active && !p1->postProcessing && p1->percent == 48 &&
+                  p1->speed == QStringLiteral("5.2MiB/s") && p1->eta == QStringLiteral("00:11") &&
+                  p1->title == QStringLiteral("WinLook Demo Track"),
+                  "parse structured WLPROG download progress lines");
+            const auto p2 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[ExtractAudio] Destination: demo.mp3"), *p1);
+            check(p2 && p2->postProcessing && p2->phase.contains(QStringLiteral("MP3")),
+                  "detect MP3 audio extraction post-processing stage");
+        }
+
+        // 5. UI integration: Control Center card, Chrome companion active tab fill, MP4/MP3 switch,
+        //    quality selector, pill completion banner, Settings -> Plugins search & details.
+        QTemporaryDir directory;
+        check(directory.isValid(), "create isolated YouTube Downloader profile");
+        check(QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf")) >= 0, "load Nunito font");
+        QSettings settings(directory.filePath(QStringLiteral("ytdl.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+
+        BrowserBridge browser(settings, 0);
+        browser.setPluginEnabled(true);
+        browser.snapshot({{QStringLiteral("tab"), QStringLiteral("1")},
+                          {QStringLiteral("id"), QStringLiteral("bGbA7drzv1U")},
+                          {QStringLiteral("title"), QStringLiteral("Lo-Fi Study Mix")},
+                          {QStringLiteral("provider"), QStringLiteral("YouTube")},
+                          {QStringLiteral("playing"), true}});
+
+        ControlCenter panel(settings);
+        panel.attachBrowserBridge(&browser);
+        panel.show();
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : panel.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && (item->accessibleName() == name || item->text() == name))
+                    return item;
+            }
+            return nullptr;
+        };
+
+        panel.toggle();
+        wait(460);
+        auto *card = panel.findChild<QWidget *>(QStringLiteral("YouTubeDownloaderCard"));
+        auto *urlField = panel.findChild<QLineEdit *>(QStringLiteral("YouTubeUrlField"));
+        auto *playingBtn = button(QStringLiteral("Use playing YouTube tab"));
+        check(card && card->isVisible() && urlField && playingBtn,
+              "show YouTube Downloader card and Playing quick-fill button when a YouTube tab is active");
+        check(!button(QStringLiteral("Open YouTube downloads folder")) &&
+              !button(QStringLiteral("YouTube Downloader settings")),
+              "keep Control Center YouTube Downloader card minimal without Folder or Settings buttons");
+        playingBtn->click();
+        app.processEvents();
+        check(urlField->text() == QStringLiteral("https://www.youtube.com/watch?v=bGbA7drzv1U"),
+              "Use playing YouTube tab fills the active video URL");
+
+        auto *mp4Btn = button(QStringLiteral("Download Video MP4"));
+        auto *mp3Btn = button(QStringLiteral("Download Audio MP3"));
+        check(mp4Btn && mp3Btn, "show MP4 and MP3 mode toggles");
+        auto *mp4Crisp = dynamic_cast<CrispToolButton *>(mp4Btn);
+        auto *mp3Crisp = dynamic_cast<CrispToolButton *>(mp3Btn);
+        check(mp4Crisp && mp3Crisp && mp4Crisp->inkColor() != mp3Crisp->inkColor(),
+              "active MP4 button uses contrasting ink color from inactive MP3 button");
+        const QColor activeInk = mp4Crisp->inkColor();
+        const QColor inactiveInk = mp3Crisp->inkColor();
+        const auto hasContrastingTextPixels = [](QWidget *btn) {
+            const QImage img = btn->grab().toImage();
+            if (img.isNull() || img.width() < 8 || img.height() < 8)
+                return false;
+            const QColor bg = img.pixelColor(img.width() / 6, img.height() / 6);
+            int distinct = 0;
+            for (int y = img.height() / 4; y < img.height() * 3 / 4; ++y) {
+                for (int x = img.width() / 5; x < img.width() * 4 / 5; ++x) {
+                    const QColor px = img.pixelColor(x, y);
+                    const int diff = std::abs(px.red() - bg.red()) + std::abs(px.green() - bg.green()) + std::abs(px.blue() - bg.blue());
+                    if (diff > 180)
+                        ++distinct;
+                }
+            }
+            return distinct >= 12;
+        };
+        check(hasContrastingTextPixels(mp4Btn), "active MP4 button renders legible high-contrast text");
+        mp3Btn->click();
+        wait(100);
+        check(mp3Crisp->inkColor() == activeInk && mp4Crisp->inkColor() == inactiveInk &&
+              hasContrastingTextPixels(mp3Btn),
+              "switching to MP3 swaps button ink contrast cleanly");
+        check(settings.value(QStringLiteral("Plugins/youtube-downloader/DefaultFormat")).toInt() == int(MediaDownloadFormat::AudioMp3),
+              "persist MP3 format selection");
+        auto *qualBtn = button(QStringLiteral("YouTube download quality"));
+        check(qualBtn, "show quality/bitrate selector");
+        qualBtn->click();
+        auto *q320 = button(QStringLiteral("320 kbps (Best)"));
+        check(q320, "MP3 mode offers 320 kbps bitrate");
+        q320->click();
+        check(settings.value(QStringLiteral("Plugins/youtube-downloader/AudioBitrate")).toInt() == 320,
+              "persist 320 kbps MP3 bitrate");
+
+        // Collapse to compact view and verify completion pill notification + history persistence.
+        panel.toggle();
+        wait(460);
+        const QString savedFile = directory.filePath(QStringLiteral("Lo-Fi Study Mix.mp3"));
+        {
+            QFile f(savedFile);
+            check(f.open(QIODevice::WriteOnly) && f.write("mp3") == 3, "create sample downloaded file");
+        }
+        panel.recordYouTubeDownloadForTest(QStringLiteral("Lo-Fi Study Mix"), savedFile,
+                                           QStringLiteral("https://www.youtube.com/watch?v=bGbA7drzv1U"), true);
+        wait(450);
+        auto *banner = panel.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        check(banner && banner->isVisible(), "completed download flashes a compact pill banner");
+
+        // Open Settings -> Plugins -> search YouTube -> open Details -> verify recent history & disable toggle.
+        panel.toggle();
+        wait(460);
+        button(QStringLiteral("All settings"))->click();
+        wait(440);
+        button(QStringLiteral("Open plugins"))->click();
+        wait(440);
+        check(button(QStringLiteral("View YouTube Downloader")), "YouTube Downloader appears in Installed plugins");
+        button(QStringLiteral("View YouTube Downloader"))->click();
+        wait(440);
+        check(button(QStringLiteral("YouTube default format")) &&
+              button(QStringLiteral("Embed metadata and cover art")) &&
+              button(QStringLiteral("YouTube cookies browser")) &&
+              button(QStringLiteral("Select cookies file")) &&
+              button(QStringLiteral("Clear history")),
+              "YouTube Downloader details expose format, metadata toggle, cookie auth controls, and history");
+        button(QStringLiteral("YouTube cookies browser"))->click();
+        auto *ffChoice = button(QStringLiteral("Firefox"));
+        check(ffChoice, "cookies browser selector offers Firefox");
+        ffChoice->click();
+        check(settings.value(QStringLiteral("Plugins/youtube-downloader/CookiesBrowser")).toString() == QStringLiteral("firefox"),
+              "persist selected cookies browser");
+
+        auto *disableBtn = button(QStringLiteral("Disable"));
+        check(disableBtn, "YouTube Downloader starts enabled with Disable button");
+        disableBtn->click();
+        wait(440);
+        panel.toggle();
+        wait(460);
+        panel.toggle();
+        wait(460);
+        auto *cardAfterDisable = panel.findChild<QWidget *>(QStringLiteral("YouTubeDownloaderCard"));
+        check(!cardAfterDisable || !cardAfterDisable->isVisible(),
+              "disabling YouTube Downloader hides its Control center card");
+
+        std::puts("YouTube Downloader (URL validation, MP4/MP3 args, progress parser, active tab fill, pill notice, settings) passed.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--widgets-and-controls")) {
         const auto liveSys = DesktopWidgets::readSystemSampleOnce();
         check(liveSys.ramPercent >= 0 && liveSys.ramPercent <= 100 && liveSys.ramTotalGb > 0.0,
@@ -228,13 +480,51 @@ int main(int argc, char **argv)
         button(QStringLiteral("All settings"))->click();
         wait(440);
 
-        // 2. Test Settings sidebar + direct switching + Plugins search + Peripheral Battery stays in Plugins.
+        // 2. Test Settings sidebar + uniform size across tabs + Full screen / Windowed mode + Plugins search.
         auto *sidebar = panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"));
         check(sidebar && sidebar->isVisible(), "Settings renders a clean left navigation sidebar");
+        const QSize uniformSettingsSize = panel.paintedShellForTest().toAlignedRect().size();
+        auto *windowModeBtn = button(QStringLiteral("Settings window mode"));
+        check(windowModeBtn && windowModeBtn->text() == QStringLiteral("Windowed"),
+              "Settings window defaults to Windowed mode");
+        auto *toggleFs = button(QStringLiteral("Toggle settings full screen"));
+        check(toggleFs, "sidebar offers one-click Full screen / Windowed toggle");
+        toggleFs->click();
+        wait(200);
+        check(settings.value(QStringLiteral("Island/SettingsFullScreen")).toBool() &&
+              panel.geometry() == panel.screen()->availableGeometry() &&
+              panel.paintedShellForTest().toAlignedRect().size() == panel.screen()->availableGeometry().size(),
+              "Full screen Settings mode expands cleanly to fill the display work area");
+        button(QStringLiteral("Open plugins"))->click();
+        wait(200);
+        check(panel.paintedShellForTest().toAlignedRect().size() == panel.screen()->availableGeometry().size(),
+              "Full screen Settings stays full screen across sidebar tab switches");
+        button(QStringLiteral("Toggle settings full screen"))->click();
+        wait(200);
+        check(!settings.value(QStringLiteral("Island/SettingsFullScreen")).toBool() &&
+              panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
+              "switching back to Windowed restores the exact uniform Settings window size");
+        button(QStringLiteral("Open general"))->click();
+        wait(440);
+        for (const QString &nav : {QStringLiteral("Open displays"), QStringLiteral("Open alerts"),
+                                   QStringLiteral("Open devices")}) {
+            auto *navBtn = button(nav);
+            check(navBtn, qPrintable(nav));
+            QElapsedTimer tabTimer;
+            tabTimer.start();
+            navBtn->click();
+            app.processEvents();
+            const qint64 elapsedMs = tabTimer.elapsed();
+            check(elapsedMs < 300, "Settings tab switch completes near-instantly without multi-second lag");
+            check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
+                  "Settings tabs keep an identical window size across sidebar navigation");
+        }
         auto *openPlugins = button(QStringLiteral("Open plugins"));
         check(openPlugins, "find Open plugins in sidebar");
         openPlugins->click();
         wait(440);
+        check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
+              "Plugins page keeps the same Settings window size");
         check(panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar")) &&
               panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"))->isVisible(),
               "sidebar remains visible on Plugins page");
@@ -252,19 +542,42 @@ int main(int argc, char **argv)
               "typing in Plugins search filters cards live");
         searchField->setText(QStringLiteral("zzzz-no-match"));
         app.processEvents();
+        wait(80);
         check(!button(QStringLiteral("View Peripheral Battery")), "unmatched search hides all plugin cards");
+        check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
+              "unmatched Plugins search keeps the Settings window size unchanged");
+        {
+            const int shellTop = panel.paintedShellForTest().toAlignedRect().top();
+            const int searchTop = searchField->mapTo(&panel, QPoint(0, 0)).y();
+            auto *installedPane = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
+            check(installedPane && (searchTop - shellTop) <= 110 &&
+                  (installedPane->mapTo(&panel, QPoint(0, 0)).y() - (searchTop + searchField->height())) <= 30,
+                  "unmatched Plugins search keeps search field and empty state anchored near the top");
+        }
         auto *clearPluginSearch = button(QStringLiteral("Clear plugin search"));
         check(clearPluginSearch, "show Clear button when search query is non-empty");
         clearPluginSearch->click();
         app.processEvents();
         check(button(QStringLiteral("View Peripheral Battery")) && button(QStringLiteral("View Desktop Lyrics")),
               "clearing search restores all plugins");
+        check(button(QStringLiteral("Disable YouTube Downloader")) && button(QStringLiteral("Disable unused plugins")),
+              "Plugins page provides direct per-plugin Disable button and Disable unused action to save RAM");
+        button(QStringLiteral("Disable unused plugins"))->click();
+        wait(150);
+        check(button(QStringLiteral("Enable YouTube Downloader")),
+              "Disable unused plugins turns off idle plugins to save RAM");
+        button(QStringLiteral("Enable YouTube Downloader"))->click();
+        wait(150);
+        check(button(QStringLiteral("Disable YouTube Downloader")),
+              "quick Enable button on plugin card re-enables the plugin directly");
 
         // 3. Switch directly from Plugins to Widgets via the sidebar!
         auto *openWidgets = button(QStringLiteral("Open widgets"));
         check(openWidgets, "sidebar allows direct 1-click navigation to Widgets");
         openWidgets->click();
         wait(440);
+        check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
+              "Widgets page keeps the same Settings window size");
         check(button(QStringLiteral("Add System Monitor")) &&
               button(QStringLiteral("Add Peripheral Battery")) &&
               button(QStringLiteral("Add Clock")),
@@ -279,6 +592,17 @@ int main(int argc, char **argv)
         app.processEvents();
         check(button(QStringLiteral("Add Clock")) && !button(QStringLiteral("Add System Monitor")),
               "Widgets search filters live");
+        widgetSearch->setText(QStringLiteral("zzzz-no-match"));
+        app.processEvents();
+        wait(80);
+        {
+            const int shellTop = panel.paintedShellForTest().toAlignedRect().top();
+            const int searchTop = widgetSearch->mapTo(&panel, QPoint(0, 0)).y();
+            auto *activePane = panel.findChild<QWidget *>(QStringLiteral("ActiveWidgets"));
+            check(activePane && (searchTop - shellTop) <= 110 &&
+                  (activePane->mapTo(&panel, QPoint(0, 0)).y() - (searchTop + widgetSearch->height())) <= 30,
+                  "unmatched Widgets search keeps search field and empty state anchored near the top");
+        }
         button(QStringLiteral("Clear widget search"))->click();
         app.processEvents();
 
@@ -326,9 +650,33 @@ int main(int argc, char **argv)
         check(!sysOverlay->grab().isNull() && !batOverlay->grab().isNull() && !clkOverlay->grab().isNull(),
               "all three desktop widgets render crisp frames");
 
-        // 4. Customize System Monitor: verify new metrics toggles & 3-mode Overlay level (Desktop / Above / Game overlay).
+        // 4. Customize System Monitor: verify transparent backdrop, all 4 display styles, new metrics, & overlay level.
         button(QStringLiteral("Customize System Monitor"))->click();
         wait(440);
+        auto *backdropBtn = button(QStringLiteral("Widget background style"));
+        check(backdropBtn, "Widget details expose Background style selector");
+        backdropBtn->click();
+        auto *transparentChoice = button(QStringLiteral("Transparent"));
+        check(transparentChoice, "Background style offers Transparent option");
+        transparentChoice->click();
+        check(settings.value(QStringLiteral("Widgets/system-monitor/Backdrop")).toInt() == int(WidgetBackdrop::Transparent),
+              "persist Transparent widget backdrop");
+        auto *chartStyleBtn = button(QStringLiteral("System monitor display style"));
+        check(chartStyleBtn, "System Monitor exposes Display style selector");
+        for (const auto &[label, expectedStyle] : QList<QPair<QString, int>>{
+                 {QStringLiteral("Pie & rings"), int(SystemMonitorStyle::Rings)},
+                 {QStringLiteral("Line graph"), int(SystemMonitorStyle::Line)},
+                 {QStringLiteral("Minimal text"), int(SystemMonitorStyle::MinimalText)},
+                 {QStringLiteral("Bars"), int(SystemMonitorStyle::Bars)}}) {
+            chartStyleBtn->click();
+            auto *choice = button(label);
+            check(choice, qPrintable(label));
+            choice->click();
+            check(settings.value(QStringLiteral("Widgets/system-monitor/Style")).toInt() == expectedStyle,
+                  "persist selected System Monitor display style");
+            panel.setSystemMonitorSampleForTest(sample);
+            check(!sysOverlay->grab().isNull(), "render System Monitor cleanly in each display style");
+        }
         check(button(QStringLiteral("Show CPU temperature")) &&
               button(QStringLiteral("Show GPU temperature")) &&
               button(QStringLiteral("Show VRAM usage")) &&
@@ -590,6 +938,11 @@ int main(int argc, char **argv)
         // Verify live Windows scan completes cleanly without crashing.
         const auto liveDevices = PeripheralBatteryMonitor::scanWindowsDevices(false);
         std::printf("Live Windows peripheral battery scan found %d device(s).\n", int(liveDevices.size()));
+        for (const auto &d : liveDevices) {
+            std::printf("  - %s [%s]: %s (%s)\n",
+                        qPrintable(d.name), qPrintable(d.source), qPrintable(d.percentLabel()),
+                        qPrintable(d.statusLabel(20)));
+        }
 
         QTemporaryDir directory;
         check(directory.isValid(), "create isolated Peripheral Battery settings");

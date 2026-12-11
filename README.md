@@ -75,6 +75,7 @@ Choose each widget’s **Overlay level** (**On desktop**, **Above windows**, or 
 | **Network Meter** | Show live download and upload rates for one Windows network adapter. |
 | **Screen Tools** | Pick any pixel on screen to copy `#HEX` with a pill swatch flash, or drag-select any region for offline `Windows.Media.Ocr`. |
 | **Peripheral Battery** | Show battery percentage, charging status, and low-battery pill alerts for wireless peripherals. |
+| **YouTube Downloader** | Download YouTube videos as MP4 (up to best/1080p/720p/480p) or extract MP3 audio (128–320 kbps with metadata & cover art) directly from Control center using SHA-256 verified `yt-dlp` and `ffmpeg`. |
 
 ## Video Bookmarks
 

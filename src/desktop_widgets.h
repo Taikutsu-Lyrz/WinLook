@@ -51,7 +51,15 @@ struct DesktopWidgetTheme {
 enum class WidgetBackdrop {
     Solid = 0,
     Translucent = 1,
-    Minimal = 2
+    Minimal = 2,
+    Transparent = 3
+};
+
+enum class SystemMonitorStyle {
+    Bars = 0,
+    Rings = 1,
+    Line = 2,
+    MinimalText = 3
 };
 
 enum class WidgetLayer {
@@ -115,6 +123,8 @@ public:
     void setShowFps(bool show);
     int systemMonitorIntervalMs() const;
     void setSystemMonitorIntervalMs(int ms);
+    SystemMonitorStyle systemMonitorStyle() const;
+    void setSystemMonitorStyle(SystemMonitorStyle style);
     const SystemMonitorSample &lastSystemSample() const;
 
     // Peripheral battery widget options
