@@ -2,12 +2,15 @@
 #include "agent_status.h"
 #include "control_center.h"
 #include "desktop_lyrics.h"
+#include "desktop_widgets.h"
 #include "file_converter.h"
 #include "landrop_plugin.h"
 #include "motion.h"
 #include "local_plugin.h"
 #include "network_meter.h"
+#include "peripheral_battery.h"
 #include "plugin_catalog.h"
+#include "screen_tools.h"
 #include "slider_drag_sound.h"
 #include "track_waveform.h"
 #include "release_updates.h"
@@ -26,6 +29,7 @@
 #include <QDialog>
 #include <QDir>
 #include <QImage>
+#include <QPainter>
 #include <QPushButton>
 #include <QPointer>
 #include <QProcess>
@@ -131,6 +135,583 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--widgets-and-controls")) {
+        const auto liveSys = DesktopWidgets::readSystemSampleOnce();
+        check(liveSys.ramPercent >= 0 && liveSys.ramPercent <= 100 && liveSys.ramTotalGb > 0.0,
+              "live Windows System Monitor reads physical memory stats");
+        std::printf("Live System Monitor probe: RAM %d%% (%.1f / %.1f GB), GPU avail=%d (%s) temp=%dC, CPU temp=%dC, VRAM avail=%d (%.1f/%.1f GB), Net avail=%d, FPS=%d (needsAdmin=%d)\n",
+                    liveSys.ramPercent, liveSys.ramUsedGb, liveSys.ramTotalGb, int(liveSys.gpuAvailable),
+                    qPrintable(liveSys.gpuName), liveSys.gpuTempC, liveSys.cpuTempC,
+                    int(liveSys.vramAvailable), liveSys.vramUsedGb, liveSys.vramTotalGb,
+                    int(liveSys.netAvailable), liveSys.activeFps, int(liveSys.fpsNeedsAdmin));
+
+        QTemporaryDir directory;
+        check(directory.isValid(), "create isolated Widgets & Controls profile");
+        check(QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf")) >= 0, "load Nunito font");
+        QSettings settings(directory.filePath(QStringLiteral("widgets.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+
+        ControlCenter panel(settings);
+        panel.show();
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : panel.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && (item->accessibleName() == name || item->text() == name))
+                    return item;
+            }
+            return nullptr;
+        };
+
+        // 1. Default close mode is Minimize button (outside clicks and pointer leaves keep panel open).
+        panel.toggle();
+        wait(460);
+        check(panel.isExpanded(), "Control center expands");
+        {
+            QMouseEvent outsideClick(QEvent::MouseButtonPress, QPointF(2, 2), panel.mapToGlobal(QPoint(2, 2)),
+                                     Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&panel, &outsideClick);
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(&panel, &leave);
+            wait(550);
+            check(panel.isExpanded(), "default Minimize button mode ignores outside click and pointer leave");
+        }
+
+        // Open All settings -> verify Close control center selector and switch to Click outside.
+        auto *allSettings = button(QStringLiteral("All settings"));
+        check(allSettings, "open All settings");
+        allSettings->click();
+        wait(440);
+        auto *closeModeBtn = button(QStringLiteral("Close control center"));
+        check(closeModeBtn && closeModeBtn->text() == QStringLiteral("Minimize button"),
+              "Close control center defaults to Minimize button");
+        closeModeBtn->click();
+        auto *clickOutside = button(QStringLiteral("Click outside"));
+        check(clickOutside && button(QStringLiteral("Leave window")),
+              "offer Minimize button, Click outside, and Leave window modes");
+        clickOutside->click();
+        check(settings.value(QStringLiteral("Island/PanelCloseMode")).toInt() == 1,
+              "persist Click outside mode");
+        {
+            QMouseEvent outsideClick(QEvent::MouseButtonPress, QPointF(2, 2), panel.mapToGlobal(QPoint(2, 2)),
+                                     Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&panel, &outsideClick);
+            wait(460);
+            check(!panel.isExpanded(), "Click outside mode collapses WinLook when clicking outside");
+        }
+
+        // Switch to Leave window mode and verify leaving closes WinLook after closeDelay.
+        panel.toggle();
+        wait(460);
+        button(QStringLiteral("All settings"))->click();
+        wait(440);
+        button(QStringLiteral("Close control center"))->click();
+        button(QStringLiteral("Leave window"))->click();
+        check(settings.value(QStringLiteral("Island/PanelCloseMode")).toInt() == 2,
+              "persist Leave window mode");
+        {
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(&panel, &leave);
+            wait(900);
+            check(!panel.isExpanded(), "Leave window mode collapses WinLook when pointer leaves");
+        }
+
+        // Reset back to Minimize button mode for navigating Plugins search and Widgets pages.
+        settings.setValue(QStringLiteral("Island/PanelCloseMode"), 0);
+        panel.toggle();
+        wait(460);
+        button(QStringLiteral("All settings"))->click();
+        wait(440);
+
+        // 2. Test Settings sidebar + direct switching + Plugins search + Peripheral Battery stays in Plugins.
+        auto *sidebar = panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"));
+        check(sidebar && sidebar->isVisible(), "Settings renders a clean left navigation sidebar");
+        auto *openPlugins = button(QStringLiteral("Open plugins"));
+        check(openPlugins, "find Open plugins in sidebar");
+        openPlugins->click();
+        wait(440);
+        check(panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar")) &&
+              panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"))->isVisible(),
+              "sidebar remains visible on Plugins page");
+        check(button(QStringLiteral("View Peripheral Battery")),
+              "Peripheral Battery remains in Plugins");
+        auto *searchPlugins = button(QStringLiteral("Search plugins"));
+        check(searchPlugins, "Plugins page has a Search button");
+        searchPlugins->click();
+        wait(150);
+        auto *searchField = panel.findChild<QLineEdit *>(QStringLiteral("PluginSearchField"));
+        check(searchField && searchField->isVisible(), "clicking Search reveals the Plugins search bar");
+        searchField->setText(QStringLiteral("Peripheral"));
+        app.processEvents();
+        check(button(QStringLiteral("View Peripheral Battery")) && !button(QStringLiteral("View Desktop Lyrics")),
+              "typing in Plugins search filters cards live");
+        searchField->setText(QStringLiteral("zzzz-no-match"));
+        app.processEvents();
+        check(!button(QStringLiteral("View Peripheral Battery")), "unmatched search hides all plugin cards");
+        auto *clearPluginSearch = button(QStringLiteral("Clear plugin search"));
+        check(clearPluginSearch, "show Clear button when search query is non-empty");
+        clearPluginSearch->click();
+        app.processEvents();
+        check(button(QStringLiteral("View Peripheral Battery")) && button(QStringLiteral("View Desktop Lyrics")),
+              "clearing search restores all plugins");
+
+        // 3. Switch directly from Plugins to Widgets via the sidebar!
+        auto *openWidgets = button(QStringLiteral("Open widgets"));
+        check(openWidgets, "sidebar allows direct 1-click navigation to Widgets");
+        openWidgets->click();
+        wait(440);
+        check(button(QStringLiteral("Add System Monitor")) &&
+              button(QStringLiteral("Add Peripheral Battery")) &&
+              button(QStringLiteral("Add Clock")),
+              "Widgets section lists System Monitor, Peripheral Battery, and Clock");
+
+        // Test Widgets search button too.
+        button(QStringLiteral("Search widgets"))->click();
+        wait(150);
+        auto *widgetSearch = panel.findChild<QLineEdit *>(QStringLiteral("WidgetSearchField"));
+        check(widgetSearch && widgetSearch->isVisible(), "Widgets page has a Search bar");
+        widgetSearch->setText(QStringLiteral("Clock"));
+        app.processEvents();
+        check(button(QStringLiteral("Add Clock")) && !button(QStringLiteral("Add System Monitor")),
+              "Widgets search filters live");
+        button(QStringLiteral("Clear widget search"))->click();
+        app.processEvents();
+
+        // Add all three widgets to the desktop and verify they render cleanly.
+        button(QStringLiteral("Add System Monitor"))->click();
+        wait(200);
+        button(QStringLiteral("Add Peripheral Battery"))->click();
+        wait(200);
+        button(QStringLiteral("Add Clock"))->click();
+        wait(200);
+
+        auto *sysOverlay = panel.desktopWidgetForTest(DesktopWidgets::systemMonitorId);
+        auto *batOverlay = panel.desktopWidgetForTest(DesktopWidgets::peripheralBatteryId);
+        auto *clkOverlay = panel.desktopWidgetForTest(DesktopWidgets::clockId);
+        check(sysOverlay && sysOverlay->isVisible() &&
+              batOverlay && batOverlay->isVisible() &&
+              clkOverlay && clkOverlay->isVisible(),
+              "all three desktop overlay widgets appear on desktop");
+
+        // Feed rich System Monitor sample (temps, VRAM, network, FPS) and verify rendering.
+        SystemMonitorSample sample;
+        sample.cpuPercent = 42;
+        sample.cpuTempC = 64;
+        sample.ramPercent = 68;
+        sample.ramUsedGb = 21.8;
+        sample.ramTotalGb = 32.0;
+        sample.gpuPercent = 76;
+        sample.gpuTempC = 61;
+        sample.gpuAvailable = true;
+        sample.gpuName = QStringLiteral("Radeon RX 9060 XT");
+        sample.vramPercent = 40;
+        sample.vramUsedGb = 6.4;
+        sample.vramTotalGb = 16.0;
+        sample.vramAvailable = true;
+        sample.netDownBps = 14500000.0;
+        sample.netUpBps = 1200000.0;
+        sample.netAvailable = true;
+        sample.activeFps = 144;
+        sample.activeFpsApp = QStringLiteral("Benchmark");
+        panel.setSystemMonitorSampleForTest(sample);
+        panel.setPeripheralBatteriesForTest({
+            {QStringLiteral("w-1"), QStringLiteral("WH-1000XM5"), QStringLiteral("Bluetooth"),
+             PeripheralKind::Headphones, PeripheralPowerState::Charging, 78, true, false}
+        });
+        check(!sysOverlay->grab().isNull() && !batOverlay->grab().isNull() && !clkOverlay->grab().isNull(),
+              "all three desktop widgets render crisp frames");
+
+        // 4. Customize System Monitor: verify new metrics toggles & 3-mode Overlay level (Desktop / Above / Game overlay).
+        button(QStringLiteral("Customize System Monitor"))->click();
+        wait(440);
+        check(button(QStringLiteral("Show CPU temperature")) &&
+              button(QStringLiteral("Show GPU temperature")) &&
+              button(QStringLiteral("Show VRAM usage")) &&
+              button(QStringLiteral("Show network speed")) &&
+              button(QStringLiteral("Show active game FPS")),
+              "System Monitor details expose CPU temp, GPU temp, VRAM, network speed, and FPS toggles");
+        auto *layerBtn = button(QStringLiteral("Widget overlay level"));
+        check(layerBtn, "System Monitor details expose Overlay level selector");
+        layerBtn->click();
+        auto *gameOverlayChoice = button(QStringLiteral("On top of everything"));
+        check(button(QStringLiteral("On desktop")) && button(QStringLiteral("Above windows")) && gameOverlayChoice,
+              "Overlay level offers On desktop, Above windows, and On top of everything");
+        gameOverlayChoice->click();
+        check(settings.value(QStringLiteral("Widgets/system-monitor/Layer")).toInt() == int(WidgetLayer::GameOverlay),
+              "persist Game overlay layer choice");
+        button(QStringLiteral("Compact layout"))->click();
+        wait(100);
+        check(!sysOverlay->grab().isNull(), "compact System Monitor performance HUD renders cleanly");
+        button(QStringLiteral("Compact layout"))->click();
+        button(QStringLiteral("Back"))->click();
+        wait(440);
+
+        // 5. Customize Clock: test edge-drag resizing, font picker, and format toggles.
+        button(QStringLiteral("Customize Clock"))->click();
+        wait(440);
+        auto *h24 = button(QStringLiteral("24-hour clock"));
+        auto *secs = button(QStringLiteral("Show seconds"));
+        auto *compactClock = button(QStringLiteral("Compact layout"));
+        auto *fontBtn = button(QStringLiteral("Clock font"));
+        check(h24 && secs && compactClock && fontBtn, "Clock widget details expose format, font, and compact controls");
+        h24->click();
+        secs->click();
+        fontBtn->click();
+        auto *segoeChoice = button(QStringLiteral("Segoe UI"));
+        if (!segoeChoice)
+            segoeChoice = button(QStringLiteral("Arial"));
+        check(segoeChoice, "Clock font selector lists installed system fonts");
+        const auto chosenFont = segoeChoice->text();
+        segoeChoice->click();
+        check(settings.value(QStringLiteral("Widgets/desktop-clock/FontFamily")).toString() == chosenFont,
+              "persist selected Clock font family");
+
+        // Drag bottom-right edge of Clock widget to resize interactively.
+        const QSize beforeResize = clkOverlay->size();
+        const QPoint localEdge(clkOverlay->width() - 14, clkOverlay->height() - 14);
+        const QPoint globalEdge = clkOverlay->mapToGlobal(localEdge);
+        const QPoint globalEnd = globalEdge + QPoint(92, 48);
+        {
+            QMouseEvent press(QEvent::MouseButtonPress, localEdge, globalEdge,
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(clkOverlay, &press);
+            QMouseEvent move(QEvent::MouseMove, clkOverlay->mapFromGlobal(globalEnd), globalEnd,
+                             Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(clkOverlay, &move);
+            QMouseEvent release(QEvent::MouseButtonRelease, clkOverlay->mapFromGlobal(globalEnd), globalEnd,
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(clkOverlay, &release);
+        }
+        wait(120);
+        check(clkOverlay->width() > beforeResize.width() + 50 &&
+              clkOverlay->height() > beforeResize.height() + 25 &&
+              settings.value(QStringLiteral("Widgets/desktop-clock/CustomSize")).toSize().isValid(),
+              "dragging Clock edges resizes the widget and persists custom size");
+        check(!clkOverlay->grab().isNull(), "resized Clock with custom font renders cleanly");
+
+        auto *resetSizeBtn = button(QStringLiteral("Reset size"));
+        check(resetSizeBtn, "Clock details show Reset size after resizing");
+        resetSizeBtn->click();
+        wait(120);
+        check(!settings.value(QStringLiteral("Widgets/desktop-clock/CustomSize")).isValid(),
+              "Reset size restores automatic Clock sizing");
+
+        auto *compactClockAfter = button(QStringLiteral("Compact layout"));
+        check(compactClockAfter, "Compact layout toggle stays present after resetting Clock size");
+        compactClockAfter->click();
+        check(settings.value(QStringLiteral("Widgets/desktop-clock/Use24Hour")).toBool() &&
+              settings.value(QStringLiteral("Widgets/desktop-clock/ShowSeconds")).toBool() &&
+              settings.value(QStringLiteral("Widgets/desktop-clock/Compact")).toBool(),
+              "persist Clock desktop widget preferences");
+
+        button(QStringLiteral("Back"))->click();
+        wait(440);
+        auto *hideAll = button(QStringLiteral("Hide all desktop widgets"));
+        check(hideAll, "show Hide all button when widgets are active");
+        hideAll->click();
+        wait(200);
+        check(!panel.desktopWidgetForTest(DesktopWidgets::systemMonitorId) &&
+              !panel.desktopWidgetForTest(DesktopWidgets::peripheralBatteryId) &&
+              !panel.desktopWidgetForTest(DesktopWidgets::clockId),
+              "Hide all removes all desktop widgets cleanly");
+
+        // 6. Verify Shortcut · Toggle + Open Control center directly does NOT minimize immediately
+        //    in Click outside or Leave window close modes, and collapses cleanly on second press.
+        panel.toggle();
+        wait(460);
+        settings.setValue(QStringLiteral("Island/PillVisibility"), 2);
+        settings.setValue(QStringLiteral("Island/ShortcutOpensControlCenter"), true);
+        for (const int closeMode : {1, 2}) {
+            settings.setValue(QStringLiteral("Island/PanelCloseMode"), closeMode);
+            check(panel.sendGlobalShortcutForTest(), "trigger shortcut toggle direct open");
+            wait(220);
+            if (closeMode == 1) {
+                QEvent deactivate(QEvent::ActivationChange);
+                QCoreApplication::sendEvent(&panel, &deactivate);
+            } else {
+                QEvent leave(QEvent::Leave);
+                QCoreApplication::sendEvent(&panel, &leave);
+            }
+            wait(650);
+            check(panel.isExpanded(), "shortcut toggle direct open stays open instead of minimizing instantly");
+            check(panel.sendGlobalShortcutForTest(), "second shortcut press collapses cleanly");
+            wait(460);
+            check(!panel.isExpanded(), "second shortcut press closes Control center");
+        }
+
+        std::puts("Desktop Widgets, expanded System Monitor, Game Overlay, Resizable Clock + Fonts, Settings Sidebar, and Shortcut Toggle passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--screen-tools")) {
+        const QColor sampleColor(QStringLiteral("#38BDF8"));
+        check(ScreenTools::formatHex(sampleColor, false) == QStringLiteral("#38BDF8") &&
+              ScreenTools::formatHex(sampleColor, true) == QStringLiteral("#38bdf8") &&
+              ScreenTools::formatRgb(sampleColor) == QStringLiteral("RGB(56, 189, 248)"),
+              "format picked colors in uppercase/lowercase HEX and RGB");
+
+        check(QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf")) >= 0,
+              "load Nunito font");
+        // Exercise offline Windows.Media.Ocr directly on a rendered high-contrast image.
+        QImage sample(480, 120, QImage::Format_ARGB32);
+        sample.fill(Qt::white);
+        {
+            QPainter p(&sample);
+            p.setRenderHint(QPainter::TextAntialiasing);
+            QFont font(QStringLiteral("Nunito"), 32, QFont::Bold);
+            p.setFont(font);
+            p.setPen(Qt::black);
+            p.drawText(sample.rect(), Qt::AlignCenter, QStringLiteral("WinLook OCR 2026"));
+        }
+        const auto languages = ScreenTools::availableOcrLanguages();
+        const auto ocr = ScreenTools::recognizeImage(sample);
+        if (!languages.isEmpty()) {
+            check(ocr.ok && (ocr.text.contains(QStringLiteral("WinLook"), Qt::CaseInsensitive) ||
+                             ocr.text.contains(QStringLiteral("2026"))),
+                  "Windows.Media.Ocr recognizes rendered text offline");
+            std::printf("Offline Windows OCR recognized: %s\n", qPrintable(ocr.text.simplified()));
+        } else {
+            check(ocr.engineUnavailable && !ocr.error.isEmpty(),
+                  "report cleanly when no Windows OCR language pack is installed");
+        }
+
+        QTemporaryDir directory;
+        check(directory.isValid(), "create isolated Screen Tools settings");
+        QSettings settings(directory.filePath(QStringLiteral("screen-tools.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+        ControlCenter panel(settings);
+        panel.show();
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : panel.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && (item->accessibleName() == name || item->text() == name))
+                    return item;
+            }
+            return nullptr;
+        };
+        auto *banner = panel.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        check(banner, "find shared pill banner");
+
+        panel.triggerColorPickedForTest(sampleColor);
+        wait(800);
+        check(QApplication::clipboard()->text() == QStringLiteral("#38BDF8"),
+              "Eyedropper copies uppercase #HEX to clipboard");
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("Color copied · #38BDF8"),
+              "Eyedropper flashes the color swatch banner in the pill");
+        const auto grabbed = banner->grab().toImage();
+        const int swatchCenterX = qRound(33 * banner->devicePixelRatioF());
+        check(grabbed.pixelColor(swatchCenterX, grabbed.height() / 2) == sampleColor,
+              "the pill banner paints the exact picked color swatch");
+
+        panel.triggerOcrResultForTest(QStringLiteral("Hello WinLook\nSecond line"), 2);
+        wait(200);
+        check(QApplication::clipboard()->text() == QStringLiteral("Hello WinLook\nSecond line"),
+              "Instant OCR copies recognized multi-line text to clipboard");
+        const auto bannerLabels = banner->findChildren<QLabel *>();
+        const auto hasLabel = [&](const QString &text) {
+            return std::any_of(bannerLabels.cbegin(), bannerLabels.cend(), [&](const QLabel *label) {
+                return label->isVisible() && label->text() == text;
+            });
+        };
+        check(banner->isVisible() && hasLabel(QStringLiteral("Instant OCR")) &&
+              hasLabel(QStringLiteral("Copied 2 lines")),
+              "Instant OCR displays a confirmation banner in the pill");
+
+        panel.toggle();
+        wait(460);
+        check(button(QStringLiteral("Eyedropper")) && button(QStringLiteral("OCR")),
+              "Control center shows both Eyedropper and OCR Quick Actions");
+        auto *allSettings = button(QStringLiteral("All settings"));
+        check(allSettings, "open settings");
+        allSettings->click();
+        wait(440);
+        auto *plugins = button(QStringLiteral("Open plugins"));
+        check(plugins, "open Plugins");
+        plugins->click();
+        wait(440);
+        auto *details = button(QStringLiteral("View Screen Tools"));
+        check(details, "find Screen Tools in Plugins");
+        details->click();
+        wait(440);
+        auto *lowercaseToggle = button(QStringLiteral("Lowercase #hex codes"));
+        check(lowercaseToggle && !lowercaseToggle->isChecked(), "lowercase HEX starts off");
+        lowercaseToggle->click();
+        check(settings.value(QStringLiteral("Island/ScreenToolsLowercaseHex")).toBool(), "persist lowercase HEX toggle");
+        auto *chip = button(QStringLiteral("Copy color #38BDF8"));
+        check(chip, "show recent picked color swatch chip");
+        chip->click();
+        check(QApplication::clipboard()->text() == QStringLiteral("#38bdf8"),
+              "clicking a recent swatch respects the lowercase preference");
+
+        auto *disable = button(QStringLiteral("Disable"));
+        check(disable, "disable Screen Tools plugin");
+        disable->click();
+        wait(440);
+        auto *back = button(QStringLiteral("Back"));
+        check(back, "return to Plugins");
+        back->click();
+        wait(440);
+        auto *done = button(QStringLiteral("Done"));
+        check(done, "return to All settings");
+        done->click();
+        wait(440);
+        done = button(QStringLiteral("Done"));
+        check(done, "return to Control center");
+        done->click();
+        wait(440);
+        check(!button(QStringLiteral("Eyedropper")) && !button(QStringLiteral("OCR")),
+              "disabling Screen Tools hides Eyedropper and OCR tiles");
+        std::puts("Screen Tools (Eyedropper swatch flash, offline Windows OCR, recent swatches, plugin toggle) passed.");
+        return 0;
+    }
+    if (app.arguments().value(1) == QStringLiteral("--peripheral-battery")) {
+        check(PeripheralBatteryMonitor::cleanDeviceName(QStringLiteral("WH-1000XM5 Hands-Free AG Audio")) ==
+                  QStringLiteral("WH-1000XM5") &&
+              PeripheralBatteryMonitor::cleanDeviceName(QStringLiteral("MX Master 3S (Bluetooth)")) ==
+                  QStringLiteral("MX Master 3S"),
+              "clean Bluetooth profile suffixes from peripheral names");
+        check(PeripheralBatteryMonitor::inferKind(QStringLiteral("Sony WH-1000XM5")) == PeripheralKind::Headphones &&
+              PeripheralBatteryMonitor::inferKind(QStringLiteral("MX Master 3S")) == PeripheralKind::Mouse &&
+              PeripheralBatteryMonitor::inferKind(QStringLiteral("Keychron K2")) == PeripheralKind::Keyboard &&
+              PeripheralBatteryMonitor::inferKind(QStringLiteral("Xbox Wireless Controller")) == PeripheralKind::Gamepad &&
+              PeripheralBatteryMonitor::inferKind(QStringLiteral("Surface Slim Pen")) == PeripheralKind::Stylus,
+              "classify peripheral icons by name and category");
+
+        // Verify live Windows scan completes cleanly without crashing.
+        const auto liveDevices = PeripheralBatteryMonitor::scanWindowsDevices(false);
+        std::printf("Live Windows peripheral battery scan found %d device(s).\n", int(liveDevices.size()));
+
+        QTemporaryDir directory;
+        check(directory.isValid(), "create isolated Peripheral Battery settings");
+        check(QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf")) >= 0,
+              "load Nunito font");
+        QSettings settings(directory.filePath(QStringLiteral("peripheral-battery.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+        settings.setValue(QStringLiteral("Island/Theme"), app.arguments().value(2, QStringLiteral("Dark")));
+        ControlCenter panel(settings);
+        panel.show();
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto button = [&](const QString &name) -> QAbstractButton * {
+            for (auto *item : panel.findChildren<QAbstractButton *>()) {
+                if (item->isVisible() && (item->accessibleName() == name || item->text() == name))
+                    return item;
+            }
+            return nullptr;
+        };
+        auto *banner = panel.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+        check(banner, "find shared pill banner");
+
+        PeripheralBatteryInfo headset{
+            QStringLiteral("dev-headset"), QStringLiteral("WH-1000XM5"), QStringLiteral("Bluetooth"),
+            PeripheralKind::Headphones, PeripheralPowerState::Discharging, 85, true, false};
+        PeripheralBatteryInfo mouse{
+            QStringLiteral("dev-mouse"), QStringLiteral("MX Master 3S"), QStringLiteral("Bluetooth LE"),
+            PeripheralKind::Mouse, PeripheralPowerState::Discharging, 64, true, false};
+        PeripheralBatteryInfo offlineKeyboard{
+            QStringLiteral("dev-kb"), QStringLiteral("Keychron K2"), QStringLiteral("Bluetooth"),
+            PeripheralKind::Keyboard, PeripheralPowerState::Discharging, 42, false, false};
+
+        // First snapshot sets the quiet startup baseline.
+        panel.setPeripheralBatteriesForTest({headset, offlineKeyboard});
+        wait(150);
+        check(!banner->isVisible(), "initial peripheral battery baseline stays quiet");
+
+        // Newly connected peripheral triggers a pill wave alert.
+        panel.setPeripheralBatteriesForTest({headset, mouse, offlineKeyboard});
+        wait(200);
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("MX Master 3S · 64%"),
+              "connecting a peripheral shows its battery wave alert in the pill");
+
+        // Low and critical thresholds trigger distinct alerts.
+        mouse.percent = 18;
+        panel.setPeripheralBatteriesForTest({headset, mouse, offlineKeyboard});
+        wait(200);
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("MX Master 3S · Battery low · 18%"),
+              "dropping below threshold shows a low peripheral battery alert");
+
+        mouse.percent = 8;
+        panel.setPeripheralBatteriesForTest({headset, mouse, offlineKeyboard});
+        wait(200);
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("MX Master 3S · Battery critical · 8%"),
+              "dropping to critical shows a critical peripheral battery alert");
+
+        // Charging start and full charge transitions.
+        headset.power = PeripheralPowerState::Charging;
+        panel.setPeripheralBatteriesForTest({headset, mouse, offlineKeyboard});
+        wait(200);
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("WH-1000XM5 · Charging · 85%"),
+              "charging transition displays a charging wave alert");
+
+        headset.percent = 100;
+        headset.power = PeripheralPowerState::Full;
+        panel.setPeripheralBatteriesForTest({headset, mouse, offlineKeyboard});
+        wait(200);
+        check(banner->isVisible() && banner->accessibleName() == QStringLiteral("WH-1000XM5 · Fully charged · 100%"),
+              "reaching 100% displays a fully charged wave alert");
+
+        // Verify Control Center card lists only connected devices by default.
+        panel.toggle();
+        wait(460);
+        auto *card = panel.findChild<QWidget *>(QStringLiteral("PeripheralBatteryCard"));
+        check(card && card->isVisible(), "Control center displays the Peripheral Battery card");
+        check(card->findChildren<QWidget *>(QStringLiteral("PeripheralBatteryRow")).size() == 2,
+              "only connected peripherals appear by default");
+
+        // Open Peripheral Battery plugin settings and enable compact idle pill + disconnected devices.
+        auto *allSettings = button(QStringLiteral("All settings"));
+        check(allSettings, "open settings");
+        allSettings->click();
+        wait(440);
+        auto *plugins = button(QStringLiteral("Open plugins"));
+        check(plugins, "open Plugins");
+        plugins->click();
+        wait(440);
+        auto *details = button(QStringLiteral("View Peripheral Battery"));
+        check(details, "find Peripheral Battery in Plugins");
+        details->click();
+        wait(440);
+        auto *compactToggle = button(QStringLiteral("Show in compact pill when idle"));
+        check(compactToggle && !compactToggle->isChecked(), "compact peripheral pill starts off");
+        compactToggle->click();
+        auto *disconnectedToggle = button(QStringLiteral("Show disconnected devices"));
+        check(disconnectedToggle && !disconnectedToggle->isChecked(), "disconnected devices toggle starts off");
+        disconnectedToggle->click();
+        wait(200);
+
+        auto *back = button(QStringLiteral("Back"));
+        back->click();
+        wait(440);
+        button(QStringLiteral("Done"))->click();
+        wait(440);
+        button(QStringLiteral("Done"))->click();
+        wait(440);
+        card = panel.findChild<QWidget *>(QStringLiteral("PeripheralBatteryCard"));
+        check(card && card->findChildren<QWidget *>(QStringLiteral("PeripheralBatteryRow")).size() == 3,
+              "enabling disconnected devices shows paired offline peripherals in the card");
+
+        panel.toggle();
+        wait(460);
+        auto *compact = panel.findChild<QWidget *>(QStringLiteral("CompactPeripheralBattery"));
+        check(compact && compact->isVisible(),
+              "compact idle pill shows connected peripheral battery when enabled");
+        std::puts("Peripheral Battery (Windows scanner, transitions, card, compact pill, settings) passed.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--codex-window")) {
         const auto expected = app.arguments().value(2).toUInt();
         check(expected && codexTargetMatchesForTest(expected), "find the running Codex window or package with a stale PID");

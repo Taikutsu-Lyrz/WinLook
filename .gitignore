@@ -4,23 +4,48 @@ AGENTS.override.md
 
 # Build, release staging, and optional local tools
 /build/
+/build-*/
 /dist/
 /out/
+/out-*/
 /package/
 /release/
 **/CMakeFiles/
 /.local-tools/
 CMakeCache.txt
 CMakeUserPresets.json
+compile_commands.json
 *.exe
 *.exe.bak
 *.exe.sha256
+*.dll
+*.lib
+*.exp
+*.ilk
+*.idb
 *.obj
 *.pdb
+*.res
+*.tlog
 *.log
+*.sln
+*.vcxproj*
+
+# Local test fixture outputs and scratch files
+/onboarding-drop.png
+/onboarding-bounce.png
+/onboarding-welcome.png
+/onboarding-preview.png
+/update-settings-columns.png
+*.ini
+*.tmp
 
 # Editor and Windows metadata
 /.vs/
+/.vscode/
+/.idea/
+/.cache/
 *.user
+.DS_Store
 Thumbs.db
 Desktop.ini

@@ -20,6 +20,8 @@ class BrowserBridge;
 class DesktopLyrics;
 #ifdef WINLOOK_TEST_FIXTURE
 struct WindowsNotification;
+struct PeripheralBatteryInfo;
+struct SystemMonitorSample;
 #endif
 
 class ControlCenter : public QWidget {
@@ -55,6 +57,11 @@ public:
     void showStatus(const QString &message);
 #ifdef WINLOOK_TEST_FIXTURE
     void showWindowsNotificationForTest(WindowsNotification item);
+    void triggerColorPickedForTest(const QColor &color);
+    void triggerOcrResultForTest(const QString &text, int lineCount, const QString &error = {});
+    void setPeripheralBatteriesForTest(const QList<PeripheralBatteryInfo> &devices);
+    void setSystemMonitorSampleForTest(const SystemMonitorSample &sample);
+    QWidget *desktopWidgetForTest(const QString &id) const;
     int shortcutDropDirectionForTest() const;
     void setPrimaryFullscreenForTest(bool fullscreen);
     QRectF paintedShellForTest() const;

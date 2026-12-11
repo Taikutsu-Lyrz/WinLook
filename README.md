@@ -1,6 +1,6 @@
 # WinLook
 
-WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. In **All settings → More settings → Displays**, choose which monitors show the pill.
+WinLook is a Windows control center that sits in a compact pill at the top of your screen. Expand it to control playback, adjust volume and brightness, start a focus timer, or share files nearby. Open **All settings** to navigate General, Displays, Alerts, Devices, Plugins, Widgets, and Updates from the left sidebar.
 
 ## Screenshots
 
@@ -29,8 +29,8 @@ In click-to-open mode, tap the compact pill to expand Control center. Hold it to
 | Pill visibility | Behavior |
 | --- | --- |
 | **Always visible** | The compact pill stays on screen. |
-| **Shortcut · Auto-hide** | The compact pill hides after eight seconds when first revealed or after you collapse the panel. |
-| **Shortcut · Toggle** | Press the shortcut again to hide the compact pill. If you expand and collapse the panel, the compact pill hides after eight seconds. |
+| **Shortcut · Auto-hide** | The compact pill hides after five seconds when first revealed or after you collapse the panel. |
+| **Shortcut · Toggle** | Press the shortcut again to hide the compact pill or collapse Control center. After collapsing, the compact pill hides after five seconds. |
 
 The shortcut modes keep the panel visible while it is expanded. The shortcut can also bring the pill above fullscreen apps on the selected displays. **Window and sound** lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
 
@@ -50,7 +50,19 @@ To silence the bottom-right banners, choose **Set up Do not disturb** and turn i
 
 ## Plugins
 
-Open **All settings → Plugins** to view installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
+Open **All settings → Plugins** to view, search, and manage installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
+
+## Desktop Widgets
+
+Open **All settings → Widgets** to add draggable floating overlays to your desktop or over games:
+
+| Widget | What it does |
+| --- | --- |
+| **System Monitor** | Tracks live CPU, RAM, GPU, CPU/GPU temperatures, dedicated VRAM, network throughput, and anti-cheat-safe active game FPS (via RTSS shared memory or Windows DXGI ETW) in full card or compact HUD bar layout. |
+| **Peripheral Battery** | Keeps wireless peripheral battery levels and status on your desktop (also available as a plugin). |
+| **Clock** | Displays a customizable desktop clock that you can resize by dragging any edge or corner, with custom font selection, 12/24-hour time, optional seconds, and date. |
+
+Choose each widget’s **Overlay level** (**On desktop**, **Above windows**, or **On top of everything** for borderless games with click-through when locked), or right-click any widget on screen. Under **All settings → General → Window and sound**, choose how Control center closes: **Minimize button** (default), **Click outside**, or **Leave window**.
 
 | Plugin | What it does |
 | --- | --- |
@@ -61,6 +73,8 @@ Open **All settings → Plugins** to view installed and available add-ons. WinLo
 | **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
 | **Video Bookmarks** | Save your spot in videos, articles, and PDFs from the pill. |
 | **Network Meter** | Show live download and upload rates for one Windows network adapter. |
+| **Screen Tools** | Pick any pixel on screen to copy `#HEX` with a pill swatch flash, or drag-select any region for offline `Windows.Media.Ocr`. |
+| **Peripheral Battery** | Show battery percentage, charging status, and low-battery pill alerts for wireless peripherals. |
 
 ## Video Bookmarks
 

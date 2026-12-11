@@ -6,6 +6,9 @@
 #include "video_bookmarks.h"
 #include "local_plugin.h"
 #include "network_meter.h"
+#include "desktop_widgets.h"
+#include "peripheral_battery.h"
+#include "screen_tools.h"
 #include "file_converter.h"
 #include "landrop_bridge.h"
 #include "landrop_plugin.h"
@@ -107,6 +110,7 @@
 #include <type_traits>
 #include <utility>
 #include <windows.h>
+#include <dbt.h>
 #include <lm.h>
 #include <mmsystem.h>
 #include <wtsapi32.h>
@@ -127,6 +131,8 @@ constexpr QSize agentPill(432, 82);
 const auto agentStatusPluginId = QStringLiteral("agent-status");
 const auto videoBookmarksPluginId = QStringLiteral("video-bookmarks");
 const auto networkMeterPluginId = QStringLiteral("network-meter");
+const auto screenToolsPluginId = QStringLiteral("screen-tools");
+const auto peripheralBatteryPluginId = QStringLiteral("peripheral-battery");
 constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 392;
 constexpr int quickColumns = 3;
@@ -141,7 +147,8 @@ enum class View { Compact, Panel, Settings, Share, Convert };
 enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
 const auto converterPluginId = QStringLiteral("file-converter");
-enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks };
+enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails };
+enum class PanelCloseMode { MinimizeButton, ClickOutside, LeaveWindow };
 struct SettingsDestination {
     SettingsPage page;
     const char *title;
@@ -1340,6 +1347,100 @@ private:
     Spring response;
 };
 
+class SidebarNavItem final : public QAbstractButton {
+public:
+    SidebarNavItem(const Theme &theme, const QString &title, const QString &iconPath, bool active,
+                   const QString &accessible)
+        : theme(theme), title(title), iconPath(iconPath), active(active)
+    {
+        setFixedHeight(35);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::StrongFocus);
+        setAttribute(Qt::WA_Hover);
+        setAccessibleName(accessible);
+        setToolTip(title);
+        hover.onChange([this] { update(); });
+        connect(this, &QAbstractButton::clicked, this, [] { playClickSound(); });
+    }
+
+protected:
+    void enterEvent(QEnterEvent *event) override
+    {
+        QAbstractButton::enterEvent(event);
+        animateTo(hover, 1.0, 120);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        QAbstractButton::leaveEvent(event);
+        animateTo(hover, 0.0, 150);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        const qreal hoverAmt = hover.currentValue().toReal();
+        if (active) {
+            roundRect(p, area, theme.quick, 10, theme.cardOutline);
+            // Sleek active accent bar on the left.
+            roundRect(p, QRectF(area.left() + 4, area.center().y() - 7, 3, 14), theme.foreground, 1.5);
+        } else if (hoverAmt > 0.01) {
+            QColor fill = theme.hover;
+            fill.setAlpha(qRound(175 * hoverAmt));
+            roundRect(p, area, fill, 10);
+        }
+        const auto icon = designPixmap(iconPath, p.device()->devicePixelRatioF(), QSize(16, 16));
+        const auto iconSize = icon.deviceIndependentSize();
+        p.drawPixmap(QPointF(area.left() + 21 - iconSize.width() / 2.0, area.center().y() - iconSize.height() / 2.0), icon);
+        p.setFont(uiFont(12, active ? QFont::Bold : QFont::DemiBold));
+        drawCrispText(p, area.adjusted(36, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                      title, active ? theme.foreground : theme.subtle);
+        if (hasFocus()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(theme.subtle, 1, Qt::DotLine));
+            p.drawRoundedRect(area.adjusted(1, 1, -1, -1), 10, 10);
+        }
+    }
+
+private:
+    Theme theme;
+    QString title;
+    QString iconPath;
+    bool active = false;
+    Spring hover;
+};
+
+class SettingsSidebarPanel final : public QWidget {
+public:
+    explicit SettingsSidebarPanel(const Theme &theme, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme)
+    {
+        setObjectName(QStringLiteral("SettingsSidebar"));
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        QPainterPath tint;
+        tint.addRoundedRect(area.adjusted(1, 1, shellRadius, -1), shellRadius - 1, shellRadius - 1);
+        p.save();
+        p.setClipRect(area);
+        p.fillPath(tint, theme.dark ? QColor(255, 255, 255, 6) : QColor(0, 0, 0, 5));
+        p.restore();
+        p.setPen(QPen(theme.dark ? QColor("#373739") : QColor("#deded9"), 1));
+        p.drawLine(QPointF(width() - 0.5, 14), QPointF(width() - 0.5, height() - 14));
+    }
+
+private:
+    Theme theme;
+};
+
 class AlbumArt : public QWidget {
 public:
     AlbumArt(QString fallback, int side) : fallback(std::move(fallback))
@@ -1396,14 +1497,102 @@ QString usbIconAsset(const Theme &theme, UsbIcon icon)
     return asset(theme, QString::fromLatin1(usbIconAssets[int(icon)]));
 }
 
+QString peripheralIconAsset(const Theme &theme, PeripheralKind kind)
+{
+    switch (kind) {
+    case PeripheralKind::Headphones: return asset(theme, QStringLiteral("UsbHeadphones"));
+    case PeripheralKind::Mouse: return asset(theme, QStringLiteral("UsbMouse"));
+    case PeripheralKind::Keyboard: return asset(theme, QStringLiteral("UsbKeyboard"));
+    case PeripheralKind::Gamepad: return asset(theme, QStringLiteral("UsbGamepad"));
+    case PeripheralKind::Stylus: return asset(theme, QStringLiteral("UsbStylus"));
+    case PeripheralKind::Generic: return asset(theme, QStringLiteral("BluetoothIcon"));
+    }
+    return asset(theme, QStringLiteral("BluetoothIcon"));
+}
+
+QColor peripheralBatteryColor(const Theme &theme, const PeripheralBatteryInfo &device, int lowThreshold)
+{
+    if (!device.connected) {
+        auto muted = theme.subtle;
+        muted.setAlpha(115);
+        return muted;
+    }
+    if (device.power == PeripheralPowerState::Charging || device.power == PeripheralPowerState::Wired)
+        return batteryChargeFill;
+    const int critical = qMin(10, lowThreshold);
+    if (device.percent >= 0 && lowThreshold > 0 && device.percent <= critical)
+        return QColor(QStringLiteral("#FA8383"));
+    if (device.percent >= 0 && lowThreshold > 0 && device.percent <= lowThreshold)
+        return QColor(QStringLiteral("#F3B36C"));
+    return batteryChargeFill;
+}
+
+class PeripheralBatteryGauge final : public QWidget {
+public:
+    PeripheralBatteryGauge(const Theme &theme, int percent, QColor fill, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme), percent(qBound(0, percent, 100)), fill(std::move(fill))
+    {
+        setFixedSize(44, 8);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF track(rect());
+        roundRect(painter, track, theme.track, 4);
+        const qreal filled = track.width() * percent / 100.0;
+        if (filled >= 2.0)
+            roundRect(painter, QRectF(track.left(), track.top(), qMax<qreal>(6.0, filled), track.height()), fill, 4);
+    }
+
+private:
+    Theme theme;
+    int percent;
+    QColor fill;
+};
+
+class ColorSwatchChip final : public QToolButton {
+public:
+    ColorSwatchChip(const Theme &theme, const QColor &color, const QString &hex, QWidget *parent = nullptr)
+        : QToolButton(parent), theme(theme), color(color)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setFixedSize(34, 34);
+        setAccessibleName(QStringLiteral("Copy color %1").arg(hex));
+        setToolTip(QStringLiteral("%1 · %2").arg(hex, ScreenTools::formatRgb(color)));
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF area = QRectF(rect()).adjusted(2, 2, -2, -2);
+        const auto border = underMouse() || hasFocus() ? theme.foreground
+            : color.lightness() < 128 ? QColor(255, 255, 255, 68) : QColor(0, 0, 0, 56);
+        painter.setPen(QPen(border, underMouse() || hasFocus() ? 2.0 : 1.0));
+        painter.setBrush(color);
+        painter.drawRoundedRect(area, 10, 10);
+    }
+
+private:
+    Theme theme;
+    QColor color;
+};
+
 struct PillNotification : WindowsNotification {
     int batteryPercent = -1;
     QColor batteryFill;
     BatteryWave batteryWave = BatteryWave::SoftSwell;
     QString usbPath;
     UsbIcon usbIcon = UsbIcon::Generic;
+    QColor swatchColor;
+    QString iconAssetPath;
     bool isBattery() const { return batteryPercent >= 0; }
-    bool isWindows() const { return !isBattery() && usbPath.isEmpty(); }
+    bool isColorSwatch() const { return swatchColor.isValid(); }
+    bool isWindows() const { return !isBattery() && !isColorSwatch() && usbPath.isEmpty() && iconAssetPath.isEmpty(); }
 };
 
 class NotificationBanner : public QWidget {
@@ -1457,7 +1646,28 @@ public:
         lastRevision = revision;
         lastWidth = availableWidth;
         lastScale = scale;
-        notificationContent->setVisible(!item.isBattery());
+        notificationContent->setVisible(!item.isBattery() && !item.isColorSwatch());
+        if (item.isColorSwatch()) {
+            batteryNotice = item;
+            setAccessibleName(QStringLiteral("Color copied · %1").arg(item.title));
+            const QFontMetrics titleMetrics(uiFont(15, QFont::Bold));
+            const QFontMetrics subMetrics(uiFont(10));
+            const QFontMetrics badgeMetrics(uiFont(10, QFont::DemiBold));
+            const int textBlock = qMax(titleMetrics.horizontalAdvance(item.title), subMetrics.horizontalAdvance(item.body));
+            const int badgeWidth = badgeMetrics.horizontalAdvance(QStringLiteral("Copied")) + 22;
+            bannerSize = {qMin(availableWidth, qMax(268, leftMargin + 34 + 12 + textBlock + 14 + badgeWidth + rightMargin)), 58};
+            if (newNotice) {
+                batterySweep.stop();
+                batterySweep.setDuration(680);
+                sweep = 1;
+                if (animate && windowsAnimationsEnabled()) {
+                    sweep = 0;
+                    batterySweep.start();
+                }
+            }
+            update();
+            return bannerSize;
+        }
         if (item.isBattery()) {
             batteryNotice = item;
             setAccessibleName(item.title + QStringLiteral(" · ") + item.body);
@@ -1467,6 +1677,7 @@ public:
                 percentMetrics.horizontalAdvance(item.body) + leftMargin + rightMargin + 22)), 56};
             if (newNotice) {
                 batterySweep.stop();
+                batterySweep.setDuration(1150);
                 sweep = 1;
                 if (animate && windowsAnimationsEnabled()) {
                     sweep = 0;
@@ -1517,6 +1728,22 @@ public:
         const auto logo = visibleLogo(item.icon);
         if (!item.usbPath.isEmpty()) {
             art->setPixmap(designPixmap(usbIconAsset(theme, item.usbIcon), scale, QSize(42, 42)));
+        } else if (!item.iconAssetPath.isEmpty()) {
+            const int pixels = qRound(iconSide * scale);
+            QPixmap badge(pixels, pixels);
+            badge.setDevicePixelRatio(scale);
+            badge.fill(Qt::transparent);
+            QPainter painter(&badge);
+            painter.setRenderHint(QPainter::Antialiasing);
+            const QRect badgeArea(0, 0, iconSide, iconSide);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(theme.track);
+            painter.drawRoundedRect(badgeArea, 12, 12);
+            const auto glyph = designPixmap(item.iconAssetPath, scale, QSize(22, 22));
+            const auto glyphSize = glyph.deviceIndependentSize();
+            painter.drawPixmap(QPointF((iconSide - glyphSize.width()) / 2.0, (iconSide - glyphSize.height()) / 2.0), glyph);
+            painter.end();
+            art->setPixmap(badge);
         } else if (logo.isNull()) {
             const int pixels = qRound(iconSide * scale);
             QPixmap badge(pixels, pixels);
@@ -1552,6 +1779,60 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override
     {
+        if (batteryNotice.isColorSwatch()) {
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing);
+            const QRectF area(rect());
+            const auto radius = qMin(shellRadius, height() / 2.0);
+            QPainterPath outline;
+            outline.addRoundedRect(area, radius, radius);
+            painter.setClipPath(outline);
+
+            // Soft translucent swatch bloom that sweeps across the pill on arrival and settles into a subtle accent tint.
+            const QColor swatch = batteryNotice.swatchColor;
+            const qreal pulse = std::sin(qBound(0.0, sweep, 1.0) * std::numbers::pi);
+            QLinearGradient glow(area.left(), area.center().y(), area.right(), area.center().y());
+            QColor leftTint = swatch;
+            leftTint.setAlpha(qRound((theme.dark ? 78 : 58) + 88 * pulse));
+            QColor midTint = swatch;
+            midTint.setAlpha(qRound((theme.dark ? 20 : 16) + 70 * pulse));
+            QColor rightTint = swatch;
+            rightTint.setAlpha(qRound(36 * pulse));
+            glow.setColorAt(0.0, leftTint);
+            glow.setColorAt(0.42, midTint);
+            glow.setColorAt(1.0, rightTint);
+            painter.fillPath(outline, glow);
+
+            constexpr qreal swatchSide = 34.0;
+            const QRectF swatchRect(leftMargin, (height() - swatchSide) / 2.0, swatchSide, swatchSide);
+            const QColor swatchBorder = swatch.lightness() < 128 ? QColor(255, 255, 255, 84) : QColor(0, 0, 0, 64);
+            roundRect(painter, swatchRect, swatch, 10, swatchBorder);
+
+            const auto badgeFont = uiFont(10, QFont::DemiBold);
+            const auto badgeText = QStringLiteral("Copied");
+            const qreal badgeW = QFontMetrics(badgeFont).horizontalAdvance(badgeText) + 18;
+            const qreal badgeH = 24;
+            const QRectF badgeRect(width() - rightMargin - badgeW, (height() - badgeH) / 2.0, badgeW, badgeH);
+            roundRect(painter, badgeRect, theme.quick, 12, theme.cardOutline);
+            painter.setFont(badgeFont);
+            drawCrispText(painter, badgeRect, Qt::AlignCenter, badgeText, theme.foreground);
+
+            const qreal textLeft = swatchRect.right() + 12;
+            const qreal textWidth = qMax<qreal>(1, badgeRect.left() - textLeft - 10);
+            const QRectF hexArea(textLeft, 9, textWidth, 21);
+            const QRectF rgbArea(textLeft, 30, textWidth, 18);
+            const auto titleFont = uiFont(15, QFont::Bold);
+            painter.setFont(titleFont);
+            drawCrispText(painter, hexArea, Qt::AlignLeft | Qt::AlignVCenter,
+                          QFontMetrics(titleFont).elidedText(batteryNotice.title, Qt::ElideRight, qFloor(textWidth)),
+                          theme.foreground);
+            const auto subFont = uiFont(10);
+            painter.setFont(subFont);
+            drawCrispText(painter, rgbArea, Qt::AlignLeft | Qt::AlignVCenter,
+                          QFontMetrics(subFont).elidedText(batteryNotice.body, Qt::ElideRight, qFloor(textWidth)),
+                          theme.subtle);
+            return;
+        }
         if (!batteryNotice.isBattery())
             return;
         QPainter painter(this);
@@ -2492,16 +2773,25 @@ void clearLayout(QLayout *layout)
     }
 }
 
-constexpr std::array<const char *, 6> quickNames{"Wi-Fi", "Bluetooth", "Focus", "LanDrop", "Bookmark", "Microphone"};
-constexpr std::array<const char *, 6> quickAssets{"WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop", "Bookmark", "Microphone"};
+constexpr std::array<const char *, 8> quickNames{
+    "Wi-Fi", "Bluetooth", "Focus", "LanDrop", "Bookmark", "Microphone", "Eyedropper", "OCR"};
+constexpr std::array<const char *, 8> quickAssets{
+    "WiFiIcon", "BluetoothIcon", "FocusIcon", "LanDrop", "Bookmark", "Microphone", "Eyedropper", "Ocr"};
 constexpr int lanDropTile = 3;
 constexpr int bookmarkTile = 4;
 constexpr int microphoneTile = 5;
-enum PanelSection { Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection, NetworkSection };
-constexpr std::array<const char *, 9> sectionNames{
-    "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics", "Chrome companion", "Network Meter"};
-constexpr std::array<const char *, 9> sectionAssets{
-    "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon", "MusicQueue", "Settings", "LanDrop"};
+constexpr int eyedropperTile = 6;
+constexpr int ocrTile = 7;
+enum PanelSection {
+    Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection,
+    NetworkSection, PeripheralBatterySection
+};
+constexpr std::array<const char *, 10> sectionNames{
+    "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics",
+    "Chrome companion", "Network Meter", "Peripheral Battery"};
+constexpr std::array<const char *, 10> sectionAssets{
+    "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon",
+    "MusicQueue", "Settings", "LanDrop", "Battery"};
 enum class ReceiveState { Unknown, Stopped, Paused, Receiving };
 
 class LayoutTile : public MotionButton {
@@ -2839,6 +3129,99 @@ private:
     QLabel *download = nullptr, *upload = nullptr, *disconnected = nullptr;
 };
 
+class CompactPeripheralBattery final : public QWidget {
+public:
+    explicit CompactPeripheralBattery(const Theme &theme) : theme(theme)
+    {
+        setObjectName(QStringLiteral("CompactPeripheralBattery"));
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+
+    QSize setDevices(const QList<PeripheralBatteryInfo> &connected, int lowThreshold, int maxWidth)
+    {
+        shown.clear();
+        for (const auto &device : connected) {
+            if (device.connected && device.percent >= 0) {
+                shown.append(device);
+                if (shown.size() == 2)
+                    break;
+            }
+        }
+        threshold = lowThreshold;
+        const QFont font = uiFont(11, QFont::DemiBold);
+        const QFontMetrics metrics(font);
+        int desired = 192;
+        if (shown.size() == 1) {
+            const auto text = QStringLiteral("%1 · %2").arg(shown.first().name, shown.first().percentLabel());
+            desired = qBound(192, 18 + 18 + 8 + metrics.horizontalAdvance(text) + 18, 300);
+        } else if (shown.size() >= 2) {
+            const int w1 = 18 + 6 + metrics.horizontalAdvance(shown[0].percentLabel());
+            const int w2 = 18 + 6 + metrics.horizontalAdvance(shown[1].percentLabel());
+            desired = qBound(204, 18 + w1 + 18 + w2 + 18, 288);
+        }
+        update();
+        return {qMin(maxWidth, desired), networkPill.height()};
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        if (shown.isEmpty())
+            return;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const qreal dpr = devicePixelRatioF();
+        const QFont font = uiFont(11, QFont::DemiBold);
+        painter.setFont(font);
+        const QFontMetrics metrics(font);
+
+        if (shown.size() == 1) {
+            const auto &device = shown.first();
+            const auto icon = designPixmap(peripheralIconAsset(theme, device.kind), dpr, QSize(16, 16));
+            const QString pct = device.percentLabel();
+            const int pctWidth = metrics.horizontalAdvance(pct);
+            const int innerLeft = 18;
+            const int innerRight = width() - 18;
+            const qreal iconY = (height() - icon.deviceIndependentSize().height()) / 2.0;
+            painter.drawPixmap(QPointF(innerLeft, iconY), icon);
+
+            const int nameLeft = innerLeft + 24;
+            const int nameWidth = qMax(0, innerRight - pctWidth - 10 - nameLeft);
+            const auto name = metrics.elidedText(device.name, Qt::ElideRight, nameWidth);
+            drawCrispText(painter, QRectF(nameLeft, 0, nameWidth, height()),
+                          Qt::AlignLeft | Qt::AlignVCenter, name, theme.foreground);
+            const QColor ink = peripheralBatteryColor(theme, device, threshold);
+            drawCrispText(painter, QRectF(innerRight - pctWidth, 0, pctWidth, height()),
+                          Qt::AlignRight | Qt::AlignVCenter, pct, ink);
+            return;
+        }
+
+        const int half = width() / 2;
+        for (int i = 0; i < 2; ++i) {
+            const auto &device = shown[i];
+            const auto icon = designPixmap(peripheralIconAsset(theme, device.kind), dpr, QSize(16, 16));
+            const QString pct = device.percentLabel();
+            const int pctWidth = metrics.horizontalAdvance(pct);
+            const int totalW = 16 + 6 + pctWidth;
+            const int slotX = i == 0 ? 14 : half + 4;
+            const int slotW = half - 18;
+            const qreal startX = slotX + qMax(0.0, (slotW - totalW) / 2.0);
+            const qreal iconY = (height() - icon.deviceIndependentSize().height()) / 2.0;
+            painter.drawPixmap(QPointF(startX, iconY), icon);
+            const QColor ink = peripheralBatteryColor(theme, device, threshold);
+            drawCrispText(painter, QRectF(startX + 22, 0, pctWidth, height()),
+                          Qt::AlignLeft | Qt::AlignVCenter, pct, ink);
+        }
+        painter.setPen(QPen(theme.outline, 1));
+        painter.drawLine(QPointF(half, 10), QPointF(half, height() - 10));
+    }
+
+private:
+    Theme theme;
+    QList<PeripheralBatteryInfo> shown;
+    int threshold = 20;
+};
+
 struct PillWidgets {
     QWidget *compact = nullptr;
     QWidget *incomingCard = nullptr;
@@ -2852,6 +3235,7 @@ struct PillWidgets {
     QLabel *miniTitle = nullptr;
     QLabel *miniArtist = nullptr;
     CompactNetworkRates *miniNetwork = nullptr;
+    CompactPeripheralBattery *miniPeripherals = nullptr;
     QLabel *miniTransferIcon = nullptr;
     QProgressBar *miniProgress = nullptr;
     QWidget *miniHeader = nullptr;
@@ -3234,6 +3618,26 @@ struct ControlCenter::State {
     QTimer networkTimer;
     QPointer<QLabel> networkAdapterLabel, networkRatesLabel, networkDownloaded, networkUploaded, networkDuration;
     QPointer<QToolButton> panelNetworkAdapter, settingsNetworkAdapter;
+    ScreenTools screenTools{window};
+    bool screenCapturePending = false;
+    bool ocrRunning = false;
+    QStringList recentColors;
+    QString lastOcrText;
+    QPointer<MotionButton> eyedropperButton, ocrButton;
+    PeripheralBatteryMonitor peripheralBattery{window};
+    QTimer peripheralRefreshDebounce;
+    QPointer<QVBoxLayout> peripheralPanelRows;
+    QPointer<QLabel> peripheralPanelSummary;
+    QPointer<QToolButton> peripheralPanelRefresh;
+    DesktopWidgets desktopWidgets{settings, window};
+    QString selectedWidget;
+    int widgetCatalogScroll = 0;
+    bool pluginSearchOpen = false;
+    QString pluginSearchQuery;
+    QPointer<QLineEdit> pluginSearchInput;
+    bool widgetSearchOpen = false;
+    QString widgetSearchQuery;
+    QPointer<QLineEdit> widgetSearchInput;
     VideoBookmarks videoBookmarks{settings};
     QPointer<MotionButton> bookmarkButton;
     QPointer<QLabel> bookmarkFeedback;
@@ -3271,6 +3675,7 @@ struct ControlCenter::State {
     bool incomingResponding = false;
     QScrollArea *panel = nullptr;
     QScrollArea *preferences = nullptr;
+    QWidget *settingsSidebar = nullptr;
     QWidget *moduleArea = nullptr;
     int settingsVisualColumns = 0;
     QWidget *settingsFooter = nullptr;
@@ -3390,6 +3795,10 @@ struct ControlCenter::State {
     QKeySequence registeredShortcut;
     HWND shortcutReceiver = nullptr;
     bool shortcutSession = false;
+    bool openedViaShortcut = false;
+    bool activatedInCurrentView = false;
+    QElapsedTimer viewOpenedAt;
+    QElapsedTimer lastShortcutTrigger;
     bool primaryFullscreen = false;
     bool lanDropChanging = false;
     bool lanDropRemoving = false;
@@ -3682,7 +4091,7 @@ struct ControlCenter::State {
         };
         shortcutIdle.setSingleShot(true);
         shortcutIdle.setTimerType(Qt::PreciseTimer);
-        shortcutIdle.setInterval(8000);
+        shortcutIdle.setInterval(5000);
         QObject::connect(&shortcutIdle, &QTimer::timeout, window, [this] {
             if (!shortcutSession || view != View::Compact)
                 return;
@@ -3749,14 +4158,19 @@ struct ControlCenter::State {
             changeView(View::Panel, true);
         });
         QObject::connect(&closeDelay, &QTimer::timeout, window, [this] {
-            if (!window->isVisible() || view != View::Panel || !hoverOpened)
+            if (!window->isVisible() || !dismissOnLeave())
                 return;
-            if (reveal.state() == QAbstractAnimation::Running || pointerInShell() ||
+            if (pointerInShell()) {
+                openedViaShortcut = false;
+                closeDelay.start(430);
+                return;
+            }
+            if (reveal.state() == QAbstractAnimation::Running ||
                 selector || QApplication::activePopupWidget() || QApplication::activeModalWidget() ||
                 (volume.slider && volume.slider->isSliderDown()) || (focusSlider && focusSlider->isSliderDown()) ||
                 std::any_of(brightnessRows.cbegin(), brightnessRows.cend(),
                             [](const LevelRow &level) { return level.slider->isSliderDown(); })) {
-                closeDelay.start();
+                closeDelay.start(430);
                 return;
             }
             changeView(View::Compact);
@@ -4013,6 +4427,14 @@ struct ControlCenter::State {
                 currentNotification = {};
                 notificationDuration.stop();
             }
+        } else if (notification.isColorSwatch() || !notification.iconAssetPath.isEmpty()) {
+            notificationQueue.removeIf([](const PendingNotification &item) {
+                return item.content.isColorSwatch() || !item.content.iconAssetPath.isEmpty();
+            });
+            if (currentNotification.isColorSwatch() || !currentNotification.iconAssetPath.isEmpty()) {
+                currentNotification = {};
+                notificationDuration.stop();
+            }
         }
         if (notificationQueue.size() == 8)
             notificationQueue.dequeue();
@@ -4131,9 +4553,28 @@ struct ControlCenter::State {
 
     bool hoverEnabled() const { return option(QStringLiteral("OpenOnHover"), false).toBool(); }
 
+    PanelCloseMode panelCloseMode() const
+    {
+        return PanelCloseMode(qBound(0, option(QStringLiteral("PanelCloseMode"), 0).toInt(), 2));
+    }
+
+    static QStringList panelCloseModeLabels()
+    {
+        return {QStringLiteral("Minimize button"), QStringLiteral("Click outside"), QStringLiteral("Leave window")};
+    }
+
     bool dismissOnOutsideClick() const
     {
-        return clickOpened && !hoverEnabled() && (view == View::Panel || view == View::Settings);
+        return panelCloseMode() == PanelCloseMode::ClickOutside && (view == View::Panel || view == View::Settings);
+    }
+
+    bool dismissOnLeave() const
+    {
+        if (view != View::Panel && view != View::Settings)
+            return false;
+        if (panelCloseMode() == PanelCloseMode::LeaveWindow)
+            return true;
+        return hoverOpened && view == View::Panel && !option(QStringLiteral("PanelCloseMode"), {}).isValid();
     }
     bool alwaysOnTop() const { return option(QStringLiteral("AlwaysOnTop"), true).toBool(); }
 
@@ -4245,9 +4686,9 @@ struct ControlCenter::State {
             pill->setWindowOpacity(opacity);
         };
         const bool banner = notificationShowing || notificationClosing;
-        setHidden(window, pillHidden(display, false, banner));
+        setHidden(window, screenCapturePending || pillHidden(display, false, banner));
         for (auto it = monitorPills.cbegin(); it != monitorPills.cend(); ++it)
-            setHidden(it.value(), pillHidden(it.key(), true, banner));
+            setHidden(it.value(), screenCapturePending || pillHidden(it.key(), true, banner));
         syncAudioMeter();
     }
 
@@ -4272,6 +4713,7 @@ struct ControlCenter::State {
                 setPillCaptureExcluded(mirror->internalWinId(), pillCaptureExcluded());
         if (selector && selector->internalWinId())
             setPillCaptureExcluded(selector->internalWinId(), captureExcluded());
+        desktopWidgets.setCaptureExcluded(captureExcluded());
     }
 
     void syncMirrorShortcutAnimation()
@@ -4329,8 +4771,23 @@ struct ControlCenter::State {
         }
     }
 
+    void activateWindowForOutsideClick()
+    {
+        if (!dismissOnOutsideClick())
+            return;
+        if (QGuiApplication::platformName() == QStringLiteral("windows") && window->internalWinId())
+            SetForegroundWindow(reinterpret_cast<HWND>(window->internalWinId()));
+        window->raise();
+        window->activateWindow();
+        if (window->isActiveWindow())
+            activatedInCurrentView = true;
+    }
+
     void triggerPillShortcut()
     {
+        if (lastShortcutTrigger.isValid() && lastShortcutTrigger.elapsed() < 180)
+            return;
+        lastShortcutTrigger.start();
         const auto mode = pillVisibility();
         const bool openPanel = option(QStringLiteral("ShortcutOpensControlCenter"), false).toBool();
         if (view != View::Compact) {
@@ -4352,7 +4809,8 @@ struct ControlCenter::State {
         // Raise the shortcut reveal above other topmost windows without taking focus.
         applyPillStacking();
         if (openPanel) {
-            changeView(View::Panel);
+            applyPillVisibility();
+            changeView(View::Panel, false, true);
             return;
         }
         if (dropIn)
@@ -4486,11 +4944,16 @@ struct ControlCenter::State {
     QList<int> layoutOrder(bool quickActions) const
     {
         QList<int> defaults = quickActions ? QList<int>{0, 1, lanDropTile, 2}
-            : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection, NetworkSection};
+            : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection,
+                         NetworkSection, PeripheralBatterySection};
         if (quickActions && pluginInstalled(videoBookmarksPluginId))
             defaults.append(bookmarkTile);
         if (quickActions)
             defaults.append(microphoneTile);
+        if (quickActions && pluginInstalled(screenToolsPluginId)) {
+            defaults.append(eyedropperTile);
+            defaults.append(ocrTile);
+        }
         const auto legacy = quickActions ? QStringLiteral("BluetoothFirst") : QStringLiteral("QuickFirst");
         if (option(legacy, false).toBool())
             defaults.swapItemsAt(0, 1);
@@ -4526,12 +4989,19 @@ struct ControlCenter::State {
         return qApp->styleHints()->colorScheme() != Qt::ColorScheme::Light;
     }
 
+    DesktopWidgetTheme desktopWidgetTheme() const
+    {
+        return {theme.dark, theme.shell, theme.outline, theme.card, theme.cardOutline,
+                theme.quick, theme.foreground, theme.subtle, theme.track};
+    }
+
     void applyTheme()
     {
         const bool dark = wantsDark();
         if (theme.dark == dark)
             return;
         theme = paletteFor(dark);
+        desktopWidgets.setTheme(desktopWidgetTheme());
         build();
         place();
     }
@@ -4610,6 +5080,9 @@ struct ControlCenter::State {
         pill.miniNetwork = new CompactNetworkRates(theme);
         pill.miniNetwork->hide();
         body->addWidget(pill.miniNetwork);
+        pill.miniPeripherals = new CompactPeripheralBattery(theme);
+        pill.miniPeripherals->hide();
+        body->addWidget(pill.miniPeripherals);
         pill.miniNotification = new NotificationBanner(theme, target);
         auto *notificationEffect = new QGraphicsOpacityEffect(pill.miniNotification);
         notificationEffect->setOpacity(1);
@@ -4848,9 +5321,9 @@ struct ControlCenter::State {
         auto *text = new QVBoxLayout;
         text->setSpacing(3);
         text->setAlignment(Qt::AlignVCenter);
-        text->addWidget(textLabel(isSettings ? QStringLiteral("All settings") : QStringLiteral("Control center"),
+        text->addWidget(textLabel(isSettings ? QStringLiteral("General") : QStringLiteral("Control center"),
                                   20, theme.foreground, QFont::Bold));
-        auto *subtitle = textLabel(isSettings ? QStringLiteral("Make the island feel like you.")
+        auto *subtitle = textLabel(isSettings ? QStringLiteral("Layout, window behavior, sound, and pill shortcut.")
             : transientStatus.isEmpty() ? QStringLiteral("A little more in control.") : transientStatus, 11, theme.subtle);
         text->addWidget(subtitle);
         if (!isSettings)
@@ -4860,6 +5333,7 @@ struct ControlCenter::State {
             panelReceipt = transferReceiptButton();
             layout->addWidget(panelReceipt);
             auto *button = iconButton(QStringLiteral("Collapse island"), QStringLiteral("CollapseChevron"), 32, theme.quick);
+            button->setFocusPolicy(Qt::ClickFocus);
             layout->addWidget(button);
             QObject::connect(button, &QAbstractButton::clicked, window, [this] { changeView(View::Compact); });
         }
@@ -5008,6 +5482,18 @@ struct ControlCenter::State {
                 button->setSound(MotionButton::Sound::Click);
                 updateBookmarkTile();
             }
+            if (i == eyedropperTile) {
+                eyedropperButton = button;
+                button->setVisible(false);
+                button->setSound(MotionButton::Sound::Click);
+                button->setToolTip(QStringLiteral("Pick any pixel on screen and copy #HEX"));
+            }
+            if (i == ocrTile) {
+                ocrButton = button;
+                button->setVisible(false);
+                button->setSound(MotionButton::Sound::Click);
+                button->setToolTip(QStringLiteral("Drag-select any region to copy text offline"));
+            }
             if (i == microphoneTile) {
                 auto *controls = column(button, QMargins(0, 5, 6, 0), 0);
                 microphonePicker = iconButton(QStringLiteral("Choose microphone input"), QStringLiteral("MicInput"), 24);
@@ -5023,6 +5509,10 @@ struct ControlCenter::State {
                     toggleReceiving();
                 } else if (i == bookmarkTile) {
                     bookmarkCurrentPage();
+                } else if (i == eyedropperTile) {
+                    launchEyedropper();
+                } else if (i == ocrTile) {
+                    launchInstantOcr();
                 } else if (i == microphoneTile) {
                     if (system.microphoneMuted >= 0) {
                         playToggleSound(system.microphoneMuted != 0);
@@ -5151,11 +5641,18 @@ struct ControlCenter::State {
         for (auto *button : connections)
             quickLayout->removeWidget(button);
         const bool bookmarksAvailable = pluginEnabled(videoBookmarksPluginId);
+        const bool screenToolsAvailable = pluginEnabled(screenToolsPluginId);
         if (!bookmarksAvailable)
             connections[bookmarkTile]->hide();
+        if (!screenToolsAvailable) {
+            connections[eyedropperTile]->hide();
+            connections[ocrTile]->hide();
+        }
         for (const auto index : layoutOrder(true)) {
             auto *button = connections[index];
-            const bool shown = quickVisible(index) && (index != bookmarkTile || bookmarksAvailable);
+            const bool shown = quickVisible(index) &&
+                (index != bookmarkTile || bookmarksAvailable) &&
+                ((index != eyedropperTile && index != ocrTile) || screenToolsAvailable);
             button->setVisible(shown);
             if (shown) {
                 quickLayout->addWidget(button, shownCount / quickColumns, shownCount % quickColumns);
@@ -5176,7 +5673,8 @@ struct ControlCenter::State {
                 (index == FocusTimer && tiles.value(QStringLiteral("focus")).shell);
             section->setVisible(sectionVisible(index) &&
                 !pinned && (index != QuickActions || shownCount > 0) && (index != Brightness || brightnessVisible) &&
-                (index != NetworkSection || networkMeter.isEnabled()));
+                (index != NetworkSection || networkMeter.isEnabled()) &&
+                (index != PeripheralBatterySection || pluginEnabled(peripheralBatteryPluginId)));
         }
         packPanelModules(availablePanelColumns());
     }
@@ -6171,7 +6669,7 @@ struct ControlCenter::State {
             else
                 stopFocus();
             updateFocus();
-            if (hoverOpened && !window->underMouse())
+            if (dismissOnLeave() && !window->underMouse())
                 closeDelay.start();
         });
         return pinnable(QStringLiteral("focus"), QStringLiteral("Focus timer"), content, heading);
@@ -6403,7 +6901,7 @@ struct ControlCenter::State {
             if (selector != popup)
                 return;
             selector.clear();
-            if (hoverOpened && !window->underMouse())
+            if (dismissOnLeave() && !window->underMouse())
                 closeDelay.start();
         };
         popup->outsidePressed = [this](const QPoint &global) {
@@ -7169,6 +7667,454 @@ struct ControlCenter::State {
         refreshNetworkLabels();
     }
 
+    ScreenTools::Palette screenToolsPalette() const
+    {
+        return {theme.dark, theme.shell, theme.outline, theme.card, theme.foreground, theme.subtle, theme.inverse};
+    }
+
+    bool lowercaseHexEnabled() const
+    {
+        return option(QStringLiteral("ScreenToolsLowercaseHex"), false).toBool();
+    }
+
+    QString selectedOcrLanguage() const
+    {
+        return option(QStringLiteral("ScreenToolsOcrLanguage"), QString()).toString();
+    }
+
+    void updateScreenToolsTiles()
+    {
+        if (eyedropperButton) {
+            const auto caption = recentColors.isEmpty() ? QStringLiteral("Pick #HEX") : recentColors.first();
+            eyedropperButton->setSubcaption(caption);
+            eyedropperButton->setAccessibleDescription(caption);
+            eyedropperButton->setIconAsset(asset(theme, QStringLiteral("Eyedropper")));
+        }
+        if (ocrButton) {
+            const auto caption = ocrRunning ? QStringLiteral("Reading…") : QStringLiteral("Copy text");
+            ocrButton->setSubcaption(caption);
+            ocrButton->setAccessibleDescription(caption);
+            ocrButton->setIconAsset(asset(theme, QStringLiteral("Ocr")));
+        }
+    }
+
+    void launchEyedropper()
+    {
+        if (!pluginEnabled(screenToolsPluginId) || screenTools.active())
+            return;
+        screenCapturePending = true;
+        if (view != View::Compact)
+            changeView(View::Compact);
+        applyPillVisibility();
+        QTimer::singleShot(110, window, [this] {
+            if (!screenCapturePending)
+                return;
+            screenTools.startEyedropper(screenToolsPalette(), lowercaseHexEnabled());
+        });
+    }
+
+    void launchInstantOcr()
+    {
+        if (!pluginEnabled(screenToolsPluginId) || screenTools.active() || ocrRunning)
+            return;
+        screenCapturePending = true;
+        if (view != View::Compact)
+            changeView(View::Compact);
+        applyPillVisibility();
+        QTimer::singleShot(110, window, [this] {
+            if (!screenCapturePending)
+                return;
+            screenTools.startInstantOcr(screenToolsPalette(), selectedOcrLanguage());
+        });
+    }
+
+    void handleColorPicked(const QColor &color, const QString &hex)
+    {
+        screenCapturePending = false;
+        transientStatus.clear();
+        statusTimer.stop();
+        applyPillVisibility();
+        if (!color.isValid() || hex.isEmpty())
+            return;
+        QApplication::clipboard()->setText(hex);
+        recentColors.removeAll(hex);
+        recentColors.prepend(hex);
+        while (recentColors.size() > 8)
+            recentColors.removeLast();
+        settings.setValue(pluginKey(screenToolsPluginId, QStringLiteral("RecentColors")), recentColors);
+        updateScreenToolsTiles();
+        playClickSound();
+        PillNotification notice;
+        notice.app = QStringLiteral("Eyedropper");
+        notice.title = hex;
+        notice.body = ScreenTools::formatRgb(color);
+        notice.swatchColor = color;
+        enqueueNotification(std::move(notice));
+        if (view == View::Settings && settingsPage == SettingsPage::PluginDetails && selectedPlugin == screenToolsPluginId)
+            refreshSettingsPage();
+    }
+
+    void handleOcrFinished(const OcrResult &result)
+    {
+        screenCapturePending = false;
+        ocrRunning = false;
+        transientStatus.clear();
+        statusTimer.stop();
+        applyPillVisibility();
+        updateScreenToolsTiles();
+        if (result.ok && !result.text.isEmpty()) {
+            QApplication::clipboard()->setText(result.text);
+            lastOcrText = result.text.left(4000);
+            playClickSound();
+            PillNotification notice;
+            notice.app = QStringLiteral("Instant OCR");
+            notice.title = result.lineCount > 1
+                ? QStringLiteral("Copied %1 lines").arg(result.lineCount)
+                : QStringLiteral("Copied text");
+            notice.body = result.text.simplified().left(240);
+            notice.iconAssetPath = asset(theme, QStringLiteral("Ocr"));
+            enqueueNotification(std::move(notice));
+            if (view == View::Settings && settingsPage == SettingsPage::PluginDetails && selectedPlugin == screenToolsPluginId)
+                refreshSettingsPage();
+            return;
+        }
+        window->showStatus(!result.error.isEmpty() ? result.error : QStringLiteral("No text found in selection"));
+    }
+
+    void buildScreenToolsSettings(QVBoxLayout *layout)
+    {
+        auto *launch = settingsGroup(layout, QStringLiteral("Screen tools"),
+            QStringLiteral("Also available from Quick actions in Control center."));
+        auto *launchRow = row(nullptr, 8);
+        auto *pickColor = actionButton(QStringLiteral("Pick color"), true);
+        auto *captureOcr = actionButton(QStringLiteral("Instant OCR"));
+        launchRow->addWidget(pickColor);
+        launchRow->addWidget(captureOcr);
+        launchRow->addStretch();
+        launch->addLayout(launchRow);
+        QObject::connect(pickColor, &QToolButton::clicked, window, [this] { launchEyedropper(); });
+        QObject::connect(captureOcr, &QToolButton::clicked, window, [this] { launchInstantOcr(); });
+
+        launch->addWidget(settingsToggle(QStringLiteral("Lowercase #hex codes"),
+            QStringLiteral("Copy colors as #60d294 instead of #60D294"), {}, QStringLiteral("EnabledSwitch"),
+            lowercaseHexEnabled(), [this](bool enabled) {
+                store(QStringLiteral("ScreenToolsLowercaseHex"), enabled);
+                return true;
+            }));
+
+        const auto languages = ScreenTools::availableOcrLanguages();
+        const auto savedTag = selectedOcrLanguage();
+        auto languageLabel = QStringLiteral("Automatic");
+        for (const auto &language : languages) {
+            if (language.tag.compare(savedTag, Qt::CaseInsensitive) == 0) {
+                languageLabel = language.displayName;
+                break;
+            }
+        }
+        auto *langRow = row(nullptr, 10);
+        langRow->addWidget(textLabel(QStringLiteral("OCR language"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *langButton = actionButton(languageLabel);
+        langButton->setAccessibleName(QStringLiteral("OCR language"));
+        langButton->setToolTip(languageLabel);
+        langRow->addWidget(langButton);
+        launch->addLayout(langRow);
+        QObject::connect(langButton, &QToolButton::clicked, window, [this, langButton, languages] {
+            auto *popup = makeSelector(langButton, QStringLiteral("OCR language"));
+            if (!popup)
+                return;
+            const auto current = selectedOcrLanguage();
+            auto *entries = popup->addList(int(languages.size()) + 1, 6);
+            popup->addChoice(entries, QStringLiteral("Automatic (Windows profile)"), [this, langButton] {
+                store(QStringLiteral("ScreenToolsOcrLanguage"), QString());
+                langButton->setText(QStringLiteral("Automatic"));
+                langButton->setToolTip(QStringLiteral("Automatic (Windows profile)"));
+            }, current.isEmpty());
+            for (const auto &language : languages) {
+                popup->addChoice(entries, language.displayName, [this, langButton, language] {
+                    store(QStringLiteral("ScreenToolsOcrLanguage"), language.tag);
+                    langButton->setText(langButton->fontMetrics().elidedText(language.displayName, Qt::ElideRight, 170));
+                    langButton->setToolTip(language.displayName);
+                }, current.compare(language.tag, Qt::CaseInsensitive) == 0);
+            }
+            popup->open(300, Qt::AlignRight);
+        });
+
+        if (!recentColors.isEmpty()) {
+            auto *recent = settingsGroup(layout, QStringLiteral("Recent colors"),
+                QStringLiteral("Click any swatch to copy its #HEX code again."));
+            auto *chips = row(nullptr, 8);
+            for (const auto &hex : recentColors) {
+                const QColor swatch(hex);
+                if (!swatch.isValid())
+                    continue;
+                auto *chip = new ColorSwatchChip(theme, swatch, hex);
+                enableClickSound(chip);
+                chips->addWidget(chip);
+                QObject::connect(chip, &QToolButton::clicked, window, [this, swatch, hex] {
+                    handleColorPicked(swatch, ScreenTools::formatHex(swatch, lowercaseHexEnabled()));
+                });
+            }
+            chips->addStretch();
+            recent->addLayout(chips);
+            auto *clear = actionButton(QStringLiteral("Clear recent colors"));
+            recent->addWidget(clear, 0, Qt::AlignLeft);
+            QObject::connect(clear, &QToolButton::clicked, window, [this] {
+                recentColors.clear();
+                settings.remove(pluginKey(screenToolsPluginId, QStringLiteral("RecentColors")));
+                updateScreenToolsTiles();
+                refreshSettingsPage();
+            });
+        }
+
+        if (!lastOcrText.isEmpty()) {
+            auto *ocrGroup = settingsGroup(layout, QStringLiteral("Last OCR capture"), {});
+            auto *preview = textLabel(lastOcrText.left(320), 11, theme.subtle);
+            static_cast<CrispLabel *>(preview)->wrapToWidth();
+            ocrGroup->addWidget(preview);
+            auto *actions = row(nullptr, 8);
+            auto *copyAgain = actionButton(QStringLiteral("Copy text again"));
+            auto *clearOcr = actionButton(QStringLiteral("Clear"));
+            actions->addWidget(copyAgain);
+            actions->addWidget(clearOcr);
+            actions->addStretch();
+            ocrGroup->addLayout(actions);
+            QObject::connect(copyAgain, &QToolButton::clicked, window, [this] {
+                QApplication::clipboard()->setText(lastOcrText);
+                window->showStatus(QStringLiteral("OCR text copied"));
+            });
+            QObject::connect(clearOcr, &QToolButton::clicked, window, [this] {
+                lastOcrText.clear();
+                refreshSettingsPage();
+            });
+        }
+    }
+
+    QWidget *makePeripheralBatteryRow(const PeripheralBatteryInfo &device, bool includeSource = false)
+    {
+        auto *entry = new QWidget;
+        entry->setObjectName(QStringLiteral("PeripheralBatteryRow"));
+        auto *line = row(entry, 10);
+        auto *icon = new QLabel;
+        icon->setPixmap(designPixmap(peripheralIconAsset(theme, device.kind), qApp->devicePixelRatio(), QSize(18, 18)));
+        icon->setFixedSize(20, 20);
+        icon->setAlignment(Qt::AlignCenter);
+        line->addWidget(icon, 0, Qt::AlignVCenter);
+
+        auto *labels = column(nullptr, {}, 1);
+        auto *name = textLabel(device.name, 12, device.connected ? theme.foreground : theme.subtle, QFont::DemiBold);
+        name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        auto status = device.statusLabel(peripheralBattery.lowThreshold());
+        if (includeSource && !device.source.isEmpty())
+            status += QStringLiteral(" · ") + device.source;
+        auto *detail = textLabel(status, 10, theme.subtle);
+        detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        labels->addWidget(name);
+        labels->addWidget(detail);
+        line->addLayout(labels, 1);
+
+        auto *meter = column(nullptr, {}, 3);
+        meter->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        const QColor color = peripheralBatteryColor(theme, device, peripheralBattery.lowThreshold());
+        auto *pct = textLabel(device.percentLabel(), 12, device.connected ? theme.foreground : theme.subtle, QFont::Bold);
+        pct->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        meter->addWidget(pct, 0, Qt::AlignRight);
+        if (device.percent >= 0)
+            meter->addWidget(new PeripheralBatteryGauge(theme, device.percent, color), 0, Qt::AlignRight);
+        line->addLayout(meter);
+        return entry;
+    }
+
+    QWidget *makePeripheralBatteryPanelCard()
+    {
+        auto *surface = new Surface(theme.card, 16, theme.cardOutline);
+        surface->setObjectName(QStringLiteral("PeripheralBatteryCard"));
+        auto *card = column(surface, QMargins(13, 10, 13, 10), 8);
+        auto *header = row(nullptr, 6);
+        header->addWidget(assetLabel(asset(theme, QStringLiteral("Battery"))));
+        header->addWidget(textLabel(QStringLiteral("Peripheral Battery"), 12, theme.foreground, QFont::Bold));
+        header->addStretch();
+        peripheralPanelRefresh = actionButton(QStringLiteral("Refresh"));
+        peripheralPanelRefresh->setAccessibleName(QStringLiteral("Refresh peripheral battery"));
+        header->addWidget(peripheralPanelRefresh);
+        card->addLayout(header);
+        QObject::connect(peripheralPanelRefresh, &QToolButton::clicked, window, [this] {
+            peripheralBattery.refresh(true);
+            refreshPeripheralBatteryCard();
+        });
+        auto *rowsHost = new QWidget(surface);
+        peripheralPanelRows = column(rowsHost, {}, 8);
+        card->addWidget(rowsHost);
+        peripheralPanelSummary = textLabel({}, 11, theme.subtle);
+        peripheralPanelSummary->setWordWrap(true);
+        card->addWidget(peripheralPanelSummary);
+        refreshPeripheralBatteryCard();
+        return surface;
+    }
+
+    void refreshPeripheralBatteryCard()
+    {
+        if (peripheralPanelRefresh)
+            peripheralPanelRefresh->setEnabled(!peripheralBattery.scanning());
+        if (peripheralPanelRows) {
+            clearLayout(peripheralPanelRows);
+            const auto visible = peripheralBattery.visibleDevices();
+            for (const auto &device : visible)
+                peripheralPanelRows->addWidget(makePeripheralBatteryRow(device));
+            if (peripheralPanelSummary) {
+                peripheralPanelSummary->setVisible(visible.isEmpty());
+                if (visible.isEmpty()) {
+                    peripheralPanelSummary->setText(peripheralBattery.scanning()
+                        ? QStringLiteral("Scanning connected peripherals…")
+                        : QStringLiteral("No battery-reporting peripherals connected."));
+                }
+            }
+        }
+        desktopWidgets.setPeripheralDevices(peripheralBattery.devices(), peripheralBattery.lowThreshold());
+        if (view == View::Panel && panel && panel->widget()) {
+            arrangeModules();
+            place();
+        }
+        if (view == View::Settings &&
+            ((settingsPage == SettingsPage::PluginDetails && selectedPlugin == peripheralBatteryPluginId) ||
+             (settingsPage == SettingsPage::WidgetDetails && selectedWidget == DesktopWidgets::peripheralBatteryId)))
+            refreshSettingsPage();
+        if (view == View::Compact || !monitorPills.isEmpty())
+            updateCompactStatus();
+    }
+
+    void showPeripheralBatteryAlert(const PeripheralBatteryAlert &alert)
+    {
+        if (!pluginEnabled(peripheralBatteryPluginId) || !window->isVisible() || sessionLocked || alert.device.percent < 0)
+            return;
+        const int low = peripheralBattery.lowThreshold();
+        QColor fill = batteryChargeFill;
+        if (alert.kind == PeripheralBatteryAlert::Kind::Critical)
+            fill = QColor(QStringLiteral("#FA8383"));
+        else if (alert.kind == PeripheralBatteryAlert::Kind::Low)
+            fill = QColor(QStringLiteral("#F3B36C"));
+        else if (alert.kind == PeripheralBatteryAlert::Kind::Connected)
+            fill = peripheralBatteryColor(theme, alert.device, low);
+        enqueueNotification({{QStringLiteral("Peripheral Battery"), alert.headline, alert.device.percentLabel(), {}, {}},
+                             alert.device.percent, fill, batteryWave()});
+    }
+
+    void syncPeripheralBatterySettings()
+    {
+        peripheralBattery.setAlertsEnabled(option(QStringLiteral("PeripheralBatteryAlerts"), true).toBool());
+        peripheralBattery.setLowThreshold(option(QStringLiteral("PeripheralBatteryLowAlert"), 20).toInt());
+        peripheralBattery.setIncludeDisconnected(option(QStringLiteral("PeripheralBatteryShowDisconnected"), false).toBool());
+        const bool needed = pluginEnabled(peripheralBatteryPluginId) ||
+            desktopWidgets.isActive(DesktopWidgets::peripheralBatteryId);
+        if (needed && QGuiApplication::platformName() != QStringLiteral("windows")) {
+            // Keep offscreen regression tests deterministic without probing host Bluetooth adapters automatically.
+            return;
+        }
+        peripheralBattery.setEnabled(needed);
+    }
+
+    void buildPeripheralBatterySettings(QVBoxLayout *layout)
+    {
+        auto *prefs = settingsGroup(layout, QStringLiteral("Peripheral battery"),
+            QStringLiteral("Reads Bluetooth, Bluetooth LE GATT, Xbox Controller, and external HID batteries."));
+        prefs->addWidget(settingsToggle(QStringLiteral("Peripheral battery alerts"),
+            QStringLiteral("Show connect, low battery, and full alerts in the pill"), {}, QStringLiteral("EnabledSwitch"),
+            option(QStringLiteral("PeripheralBatteryAlerts"), true).toBool(), [this](bool enabled) {
+                store(QStringLiteral("PeripheralBatteryAlerts"), enabled);
+                peripheralBattery.setAlertsEnabled(enabled);
+                return true;
+            }));
+
+        const auto levelText = [](int level) { return level ? QStringLiteral("%1%").arg(level) : QStringLiteral("Off"); };
+        auto *lowRow = row(nullptr, 10);
+        const auto lowLabel = QStringLiteral("Peripheral low battery alert");
+        lowRow->addWidget(textLabel(QStringLiteral("Low battery threshold"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *lowButton = actionButton(levelText(option(QStringLiteral("PeripheralBatteryLowAlert"), 20).toInt()));
+        lowButton->setAccessibleName(lowLabel);
+        lowRow->addWidget(lowButton);
+        prefs->addLayout(lowRow);
+        QObject::connect(lowButton, &QToolButton::clicked, window, [this, lowButton, lowLabel, levelText] {
+            auto *popup = makeSelector(lowButton, lowLabel);
+            if (!popup)
+                return;
+            const int selected = option(QStringLiteral("PeripheralBatteryLowAlert"), 20).toInt();
+            auto *list = popup->addList(11, 6);
+            const auto add = [&](int value) {
+                popup->addChoice(list, levelText(value), [this, lowButton, value, levelText] {
+                    store(QStringLiteral("PeripheralBatteryLowAlert"), value);
+                    lowButton->setText(levelText(value));
+                    peripheralBattery.setLowThreshold(value);
+                }, value == selected);
+            };
+            add(0);
+            for (int value = 5; value <= 50; value += 5)
+                add(value);
+            popup->open(240, Qt::AlignRight);
+        });
+
+        prefs->addWidget(settingsToggle(QStringLiteral("Show in compact pill when idle"),
+            QStringLiteral("Display connected peripheral percentages when nothing else is active"), {},
+            QStringLiteral("EnabledSwitch"), option(QStringLiteral("PeripheralBatteryCompact"), false).toBool(),
+            [this](bool enabled) {
+                store(QStringLiteral("PeripheralBatteryCompact"), enabled);
+                updateCompactStatus();
+                return true;
+            }));
+        prefs->addWidget(settingsToggle(QStringLiteral("Show disconnected devices"),
+            QStringLiteral("Include paired peripherals that still expose a last-known percentage"), {},
+            QStringLiteral("EnabledSwitch"), option(QStringLiteral("PeripheralBatteryShowDisconnected"), false).toBool(),
+            [this](bool enabled) {
+                store(QStringLiteral("PeripheralBatteryShowDisconnected"), enabled);
+                peripheralBattery.setIncludeDisconnected(enabled);
+                return true;
+            }));
+
+        auto *desktopGroup = settingsGroup(layout, QStringLiteral("Desktop widget"),
+            QStringLiteral("Peripheral Battery is also available as a floating desktop widget."));
+        auto *widgetActions = row(nullptr, 8);
+        const bool onDesktop = desktopWidgets.isActive(DesktopWidgets::peripheralBatteryId);
+        auto *toggleDesktop = actionButton(onDesktop ? QStringLiteral("Remove from desktop")
+                                                     : QStringLiteral("Add to desktop"), !onDesktop);
+        auto *customizeDesktop = actionButton(QStringLiteral("Customize widget"));
+        widgetActions->addWidget(toggleDesktop);
+        widgetActions->addWidget(customizeDesktop);
+        widgetActions->addStretch();
+        desktopGroup->addLayout(widgetActions);
+        QObject::connect(toggleDesktop, &QToolButton::clicked, window, [this, onDesktop] {
+            desktopWidgets.setActive(DesktopWidgets::peripheralBatteryId, !onDesktop);
+            syncPeripheralBatterySettings();
+            refreshSettingsPage();
+        });
+        QObject::connect(customizeDesktop, &QToolButton::clicked, window, [this] {
+            openWidgetDetails(DesktopWidgets::peripheralBatteryId);
+        });
+
+        auto *detected = settingsGroup(layout, QStringLiteral("Detected peripherals"), {});
+        auto *actions = row(nullptr, 8);
+        auto *refresh = actionButton(QStringLiteral("Refresh now"));
+        refresh->setEnabled(!peripheralBattery.scanning());
+        auto *btSettings = actionButton(QStringLiteral("Bluetooth settings"));
+        actions->addWidget(refresh);
+        actions->addWidget(btSettings);
+        actions->addStretch();
+        detected->addLayout(actions);
+        QObject::connect(refresh, &QToolButton::clicked, window, [this] {
+            peripheralBattery.refresh(true);
+            refreshSettingsPage();
+        });
+        QObject::connect(btSettings, &QToolButton::clicked, window, [] {
+            QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:bluetooth")));
+        });
+        const auto visible = peripheralBattery.visibleDevices();
+        if (visible.isEmpty()) {
+            addPluginDescription(detected, peripheralBattery.scanning()
+                ? QStringLiteral("Scanning connected peripherals…")
+                : QStringLiteral("No battery-reporting peripherals found. Pair a Bluetooth headset, mouse, keyboard, or controller to see its charge here."));
+        } else {
+            for (const auto &device : visible)
+                detected->addWidget(makePeripheralBatteryRow(device, true));
+        }
+    }
+
     void buildPanel()
     {
         panel = scroller();
@@ -7210,6 +8156,7 @@ struct ControlCenter::State {
         sections[LyricsSection] = makeLyricsPanelCard();
         sections[ChromeSection] = makeChromePanelCard();
         sections[NetworkSection] = makeNetworkPanelCard();
+        sections[PeripheralBatterySection] = makePeripheralBatteryPanelCard();
         arrangeModules();
         layout->addWidget(moduleArea);
         layout->addWidget(makeFooter());
@@ -7535,22 +8482,31 @@ struct ControlCenter::State {
 
     static constexpr int settingsGap = 16;
     static constexpr int settingsMargins = 25;
+    static constexpr int settingsSidebarWidth = 168;
+
+    bool hasSettingsSidebar() const { return onboarding != Onboarding::Preview; }
+    int settingsSidebarSpace() const { return hasSettingsSidebar() ? settingsSidebarWidth : 0; }
 
     int availableSettingsColumns() const
     {
-        constexpr int minimumCardWidth = 320;
-        return qBound(1, (availableSettingsWidth() - 2 * settingsMargins + settingsGap)
+        const int minimumCardWidth = hasSettingsSidebar() ? 260 : 320;
+        return qBound(1, (availableSettingsWidth() - settingsSidebarSpace() - 2 * settingsMargins + settingsGap)
                             / (minimumCardWidth + settingsGap), maxPanelColumns);
     }
 
     int settingsColumns() const { return qMin(availableSettingsColumns(), preferredSettingsColumns()); }
 
-    int settingsWidth(int count) const
+    int settingsContentWidth(int count) const
     {
         constexpr int comfortableCardWidth = 364;
         const int preferred = count == 1 ? panelWidth
             : 2 * settingsMargins + comfortableCardWidth * count + settingsGap * (count - 1);
-        return qMin(availableSettingsWidth(), preferred);
+        return qMin(qMax(1, availableSettingsWidth() - settingsSidebarSpace()), preferred);
+    }
+
+    int settingsWidth(int count) const
+    {
+        return qMin(availableSettingsWidth(), settingsSidebarSpace() + settingsContentWidth(count));
     }
 
     QWidget *settingsCardGrid(QVBoxLayout &pending, int count)
@@ -7568,7 +8524,7 @@ struct ControlCenter::State {
             widgets.append(item->widget());
             delete item;
         }
-        const int cardWidth = (settingsWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
+        const int cardWidth = (settingsContentWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
         QList<int> sizes;
         QList<int> order;
         for (int i = 0; i < widgets.size(); ++i) {
@@ -7688,8 +8644,8 @@ struct ControlCenter::State {
             hint->setText(visibility == PillVisibility::Always
                 ? QStringLiteral("The pill stays visible.")
                 : visibility == PillVisibility::ShortcutAutoHide
-                    ? QStringLiteral("The pill hides after 8 seconds in compact view.")
-                    : QStringLiteral("The shortcut toggles visibility. After collapsing, the pill hides in 8 seconds."));
+                    ? QStringLiteral("The pill hides after 5 seconds in compact view.")
+                    : QStringLiteral("The shortcut toggles visibility. After collapsing, the pill hides in 5 seconds."));
         };
         updateHint();
         QObject::connect(mode, &QToolButton::clicked, window, [this, mode, updateHint] {
@@ -7720,6 +8676,48 @@ struct ControlCenter::State {
     {
         opening->addWidget(segments(QStringLiteral("Click to open"), QStringLiteral("Hover to open"),
                                     hoverEnabled(), QStringLiteral("OpenOnHover")));
+        if (!preview) {
+            const auto closeLabels = panelCloseModeLabels();
+            auto *closeRow = row(nullptr, 8);
+            closeRow->addWidget(textLabel(QStringLiteral("Close control center"), 12, theme.foreground, QFont::DemiBold), 1);
+            auto *closeButton = actionButton(closeLabels.at(int(panelCloseMode())));
+            closeButton->setAccessibleName(QStringLiteral("Close control center"));
+            closeButton->setAccessibleDescription(closeButton->text());
+            closeRow->addWidget(closeButton);
+            opening->addLayout(closeRow);
+            auto *closeHint = textLabel({}, 10, theme.subtle);
+            closeHint->setWordWrap(true);
+            const auto updateCloseHint = [this, closeHint] {
+                const auto mode = panelCloseMode();
+                closeHint->setText(mode == PanelCloseMode::MinimizeButton
+                    ? QStringLiteral("Stays open until you press the minimize button or Escape.")
+                    : mode == PanelCloseMode::ClickOutside
+                        ? QStringLiteral("Closes when you click outside WinLook.")
+                        : QStringLiteral("Closes shortly after your pointer leaves WinLook."));
+            };
+            updateCloseHint();
+            opening->addWidget(closeHint);
+            QObject::connect(closeButton, &QToolButton::clicked, window, [this, closeButton, closeLabels, updateCloseHint] {
+                auto *popup = makeSelector(closeButton, QStringLiteral("Close control center"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(int(closeLabels.size()), int(closeLabels.size()));
+                for (int index = 0; index < closeLabels.size(); ++index) {
+                    const auto label = closeLabels.at(index);
+                    popup->addChoice(list, label, [this, closeButton, label, index, updateCloseHint] {
+                        store(QStringLiteral("PanelCloseMode"), index);
+                        closeButton->setText(label);
+                        closeButton->setAccessibleDescription(label);
+                        updateCloseHint();
+                        if (dismissOnOutsideClick() && !window->isActiveWindow())
+                            activateWindowForOutsideClick();
+                        if (!dismissOnLeave())
+                            closeDelay.stop();
+                    }, int(panelCloseMode()) == index);
+                }
+                popup->open(240, Qt::AlignRight);
+            });
+        }
         opening->addWidget(settingsToggle(QStringLiteral("Run at startup"), QStringLiteral("Open WinLook when you sign in"),
             {}, QStringLiteral("EnabledSwitch"), startsAtSignIn(), [this](bool enabled) {
                 if (setStartsAtSignIn(enabled))
@@ -7889,32 +8887,99 @@ struct ControlCenter::State {
         addLayoutSettings(cards);
         addWindowSettings(settingsGroup(&cards, QStringLiteral("Window and sound"), {}));
         addPillShortcutSettings(settingsGroup(&cards, QStringLiteral("Pill shortcut"), {}));
+    }
 
-        auto *more = settingsGroup(&cards, QStringLiteral("More settings"), {});
-        auto *entries = column(nullptr, {}, 3);
-        more->addLayout(entries);
-        for (const auto &destination : settingsDestinations) {
-            if (destination.page == SettingsPage::Updates && !checkUpdates)
-                continue;
-            const auto title = QString::fromLatin1(destination.title);
-            auto *entry = new SelectorRow(theme, title, false, {}, asset(theme, QString::fromLatin1(destination.icon)));
-            entry->setAccessibleName(QStringLiteral("Open %1").arg(title.toLower()));
-            auto *arrow = textLabel(QStringLiteral("›"), 21, theme.subtle);
-            arrow->setAttribute(Qt::WA_TransparentForMouseEvents);
-            auto *line = row(entry);
-            line->setContentsMargins(0, 0, 12, 0);
-            line->addStretch();
-            line->addWidget(arrow);
-            entries->addWidget(entry);
-            QObject::connect(entry, &QAbstractButton::clicked, window,
-                             [this, page = destination.page] { openSettingsPage(page, 0); });
+    void buildSettingsSidebar()
+    {
+        if (settingsSidebar) {
+            settingsSidebar->hide();
+            settingsSidebar->deleteLater();
+            settingsSidebar = nullptr;
+        }
+        if (!hasSettingsSidebar())
+            return;
+        auto *bar = new SettingsSidebarPanel(theme, window);
+        settingsSidebar = bar;
+        auto *layout = column(bar, QMargins(10, 22, 10, 18), 4);
+
+        auto *brand = new QWidget;
+        auto *brandLayout = column(brand, QMargins(10, 0, 8, 10), 1);
+        brandLayout->addWidget(textLabel(QStringLiteral("Settings"), 16, theme.foreground, QFont::Bold));
+        brandLayout->addWidget(textLabel(QStringLiteral("WinLook"), 10, theme.subtle));
+        layout->addWidget(brand);
+
+        const auto addSectionHeading = [&](const QString &name, int topGap) {
+            if (topGap > 0)
+                layout->addSpacing(topGap);
+            auto *caption = textLabel(name.toUpper(), 10, theme.subtle, QFont::Bold);
+            caption->setContentsMargins(10, 2, 6, 2);
+            layout->addWidget(caption);
+        };
+
+        const auto addNav = [&](const QString &title, const QString &icon, bool active,
+                                const QString &inactiveAccessible, std::function<void()> onClick) {
+            auto *item = new SidebarNavItem(theme, title, asset(theme, icon), active,
+                                            active ? title : inactiveAccessible);
+            QObject::connect(item, &QAbstractButton::clicked, window, std::move(onClick));
+            layout->addWidget(item);
+        };
+
+        addSectionHeading(QStringLiteral("Setup"), 0);
+        addNav(QStringLiteral("General"), QStringLiteral("Settings"),
+               settingsPage == SettingsPage::Overview, QStringLiteral("Open general"),
+               [this] {
+                   if (settingsPage != SettingsPage::Overview)
+                       openSettingsPage(SettingsPage::Overview, overviewScroll);
+               });
+        addNav(QStringLiteral("Displays"), QStringLiteral("DeviceDesktop"),
+               settingsPage == SettingsPage::Displays, QStringLiteral("Open displays"),
+               [this] {
+                   if (settingsPage != SettingsPage::Displays)
+                       openSettingsPage(SettingsPage::Displays, 0);
+               });
+        addNav(QStringLiteral("Alerts"), QStringLiteral("Battery"),
+               settingsPage == SettingsPage::Alerts, QStringLiteral("Open alerts"),
+               [this] {
+                   if (settingsPage != SettingsPage::Alerts)
+                       openSettingsPage(SettingsPage::Alerts, 0);
+               });
+        addNav(QStringLiteral("Devices"), QStringLiteral("UsbDevice"),
+               settingsPage == SettingsPage::Devices, QStringLiteral("Open devices"),
+               [this] {
+                   if (settingsPage != SettingsPage::Devices)
+                       openSettingsPage(SettingsPage::Devices, 0);
+               });
+
+        addSectionHeading(QStringLiteral("Extensions"), 10);
+        const bool onPlugins = settingsPage == SettingsPage::Plugins ||
+            settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks;
+        addNav(QStringLiteral("Plugins"), QStringLiteral("LanDrop"),
+               onPlugins, QStringLiteral("Open plugins"),
+               [this] {
+                   if (settingsPage != SettingsPage::Plugins)
+                       showPlugins();
+               });
+        const bool onWidgets = settingsPage == SettingsPage::Widgets ||
+            settingsPage == SettingsPage::WidgetDetails;
+        addNav(QStringLiteral("Widgets"), QStringLiteral("FocusIcon"),
+               onWidgets, QStringLiteral("Open widgets"),
+               [this] {
+                   if (settingsPage != SettingsPage::Widgets)
+                       showWidgets();
+               });
+
+        if (checkUpdates) {
+            addSectionHeading(QStringLiteral("App"), 10);
+            addNav(QStringLiteral("Updates"), QStringLiteral("Repeat"),
+                   settingsPage == SettingsPage::Updates, QStringLiteral("Open updates"),
+                   [this] {
+                       if (settingsPage != SettingsPage::Updates)
+                           openSettingsPage(SettingsPage::Updates, 0);
+                   });
         }
 
-        auto *plugins = settingsGroup(&cards, QStringLiteral("Plugins"), QStringLiteral("Browse and manage add-ons"));
-        auto *openPlugins = actionButton(QStringLiteral("Open plugins"));
-        openPlugins->setAccessibleName(openPlugins->text());
-        plugins->addWidget(openPlugins, 0, Qt::AlignLeft);
-        QObject::connect(openPlugins, &QToolButton::clicked, window, [this] { showPlugins(); });
+        layout->addStretch();
+        bar->setVisible(view == View::Settings);
     }
 
     void addCategorySettings(QVBoxLayout &cards)
@@ -8549,7 +9614,8 @@ struct ControlCenter::State {
             return QFileInfo(appDir + QStringLiteral("/LanDrop/landrop-desktop.exe")).isExecutable();
         if (id == QStringLiteral("chrome-companion"))
             return QFileInfo(appDir + QStringLiteral("/chrome-extension/manifest.json")).isFile();
-        return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId;
+        return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId ||
+            id == screenToolsPluginId || id == peripheralBatteryPluginId;
     }
 
     static LocalPlugin *optionalPlugin(const QString &id)
@@ -8565,7 +9631,7 @@ struct ControlCenter::State {
     {
         return id == QStringLiteral("landrop") || id == QStringLiteral("desktop-lyrics") ||
             id == QStringLiteral("chrome-companion") || id == converterPluginId || id == agentStatusPluginId ||
-            optionalPlugin(id);
+            id == screenToolsPluginId || id == peripheralBatteryPluginId || optionalPlugin(id);
     }
 
     bool pluginInstalled(const QString &id) const
@@ -8595,6 +9661,21 @@ struct ControlCenter::State {
         }
         if (id == networkMeterPluginId)
             enableNetworkMeter(installed && enabled && option(QStringLiteral("NetworkMeterEnabled"), false).toBool());
+        if (id == screenToolsPluginId) {
+            if (!installed || !enabled) {
+                screenCapturePending = false;
+                screenTools.cancel();
+                applyPillVisibility();
+            }
+            arrangeModules();
+            place();
+        }
+        if (id == peripheralBatteryPluginId) {
+            syncPeripheralBatterySettings();
+            arrangeModules();
+            updateCompactStatus();
+            place();
+        }
         if (id == QStringLiteral("desktop-lyrics") && desktopLyrics)
             desktopLyrics->setPluginEnabled(enabled);
         if (id == QStringLiteral("chrome-companion") && browser)
@@ -8711,6 +9792,8 @@ struct ControlCenter::State {
             openSettingsPage(SettingsPage::PluginDetails, 0);
         else if (settingsPage == SettingsPage::PluginDetails)
             openSettingsPage(SettingsPage::Plugins, catalogScroll);
+        else if (settingsPage == SettingsPage::WidgetDetails)
+            openSettingsPage(SettingsPage::Widgets, widgetCatalogScroll);
         else
             openSettingsPage(SettingsPage::Overview, overviewScroll);
     }
@@ -8959,9 +10042,29 @@ struct ControlCenter::State {
     void showPlugins()
     {
         catalogScroll = 0;
+        pluginSearchOpen = false;
+        pluginSearchQuery.clear();
         openSettingsPage(SettingsPage::Plugins, 0);
         if (pluginCatalog.entries().isEmpty())
             pluginCatalog.refresh();
+    }
+
+    void showWidgets()
+    {
+        widgetCatalogScroll = 0;
+        widgetSearchOpen = false;
+        widgetSearchQuery.clear();
+        openSettingsPage(SettingsPage::Widgets, 0);
+    }
+
+    void openWidgetDetails(const QString &id)
+    {
+        if (settingsPage == SettingsPage::Widgets && preferences)
+            widgetCatalogScroll = preferences->verticalScrollBar()->value();
+        selectedWidget = id;
+        if (view != View::Settings)
+            changeView(View::Settings);
+        openSettingsPage(SettingsPage::WidgetDetails, 0);
     }
 
     static PluginEntry bundledPluginListing(const QString &id)
@@ -8986,6 +10089,12 @@ struct ControlCenter::State {
                     {}, {}, {}, {}, 0};
         if (id == converterPluginId)
             return {id, QStringLiteral("File Converter"), QStringLiteral("Convert images, documents, and other files offline with a connected converter."),
+                    {}, {}, {}, {}, 0};
+        if (id == screenToolsPluginId)
+            return {id, QStringLiteral("Screen Tools"), QStringLiteral("Pick any pixel on screen to copy its #HEX color, or drag-select a region to copy text offline with Windows OCR."),
+                    {}, {}, {}, {}, 0};
+        if (id == peripheralBatteryPluginId)
+            return {id, QStringLiteral("Peripheral Battery"), QStringLiteral("Show battery percentage, charging status, and low-battery alerts for wireless peripherals."),
                     {}, {}, {}, {}, 0};
         return {id, QStringLiteral("Plugin"), {}, {}, {}, {}, {}, 0};
     }
@@ -9013,10 +10122,57 @@ struct ControlCenter::State {
         layout->addWidget(textLabel(title, 20, theme.foreground, QFont::Bold), 1);
         QObject::connect(back, &QAbstractButton::clicked, window, [this] { returnToParentSettingsPage(); });
         if (settingsPage == SettingsPage::Plugins) {
+            auto *search = actionButton(QStringLiteral("Search"), pluginSearchOpen || !pluginSearchQuery.isEmpty());
+            search->setAccessibleName(QStringLiteral("Search plugins"));
+            search->setIcon(QIcon(asset(pluginSearchOpen || !pluginSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
+                                        QStringLiteral("Search"))));
+            search->setIconSize(QSize(15, 15));
+            search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            layout->addWidget(search);
+            QObject::connect(search, &QToolButton::clicked, window, [this] {
+                if (pluginSearchOpen && !pluginSearchQuery.isEmpty()) {
+                    pluginSearchQuery.clear();
+                    pluginSearchOpen = false;
+                } else {
+                    pluginSearchOpen = !pluginSearchOpen;
+                }
+                refreshSettingsPage();
+                if (pluginSearchOpen && pluginSearchInput)
+                    pluginSearchInput->setFocus(Qt::OtherFocusReason);
+            });
             auto *refresh = actionButton(QStringLiteral("Refresh"));
             refresh->setEnabled(!pluginCatalog.loading());
             layout->addWidget(refresh);
             QObject::connect(refresh, &QToolButton::clicked, window, [this] { pluginCatalog.refresh(); });
+        } else if (settingsPage == SettingsPage::Widgets) {
+            auto *search = actionButton(QStringLiteral("Search"), widgetSearchOpen || !widgetSearchQuery.isEmpty());
+            search->setAccessibleName(QStringLiteral("Search widgets"));
+            search->setIcon(QIcon(asset(widgetSearchOpen || !widgetSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
+                                        QStringLiteral("Search"))));
+            search->setIconSize(QSize(15, 15));
+            search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            layout->addWidget(search);
+            QObject::connect(search, &QToolButton::clicked, window, [this] {
+                if (widgetSearchOpen && !widgetSearchQuery.isEmpty()) {
+                    widgetSearchQuery.clear();
+                    widgetSearchOpen = false;
+                } else {
+                    widgetSearchOpen = !widgetSearchOpen;
+                }
+                refreshSettingsPage();
+                if (widgetSearchOpen && widgetSearchInput)
+                    widgetSearchInput->setFocus(Qt::OtherFocusReason);
+            });
+            if (desktopWidgets.hasAnyActive()) {
+                auto *hideAll = actionButton(QStringLiteral("Hide all"));
+                hideAll->setAccessibleName(QStringLiteral("Hide all desktop widgets"));
+                layout->addWidget(hideAll);
+                QObject::connect(hideAll, &QToolButton::clicked, window, [this] {
+                    desktopWidgets.hideAll();
+                    syncPeripheralBatterySettings();
+                    refreshSettingsPage();
+                });
+            }
         } else if (settingsPage == SettingsPage::Devices) {
             auto *refresh = actionButton(QStringLiteral("Refresh"));
             layout->addWidget(refresh);
@@ -9120,7 +10276,8 @@ struct ControlCenter::State {
             return LanDropBridge::installedVersion();
         if (optionalPlugin(id))
             return QStringLiteral("1.0");
-        if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId)
+        if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId ||
+            id == screenToolsPluginId || id == peripheralBatteryPluginId)
             return QStringLiteral(WINLOOK_VERSION);
         if (id == converterPluginId)
             return !FileConverter::lightweightExecutable().isEmpty() ? QStringLiteral("Image converter installed")
@@ -9134,11 +10291,28 @@ struct ControlCenter::State {
 
     void buildPlugins(QVBoxLayout *layout)
     {
+        pluginSearchInput.clear();
         layout->addWidget(settingsPageHeading(QStringLiteral("Plugins")));
+        QToolButton *clearSearch = nullptr;
+        if (pluginSearchOpen || !pluginSearchQuery.isEmpty()) {
+            auto *searchRow = new QWidget;
+            auto *searchLayout = row(searchRow, 8);
+            auto *field = settingsField(pluginSearchQuery, QStringLiteral("Search plugins by name or feature…"));
+            field->setObjectName(QStringLiteral("PluginSearchField"));
+            field->setAccessibleName(QStringLiteral("Filter plugins"));
+            field->setFixedHeight(34);
+            pluginSearchInput = field;
+            clearSearch = actionButton(QStringLiteral("Clear"));
+            clearSearch->setAccessibleName(QStringLiteral("Clear plugin search"));
+            clearSearch->setVisible(!pluginSearchQuery.isEmpty());
+            searchLayout->addWidget(field, 1);
+            searchLayout->addWidget(clearSearch);
+            layout->addWidget(searchRow);
+        }
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
-                               networkMeterPluginId}) {
+                               networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId}) {
             entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
@@ -9166,6 +10340,15 @@ struct ControlCenter::State {
                                                            : pluginCatalog.error();
         if (!catalogStatus.isEmpty())
             addPluginDescription(availableCards, catalogStatus);
+
+        struct FilterItem {
+            QPointer<QWidget> card;
+            QString haystack;
+            bool installed;
+        };
+        auto items = std::make_shared<QList<FilterItem>>();
+        int installedTotal = 0;
+        int availableTotal = 0;
         for (const auto &entry : entries) {
             const bool isInstalled = pluginInstalled(entry.id);
             auto status = isInstalled ? installedPluginVersion(entry.id)
@@ -9194,12 +10377,501 @@ struct ControlCenter::State {
                 openSettingsPage(SettingsPage::PluginDetails, 0);
                 loadTransferHistory();
             });
+            if (isInstalled)
+                ++installedTotal;
+            else
+                ++availableTotal;
+            items->append({card->parentWidget(),
+                (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded(), isInstalled});
         }
-        if (installedCards->count() == 1)
-            addPluginDescription(installedCards, QStringLiteral("No plugins installed."));
-        if (availableCards->count() == 1)
-            addPluginDescription(availableCards, QStringLiteral("All available plugins are installed."));
+        auto *installedEmpty = textLabel(QStringLiteral("No plugins installed."), 12, theme.subtle);
+        installedEmpty->setWordWrap(true);
+        installedCards->addWidget(installedEmpty);
+        auto *availableEmpty = textLabel(QStringLiteral("All available plugins are installed."), 12, theme.subtle);
+        availableEmpty->setWordWrap(true);
+        availableCards->addWidget(availableEmpty);
+
+        const auto applyFilter = [items, installedEmpty = QPointer<QLabel>(installedEmpty),
+                                  availableEmpty = QPointer<QLabel>(availableEmpty),
+                                  installedTotal, availableTotal,
+                                  clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
+            const auto query = raw.trimmed().toCaseFolded();
+            if (clear)
+                clear->setVisible(!query.isEmpty());
+            int shownInstalled = 0;
+            int shownAvailable = 0;
+            for (const auto &item : *items) {
+                if (!item.card)
+                    continue;
+                const bool match = query.isEmpty() || item.haystack.contains(query);
+                item.card->setVisible(match);
+                if (match) {
+                    if (item.installed)
+                        ++shownInstalled;
+                    else
+                        ++shownAvailable;
+                }
+            }
+            if (installedEmpty) {
+                installedEmpty->setText(query.isEmpty() ? QStringLiteral("No plugins installed.")
+                                                        : QStringLiteral("No matching installed plugins."));
+                installedEmpty->setVisible(query.isEmpty() ? installedTotal == 0 : shownInstalled == 0);
+            }
+            if (availableEmpty) {
+                availableEmpty->setText(query.isEmpty() ? QStringLiteral("All available plugins are installed.")
+                                                        : QStringLiteral("No matching available plugins."));
+                availableEmpty->setVisible(query.isEmpty() ? availableTotal == 0 : shownAvailable == 0);
+            }
+        };
+        applyFilter(pluginSearchQuery);
+        if (pluginSearchInput) {
+            QObject::connect(pluginSearchInput, &QLineEdit::textChanged, window, [this, applyFilter](const QString &text) {
+                pluginSearchQuery = text;
+                applyFilter(text);
+            });
+        }
+        if (clearSearch) {
+            QObject::connect(clearSearch, &QToolButton::clicked, window, [this] {
+                pluginSearchQuery.clear();
+                if (pluginSearchInput) {
+                    pluginSearchInput->clear();
+                    pluginSearchInput->setFocus(Qt::OtherFocusReason);
+                }
+            });
+        }
         layout->addWidget(groups);
+    }
+
+    void buildWidgets(QVBoxLayout *layout)
+    {
+        widgetSearchInput.clear();
+        layout->addWidget(settingsPageHeading(QStringLiteral("Widgets")));
+        QToolButton *clearSearch = nullptr;
+        if (widgetSearchOpen || !widgetSearchQuery.isEmpty()) {
+            auto *searchRow = new QWidget;
+            auto *searchLayout = row(searchRow, 8);
+            auto *field = settingsField(widgetSearchQuery, QStringLiteral("Search desktop widgets…"));
+            field->setObjectName(QStringLiteral("WidgetSearchField"));
+            field->setAccessibleName(QStringLiteral("Filter widgets"));
+            field->setFixedHeight(34);
+            widgetSearchInput = field;
+            clearSearch = actionButton(QStringLiteral("Clear"));
+            clearSearch->setAccessibleName(QStringLiteral("Clear widget search"));
+            clearSearch->setVisible(!widgetSearchQuery.isEmpty());
+            searchLayout->addWidget(field, 1);
+            searchLayout->addWidget(clearSearch);
+            layout->addWidget(searchRow);
+        }
+
+        auto *groups = new QWidget;
+        const bool sideBySide = settingsPageColumns() == 2;
+        auto *split = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, groups);
+        split->setContentsMargins(0, 0, 0, 0);
+        split->setSpacing(settingsGap);
+        auto *activePane = new QWidget;
+        activePane->setObjectName(QStringLiteral("ActiveWidgets"));
+        auto *availablePane = new QWidget;
+        availablePane->setObjectName(QStringLiteral("AvailableWidgets"));
+        auto *activeCards = column(activePane, {}, settingsGap);
+        auto *availableCards = column(availablePane, {}, settingsGap);
+        activeCards->setAlignment(Qt::AlignTop);
+        availableCards->setAlignment(Qt::AlignTop);
+        activeCards->addWidget(textLabel(QStringLiteral("Active on desktop"), 15, theme.foreground, QFont::Bold));
+        availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
+        split->addWidget(activePane, sideBySide ? 1 : 0);
+        split->addWidget(availablePane, sideBySide ? 1 : 0);
+
+        struct WidgetFilterItem {
+            QPointer<QWidget> card;
+            QString haystack;
+            bool active;
+        };
+        auto items = std::make_shared<QList<WidgetFilterItem>>();
+        int activeCount = 0;
+        int availableCount = 0;
+
+        for (const auto &entry : DesktopWidgets::catalog()) {
+            const bool active = desktopWidgets.isActive(entry.id);
+            const auto layer = desktopWidgets.layer(entry.id);
+            const QString layerText = layer == WidgetLayer::GameOverlay ? QStringLiteral("Game overlay")
+                : layer == WidgetLayer::Desktop ? QStringLiteral("On desktop") : QStringLiteral("Above windows");
+            QString status = active ? (desktopWidgets.isLocked(entry.id)
+                                       ? QStringLiteral("%1 · Locked").arg(layerText) : layerText)
+                                    : QStringLiteral("Desktop overlay");
+            if (entry.id == DesktopWidgets::peripheralBatteryId)
+                status += QStringLiteral(" · Also in Plugins");
+            auto *card = settingsGroup(active ? activeCards : availableCards, entry.name, status);
+            addPluginDescription(card, entry.description);
+            auto *actions = new QWidget;
+            auto *buttons = row(actions, 8);
+            auto *toggle = actionButton(active ? QStringLiteral("Remove") : QStringLiteral("Add to desktop"), !active);
+            toggle->setAccessibleName(QStringLiteral("%1 %2").arg(active ? QStringLiteral("Remove")
+                                                                         : QStringLiteral("Add"), entry.name));
+            buttons->addWidget(toggle);
+            auto *details = actionButton(QStringLiteral("Customize"));
+            details->setAccessibleName(QStringLiteral("Customize %1").arg(entry.name));
+            buttons->addWidget(details);
+            buttons->addStretch();
+            card->addWidget(actions);
+            QObject::connect(toggle, &QToolButton::clicked, window, [this, id = entry.id, active] {
+                desktopWidgets.setActive(id, !active);
+                if (id == DesktopWidgets::peripheralBatteryId)
+                    syncPeripheralBatterySettings();
+                refreshSettingsPage();
+            });
+            QObject::connect(details, &QToolButton::clicked, window, [this, id = entry.id] {
+                openWidgetDetails(id);
+            });
+            if (active)
+                ++activeCount;
+            else
+                ++availableCount;
+            items->append({card->parentWidget(),
+                (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded(), active});
+        }
+
+        auto *activeEmpty = textLabel(QStringLiteral("No desktop widgets active yet."), 12, theme.subtle);
+        activeEmpty->setWordWrap(true);
+        activeCards->addWidget(activeEmpty);
+        auto *availableEmpty = textLabel(QStringLiteral("All widgets are active on your desktop."), 12, theme.subtle);
+        availableEmpty->setWordWrap(true);
+        availableCards->addWidget(availableEmpty);
+
+        const auto applyFilter = [items, activeEmpty = QPointer<QLabel>(activeEmpty),
+                                  availableEmpty = QPointer<QLabel>(availableEmpty),
+                                  activeCount, availableCount,
+                                  clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
+            const auto query = raw.trimmed().toCaseFolded();
+            if (clear)
+                clear->setVisible(!query.isEmpty());
+            int shownActive = 0;
+            int shownAvailable = 0;
+            for (const auto &item : *items) {
+                if (!item.card)
+                    continue;
+                const bool match = query.isEmpty() || item.haystack.contains(query);
+                item.card->setVisible(match);
+                if (match) {
+                    if (item.active)
+                        ++shownActive;
+                    else
+                        ++shownAvailable;
+                }
+            }
+            if (activeEmpty) {
+                activeEmpty->setText(query.isEmpty() ? QStringLiteral("No desktop widgets active yet.")
+                                                     : QStringLiteral("No matching active widgets."));
+                activeEmpty->setVisible(query.isEmpty() ? activeCount == 0 : shownActive == 0);
+            }
+            if (availableEmpty) {
+                availableEmpty->setText(query.isEmpty() ? QStringLiteral("All widgets are active on your desktop.")
+                                                        : QStringLiteral("No matching available widgets."));
+                availableEmpty->setVisible(query.isEmpty() ? availableCount == 0 : shownAvailable == 0);
+            }
+        };
+        applyFilter(widgetSearchQuery);
+        if (widgetSearchInput) {
+            QObject::connect(widgetSearchInput, &QLineEdit::textChanged, window, [this, applyFilter](const QString &text) {
+                widgetSearchQuery = text;
+                applyFilter(text);
+            });
+        }
+        if (clearSearch) {
+            QObject::connect(clearSearch, &QToolButton::clicked, window, [this] {
+                widgetSearchQuery.clear();
+                if (widgetSearchInput) {
+                    widgetSearchInput->clear();
+                    widgetSearchInput->setFocus(Qt::OtherFocusReason);
+                }
+            });
+        }
+        layout->addWidget(groups);
+    }
+
+    void buildWidgetDetails(QVBoxLayout *layout)
+    {
+        const auto entry = DesktopWidgets::descriptor(selectedWidget);
+        layout->addWidget(settingsPageHeading(entry.name));
+        auto *details = new QWidget;
+        const bool sideBySide = settingsPageColumns() == 2;
+        auto *columns = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, details);
+        columns->setContentsMargins(0, 0, 0, 0);
+        columns->setSpacing(settingsGap);
+
+        auto *left = new QWidget;
+        left->setObjectName(QStringLiteral("WidgetOverviewPane"));
+        left->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        auto *leftCards = column(left, {}, settingsGap);
+        leftCards->setAlignment(Qt::AlignTop);
+        columns->addWidget(left, 1);
+
+        auto *right = new QWidget;
+        right->setObjectName(QStringLiteral("WidgetCustomizePane"));
+        right->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        auto *rightCards = column(right, {}, settingsGap);
+        rightCards->setAlignment(Qt::AlignTop);
+        columns->addWidget(right, 1);
+        layout->addWidget(details);
+
+        const bool active = desktopWidgets.isActive(entry.id);
+        const bool isClock = entry.id == DesktopWidgets::clockId;
+        auto *overlayCard = settingsGroup(leftCards, QStringLiteral("Desktop overlay"),
+            active ? (isClock ? QStringLiteral("Shown on desktop · Drag to move, drag edges to resize")
+                              : QStringLiteral("Shown on desktop · Drag to reposition"))
+                   : QStringLiteral("Not on desktop"));
+        addPluginDescription(overlayCard, entry.description);
+        auto *actions = row(nullptr, 8);
+        auto *toggle = actionButton(active ? QStringLiteral("Remove from desktop") : QStringLiteral("Add to desktop"), !active);
+        actions->addWidget(toggle);
+        auto *resetPos = actionButton(QStringLiteral("Reset position"));
+        actions->addWidget(resetPos);
+        if (isClock && desktopWidgets.clockCustomSize().isValid()) {
+            auto *resetSize = actionButton(QStringLiteral("Reset size"));
+            actions->addWidget(resetSize);
+            QObject::connect(resetSize, &QToolButton::clicked, window, [this] {
+                desktopWidgets.resetClockSize();
+                window->showStatus(QStringLiteral("Clock size reset"));
+                refreshSettingsPage();
+            });
+        }
+        actions->addStretch();
+        overlayCard->addLayout(actions);
+        QObject::connect(toggle, &QToolButton::clicked, window, [this, id = entry.id, active] {
+            desktopWidgets.setActive(id, !active);
+            if (id == DesktopWidgets::peripheralBatteryId)
+                syncPeripheralBatterySettings();
+            refreshSettingsPage();
+        });
+        QObject::connect(resetPos, &QToolButton::clicked, window, [this, id = entry.id] {
+            desktopWidgets.resetPosition(id);
+            window->showStatus(QStringLiteral("Widget position reset"));
+        });
+
+        auto *placementCard = settingsGroup(leftCards, QStringLiteral("Appearance and placement"), {});
+        const QStringList layerLabels{
+            QStringLiteral("On desktop"),
+            QStringLiteral("Above windows"),
+            QStringLiteral("On top of everything")
+        };
+        auto *layerRow = row(nullptr, 10);
+        layerRow->addWidget(textLabel(QStringLiteral("Overlay level"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *layerButton = actionButton(layerLabels.at(int(desktopWidgets.layer(entry.id))));
+        layerButton->setAccessibleName(QStringLiteral("Widget overlay level"));
+        layerButton->setAccessibleDescription(layerButton->text());
+        layerRow->addWidget(layerButton);
+        placementCard->addLayout(layerRow);
+        auto *layerHint = textLabel({}, 10, theme.subtle);
+        layerHint->setWordWrap(true);
+        const auto updateLayerHint = [this, id = entry.id, layerHint] {
+            const auto current = desktopWidgets.layer(id);
+            layerHint->setText(current == WidgetLayer::Desktop
+                ? QStringLiteral("Stays on your desktop behind normal app windows.")
+                : current == WidgetLayer::AboveWindows
+                    ? QStringLiteral("Floats above regular desktop windows.")
+                    : QStringLiteral("Stays over borderless fullscreen games. Enable Lock position to let game clicks pass through."));
+        };
+        updateLayerHint();
+        placementCard->addWidget(layerHint);
+        QObject::connect(layerButton, &QToolButton::clicked, window,
+                         [this, id = entry.id, layerButton, layerLabels, updateLayerHint] {
+            auto *popup = makeSelector(layerButton, QStringLiteral("Overlay level"));
+            if (!popup)
+                return;
+            auto *list = popup->addList(int(layerLabels.size()), int(layerLabels.size()));
+            for (int i = 0; i < layerLabels.size(); ++i) {
+                popup->addChoice(list, layerLabels.at(i), [this, id, layerButton, label = layerLabels.at(i), i, updateLayerHint] {
+                    desktopWidgets.setLayer(id, WidgetLayer(i));
+                    layerButton->setText(label);
+                    layerButton->setAccessibleDescription(label);
+                    updateLayerHint();
+                }, int(desktopWidgets.layer(id)) == i);
+            }
+            popup->open(250, Qt::AlignRight);
+        });
+
+        placementCard->addWidget(settingsToggle(QStringLiteral("Lock position"),
+            desktopWidgets.layer(entry.id) == WidgetLayer::GameOverlay
+                ? QStringLiteral("Prevent dragging and let mouse clicks pass through in games")
+                : QStringLiteral("Prevent accidental dragging on the desktop"),
+            {}, QStringLiteral("EnabledSwitch"),
+            desktopWidgets.isLocked(entry.id), [this, id = entry.id](bool locked) {
+                desktopWidgets.setLocked(id, locked);
+                return true;
+            }));
+        placementCard->addWidget(settingsToggle(QStringLiteral("Compact layout"),
+            entry.id == DesktopWidgets::systemMonitorId
+                ? QStringLiteral("Use a single-row performance HUD bar")
+                : QStringLiteral("Use a smaller single-row strip"),
+            {}, QStringLiteral("EnabledSwitch"),
+            desktopWidgets.isCompact(entry.id), [this, id = entry.id](bool compact) {
+                desktopWidgets.setCompact(id, compact);
+                return true;
+            }));
+
+        const QStringList backdropLabels{QStringLiteral("Solid card"), QStringLiteral("Translucent"), QStringLiteral("Minimal")};
+        auto *styleRow = row(nullptr, 10);
+        styleRow->addWidget(textLabel(QStringLiteral("Background style"), 12, theme.foreground, QFont::DemiBold), 1);
+        auto *styleButton = actionButton(backdropLabels.at(int(desktopWidgets.backdrop(entry.id))));
+        styleButton->setAccessibleName(QStringLiteral("Widget background style"));
+        styleRow->addWidget(styleButton);
+        placementCard->addLayout(styleRow);
+        QObject::connect(styleButton, &QToolButton::clicked, window, [this, id = entry.id, styleButton, backdropLabels] {
+            auto *popup = makeSelector(styleButton, QStringLiteral("Background style"));
+            if (!popup)
+                return;
+            auto *list = popup->addList(int(backdropLabels.size()), int(backdropLabels.size()));
+            for (int i = 0; i < backdropLabels.size(); ++i) {
+                popup->addChoice(list, backdropLabels.at(i), [this, id, styleButton, label = backdropLabels.at(i), i] {
+                    desktopWidgets.setBackdrop(id, WidgetBackdrop(i));
+                    styleButton->setText(label);
+                }, int(desktopWidgets.backdrop(id)) == i);
+            }
+            popup->open(220, Qt::AlignRight);
+        });
+
+        if (entry.id == DesktopWidgets::systemMonitorId) {
+            auto *metrics = settingsGroup(rightCards, QStringLiteral("Metrics"),
+                QStringLiteral("Choose which system stats appear on the overlay."));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show CPU"), {}, {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showCpu(), [this](bool show) { desktopWidgets.setShowCpu(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show CPU temperature"),
+                QStringLiteral("Reads Windows thermal sensors or LibreHardwareMonitor"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showCpuTemp(), [this](bool show) { desktopWidgets.setShowCpuTemp(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show RAM"), {}, {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showRam(), [this](bool show) { desktopWidgets.setShowRam(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show GPU"),
+                QStringLiteral("Reads active Windows GPU engine counters"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showGpu(), [this](bool show) { desktopWidgets.setShowGpu(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show GPU temperature"),
+                QStringLiteral("Reads AMD ADL, NVIDIA NVML, or hardware sensors"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showGpuTemp(), [this](bool show) { desktopWidgets.setShowGpuTemp(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show VRAM usage"),
+                QStringLiteral("Dedicated GPU video memory usage"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showVram(), [this](bool show) { desktopWidgets.setShowVram(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show network speed"),
+                QStringLiteral("Live download and upload throughput"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showNetwork(), [this](bool show) { desktopWidgets.setShowNetwork(show); return true; }));
+            metrics->addWidget(settingsToggle(QStringLiteral("Show active game FPS"),
+                QStringLiteral("Anti-cheat-safe read-only RTSS or Windows DXGI trace"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.showFps(), [this](bool show) { desktopWidgets.setShowFps(show); return true; }));
+
+            const QList<QPair<int, QString>> intervals{
+                {500, QStringLiteral("0.5 seconds")},
+                {1000, QStringLiteral("1 second")},
+                {2000, QStringLiteral("2 seconds")},
+                {5000, QStringLiteral("5 seconds")}};
+            const int currentMs = desktopWidgets.systemMonitorIntervalMs();
+            QString intervalText = QStringLiteral("2 seconds");
+            for (const auto &[ms, label] : intervals) {
+                if (ms == currentMs)
+                    intervalText = label;
+            }
+            auto *intervalRow = row(nullptr, 10);
+            intervalRow->addWidget(textLabel(QStringLiteral("Refresh interval"), 12, theme.foreground, QFont::DemiBold), 1);
+            auto *intervalBtn = actionButton(intervalText);
+            intervalBtn->setAccessibleName(QStringLiteral("System monitor refresh interval"));
+            intervalRow->addWidget(intervalBtn);
+            metrics->addLayout(intervalRow);
+            QObject::connect(intervalBtn, &QToolButton::clicked, window, [this, intervalBtn, intervals] {
+                auto *popup = makeSelector(intervalBtn, QStringLiteral("Refresh interval"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(int(intervals.size()), int(intervals.size()));
+                for (const auto &[ms, label] : intervals) {
+                    popup->addChoice(list, label, [this, intervalBtn, ms, label] {
+                        desktopWidgets.setSystemMonitorIntervalMs(ms);
+                        intervalBtn->setText(label);
+                    }, desktopWidgets.systemMonitorIntervalMs() == ms);
+                }
+                popup->open(220, Qt::AlignRight);
+            });
+        } else if (entry.id == DesktopWidgets::peripheralBatteryId) {
+            auto *prefs = settingsGroup(rightCards, QStringLiteral("Peripheral Battery widget"),
+                QStringLiteral("Shares live device readings with the Peripheral Battery plugin."));
+            prefs->addWidget(settingsToggle(QStringLiteral("Show disconnected devices"),
+                QStringLiteral("Include paired offline devices with a saved reading"), {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.peripheralWidgetShowDisconnected(), [this](bool show) {
+                    desktopWidgets.setPeripheralWidgetShowDisconnected(show);
+                    return true;
+                }));
+            auto *rowActions = row(nullptr, 8);
+            auto *refresh = actionButton(QStringLiteral("Refresh now"));
+            auto *openPlugin = actionButton(QStringLiteral("Open plugin settings"));
+            rowActions->addWidget(refresh);
+            rowActions->addWidget(openPlugin);
+            rowActions->addStretch();
+            prefs->addLayout(rowActions);
+            QObject::connect(refresh, &QToolButton::clicked, window, [this] {
+                if (!peripheralBattery.isEnabled() && QGuiApplication::platformName() == QStringLiteral("windows"))
+                    peripheralBattery.setEnabled(true);
+                peripheralBattery.refresh(true);
+                refreshSettingsPage();
+            });
+            QObject::connect(openPlugin, &QToolButton::clicked, window, [this] {
+                selectedPlugin = peripheralBatteryPluginId;
+                openSettingsPage(SettingsPage::PluginDetails, 0);
+            });
+        } else if (entry.id == DesktopWidgets::clockId) {
+            auto *clockCard = settingsGroup(rightCards, QStringLiteral("Clock format and typography"),
+                QStringLiteral("Drag any edge or corner of the clock on your desktop to resize it."));
+            clockCard->addWidget(settingsToggle(QStringLiteral("24-hour clock"), {}, {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.clock24Hour(), [this](bool enabled) { desktopWidgets.setClock24Hour(enabled); return true; }));
+            clockCard->addWidget(settingsToggle(QStringLiteral("Show seconds"), {}, {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.clockShowSeconds(), [this](bool enabled) { desktopWidgets.setClockShowSeconds(enabled); return true; }));
+            clockCard->addWidget(settingsToggle(QStringLiteral("Show date"), {}, {}, QStringLiteral("EnabledSwitch"),
+                desktopWidgets.clockShowDate(), [this](bool enabled) { desktopWidgets.setClockShowDate(enabled); return true; }));
+
+            const auto currentFont = desktopWidgets.clockFontFamily();
+            auto *fontRow = row(nullptr, 10);
+            fontRow->addWidget(textLabel(QStringLiteral("Font"), 12, theme.foreground, QFont::DemiBold), 1);
+            auto *fontBtn = actionButton(currentFont == QStringLiteral("Nunito")
+                                         ? QStringLiteral("Nunito (WinLook)") : currentFont);
+            fontBtn->setAccessibleName(QStringLiteral("Clock font"));
+            fontBtn->setAccessibleDescription(currentFont);
+            fontRow->addWidget(fontBtn);
+            clockCard->addLayout(fontRow);
+            QObject::connect(fontBtn, &QToolButton::clicked, window, [this, fontBtn] {
+                auto *popup = makeSelector(fontBtn, QStringLiteral("Clock font"));
+                if (!popup)
+                    return;
+                const QStringList allInstalled = QFontDatabase::families();
+                const QStringList curated{
+                    QStringLiteral("Nunito"), QStringLiteral("Segoe UI"), QStringLiteral("Segoe UI Variable Display"),
+                    QStringLiteral("Bahnschrift"), QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas"),
+                    QStringLiteral("Georgia"), QStringLiteral("Trebuchet MS"), QStringLiteral("Impact"),
+                    QStringLiteral("Arial")
+                };
+                QStringList ordered;
+                ordered.append(QStringLiteral("Nunito"));
+                for (const auto &fav : curated) {
+                    if (fav != QStringLiteral("Nunito") &&
+                        (allInstalled.size() <= 2 || allInstalled.contains(fav, Qt::CaseInsensitive)) &&
+                        !ordered.contains(fav, Qt::CaseInsensitive))
+                        ordered.append(fav);
+                }
+                for (const auto &fam : allInstalled) {
+                    if (!fam.startsWith(u'@') && !ordered.contains(fam, Qt::CaseInsensitive))
+                        ordered.append(fam);
+                }
+                const auto selectedFamily = desktopWidgets.clockFontFamily();
+                auto *list = popup->addList(int(ordered.size()), 9);
+                for (const auto &family : ordered) {
+                    const QString displayLabel = family == QStringLiteral("Nunito")
+                        ? QStringLiteral("Nunito (WinLook)") : family;
+                    popup->addChoice(list, displayLabel, [this, fontBtn, family, displayLabel] {
+                        desktopWidgets.setClockFontFamily(family);
+                        fontBtn->setText(displayLabel);
+                        fontBtn->setAccessibleDescription(family);
+                    }, selectedFamily.compare(family, Qt::CaseInsensitive) == 0);
+                }
+                popup->open(270, Qt::AlignRight);
+            });
+
+            if (const auto customSize = desktopWidgets.clockCustomSize(); customSize.isValid()) {
+                clockCard->addWidget(textLabel(QStringLiteral("Custom size: %1 × %2 px")
+                    .arg(customSize.width()).arg(customSize.height()), 10, theme.subtle));
+            }
+        }
     }
 
     void downloadPlugin(PluginEntry plugin)
@@ -9293,6 +10965,8 @@ struct ControlCenter::State {
         return selectedPlugin == QStringLiteral("landrop") ||
             (pluginEnabled(selectedPlugin) && (selectedPlugin == QStringLiteral("chrome-companion") ||
                 selectedPlugin == converterPluginId ||
+                selectedPlugin == screenToolsPluginId ||
+                selectedPlugin == peripheralBatteryPluginId ||
                 (selectedPlugin == QStringLiteral("desktop-lyrics") && desktopLyrics)));
     }
 
@@ -9541,6 +11215,10 @@ struct ControlCenter::State {
                 addLyricsSettings(sideCards);
             if (sideCards && entry.id == QStringLiteral("chrome-companion"))
                 addChromeSettings(sideCards);
+            if (sideCards && entry.id == screenToolsPluginId)
+                buildScreenToolsSettings(sideCards);
+            if (sideCards && entry.id == peripheralBatteryPluginId)
+                buildPeripheralBatterySettings(sideCards);
             return;
         }
         auto *local = actionButton(QStringLiteral("Install from file…"));
@@ -9549,7 +11227,7 @@ struct ControlCenter::State {
         QObject::connect(local, &QToolButton::clicked, window, [this] { installLanDropFromFile(); });
         if (enabled)
             buildLanDropSettings(cards);
-        const int width = (settingsWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
+        const int width = (settingsContentWidth(count) - 2 * settingsMargins - (count - 1) * settingsGap) / count;
         buildTransferHistory(sideCards, width, layoutHeight(cards, width));
     }
 
@@ -9718,7 +11396,8 @@ struct ControlCenter::State {
     {
         if (onboarding == Onboarding::Preview)
             return 1;
-        if (settingsPage == SettingsPage::Plugins ||
+        if (settingsPage == SettingsPage::Plugins || settingsPage == SettingsPage::Widgets ||
+            settingsPage == SettingsPage::WidgetDetails ||
             (settingsPage == SettingsPage::PluginDetails && hasPluginSideContent()))
             return qMin(2, availableSettingsColumns());
         if (settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks ||
@@ -9783,6 +11462,10 @@ struct ControlCenter::State {
             buildPlugins(layout);
         } else if (settingsPage == SettingsPage::PluginDetails) {
             buildPluginDetails(layout);
+        } else if (settingsPage == SettingsPage::Widgets) {
+            buildWidgets(layout);
+        } else if (settingsPage == SettingsPage::WidgetDetails) {
+            buildWidgetDetails(layout);
         } else if (settingsPage == SettingsPage::VideoBookmarks) {
             buildVideoBookmarks(layout);
         } else if (settingsPage == SettingsPage::Overview) {
@@ -9802,6 +11485,7 @@ struct ControlCenter::State {
             layout->addWidget(settingsCardGrid(cards, settingsVisualColumns));
         preferences->setWidget(content);
         content->setAutoFillBackground(false);
+        buildSettingsSidebar();
         refreshUpdateCards();
         if (!settingsFooter) {
             settingsFooter = new QWidget(window);
@@ -10178,7 +11862,8 @@ struct ControlCenter::State {
                 currentNotification = notificationQueue.dequeue().content;
                 ++notificationRevision;
                 if (!currentNotification.isWindows()) {
-                    notificationDuration.start(4200);
+                    notificationDuration.start(currentNotification.isColorSwatch() ? 3400
+                        : !currentNotification.iconAssetPath.isEmpty() ? 4500 : 4200);
                 } else {
                     static const QResource chime(QStringLiteral(":/assets/notification-chime.wav"));
                     playUiSound(chime);
@@ -10305,6 +11990,12 @@ struct ControlCenter::State {
         }
         const bool showNetwork = networkMeter.isEnabled() && !sessionLocked && !hasIncoming &&
             !showNotification && !welcome && !wakeGreeting && !alert && !transfer && !showMusic && !showAgent && !focus;
+        const auto connectedPeripherals = peripheralBattery.visibleDevices();
+        const bool showPeripherals = !showNetwork && pluginEnabled(peripheralBatteryPluginId) &&
+            option(QStringLiteral("PeripheralBatteryCompact"), false).toBool() &&
+            !sessionLocked && !hasIncoming && !showNotification && !welcome && !wakeGreeting &&
+            !alert && !transfer && !showMusic && !showAgent && !focus &&
+            peripheralBattery.primaryConnected() != nullptr;
         QString downloadRate, uploadRate;
         bool stackRates = false;
         if (showNetwork) {
@@ -10317,6 +12008,8 @@ struct ControlCenter::State {
                 if (stackRates)
                     size.rheight() += primaryPill.miniNetwork->rowHeight() + 1;
             }
+        } else if (showPeripherals) {
+            size = primaryPill.miniPeripherals->setDevices(connectedPeripherals, peripheralBattery.lowThreshold(), notificationWidth);
         }
         const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
             - (canCancel ? 70 : 0) - (offerInstall || continueWelcome ? 122 : 0)
@@ -10331,15 +12024,22 @@ struct ControlCenter::State {
                 : welcome ? QStringLiteral("Welcome to WinLook. Open quick setup")
                 : showNetwork ? QStringLiteral("%1. Open control center").arg(downloadRate.isEmpty()
                     ? QStringLiteral("Network disconnected") : QStringLiteral("Download %1, Upload %2").arg(downloadRate, uploadRate))
+                : showPeripherals ? QStringLiteral("%1 %2. Open control center").arg(
+                    peripheralBattery.primaryConnected()->name, peripheralBattery.primaryConnected()->percentLabel())
                 : QStringLiteral("Open control center"));
             pill.compact->setAccessibleDescription(holdPrompt.isEmpty() ? QString{}
                 : QStringLiteral("Tap to expand. %1.").arg(holdPrompt));
-            pill.miniHeader->setVisible(!showNotification && !showNetwork);
+            pill.miniHeader->setVisible(!showNotification && !showNetwork && !showPeripherals);
             pill.miniNetwork->setVisible(showNetwork);
             if (showNetwork) {
                 pill.miniNetwork->setFixedHeight(size.height());
                 pill.miniNetwork->setRates(downloadRate, uploadRate, stackRates);
                 pill.miniNetwork->setToolTip(networkMeter.measuredAdapter());
+            }
+            pill.miniPeripherals->setVisible(showPeripherals);
+            if (showPeripherals) {
+                pill.miniPeripherals->setFixedHeight(size.height());
+                pill.miniPeripherals->setDevices(connectedPeripherals, peripheralBattery.lowThreshold(), notificationWidth);
             }
             pill.miniNotification->setVisible(showNotification);
             if (showNotification)
@@ -10647,6 +12347,7 @@ struct ControlCenter::State {
         mic->setToolTip(live ? QStringLiteral("Mute microphone") : system.microphoneMuted == 1
             ? QStringLiteral("Unmute microphone") : QStringLiteral("Choose microphone input"));
         microphonePicker->setIconAsset(asset(micTheme, QStringLiteral("MicInput")));
+        updateScreenToolsTiles();
         updateLanDropTile();
     }
 
@@ -10722,13 +12423,14 @@ struct ControlCenter::State {
 
     void discardSettings()
     {
-        for (auto *widget : {static_cast<QWidget *>(preferences), settingsFooter}) {
+        for (auto *widget : {static_cast<QWidget *>(preferences), settingsSidebar, settingsFooter}) {
             if (widget) {
                 widget->hide();
                 widget->deleteLater();
             }
         }
         preferences = nullptr;
+        settingsSidebar = nullptr;
         settingsUpdate = {};
         updatePreferences = nullptr;
         settingsFooter = nullptr;
@@ -10803,8 +12505,10 @@ struct ControlCenter::State {
         const int footerHeight = target == View::Settings ? settingsFooter->height() : 0;
         const auto *layout = page->widget()->layout();
         const int contentHeight = target == View::Settings && settingsPage == SettingsPage::VideoBookmarks
-            ? layoutHeight(layout, viewWidth(target)) : layout->totalSizeHint().height();
-        const int height = contentHeight + footerHeight;
+            ? layoutHeight(layout, settingsContentWidth(settingsVisualColumns)) : layout->totalSizeHint().height();
+        const int sidebarHeight = (target == View::Settings && settingsSidebar && hasSettingsSidebar())
+            ? settingsSidebar->layout()->totalSizeHint().height() : 0;
+        const int height = qMax(contentHeight + footerHeight, sidebarHeight);
         const int bannerHeight = incomingOffer.isEmpty() ? 0 : incomingPill.height();
         return qMin(height, qMax(0, window->height() - padding * 2 - bannerHeight));
     }
@@ -10847,9 +12551,13 @@ struct ControlCenter::State {
         if (preferences && settingsFooter) {
             const int width = viewWidth(View::Settings);
             const int left = (window->width() - width) / 2;
+            const int sidebarW = settingsSidebar && hasSettingsSidebar() ? settingsSidebarWidth : 0;
+            if (settingsSidebar && sidebarW > 0)
+                settingsSidebar->setGeometry(left, pageTop, sidebarW, settingsTotal);
+            const int contentW = qMax(0, width - sidebarW);
             const int settingsHeight = qMax(0, settingsTotal - settingsFooter->height());
-            preferences->setGeometry(left, pageTop, width, settingsHeight);
-            settingsFooter->setGeometry(left, settingsHeight + pageTop, width, settingsFooter->height());
+            preferences->setGeometry(left + sidebarW, pageTop, contentW, settingsHeight);
+            settingsFooter->setGeometry(left + sidebarW, settingsHeight + pageTop, contentW, settingsFooter->height());
             if (settingsScroll >= 0)
                 preferences->verticalScrollBar()->setValue(settingsScroll);
         }
@@ -11002,6 +12710,8 @@ struct ControlCenter::State {
             panel->setVisible(target == View::Panel);
         if (preferences)
             preferences->setVisible(target == View::Settings);
+        if (settingsSidebar)
+            settingsSidebar->setVisible(target == View::Settings && hasSettingsSidebar());
         if (settingsFooter)
             settingsFooter->setVisible(target == View::Settings);
         if (sharePanel)
@@ -11065,7 +12775,8 @@ struct ControlCenter::State {
 
     void clearRevealMasks()
     {
-        for (auto *widget : {static_cast<QWidget *>(panel), static_cast<QWidget *>(preferences), settingsFooter, sharePanel, convertPanel}) {
+        for (auto *widget : {static_cast<QWidget *>(panel), static_cast<QWidget *>(preferences),
+                             settingsSidebar, settingsFooter, sharePanel, convertPanel}) {
             if (widget && !widget->mask().isEmpty())
                 widget->clearMask();
         }
@@ -11089,13 +12800,13 @@ struct ControlCenter::State {
         return revealStartOpacity + (target - revealStartOpacity) * easeReveal(progress);
     }
 
-    std::array<QWidget *, 2> revealWidgets() const
+    std::array<QWidget *, 3> revealWidgets() const
     {
         switch (revealContent) {
-        case View::Panel: return {panel, nullptr};
-        case View::Share: return {sharePanel, nullptr};
-        case View::Convert: return {convertPanel, nullptr};
-        case View::Settings: return {preferences, settingsFooter};
+        case View::Panel: return {panel, nullptr, nullptr};
+        case View::Share: return {sharePanel, nullptr, nullptr};
+        case View::Convert: return {convertPanel, nullptr, nullptr};
+        case View::Settings: return {settingsSidebar, preferences, settingsFooter};
         case View::Compact: return {};
         }
         return {};
@@ -11160,6 +12871,7 @@ struct ControlCenter::State {
         else if (revealContent == View::Convert)
             clip(convertPanel);
         else if (revealContent == View::Settings) {
+            clip(settingsSidebar);
             clip(preferences);
             clip(settingsFooter);
         }
@@ -11211,8 +12923,21 @@ struct ControlCenter::State {
         window->setUpdatesEnabled(updatesWereEnabled);
         applyPillVisibility();
         window->update(revealDamage);
-        if (view == View::Panel && hoverOpened)
-            closeDelay.start();
+        if (dismissOnLeave()) {
+            if (openedViaShortcut && !pointerInShell())
+                closeDelay.start(5000);
+            else if (hoverOpened)
+                closeDelay.start(430);
+        }
+        if (dismissOnOutsideClick()) {
+            activateWindowForOutsideClick();
+            if (openedViaShortcut && !activatedInCurrentView) {
+                QTimer::singleShot(45, window, [this] {
+                    if (view != View::Compact && openedViaShortcut && dismissOnOutsideClick() && !activatedInCurrentView)
+                        activateWindowForOutsideClick();
+                });
+            }
+        }
         syncAudioMeter();
         syncReceiveRefresh();
         if (view != View::Compact) {
@@ -11234,7 +12959,7 @@ struct ControlCenter::State {
 
 
 
-    void changeView(View target, bool onHover = false)
+    void changeView(View target, bool onHover = false, bool fromShortcut = false)
     {
         if (view == target)
             return;
@@ -11245,6 +12970,7 @@ struct ControlCenter::State {
         if (openingWelcome) {
             target = View::Settings;
             onHover = false;
+            fromShortcut = false;
         }
         const auto prior = view;
         const auto previousShell = paintedShell();
@@ -11252,6 +12978,7 @@ struct ControlCenter::State {
         const qreal previousOpacity = reveal.state() == QAbstractAnimation::Running && revealContent == nextContent
             ? revealedOpacity() : target == View::Compact ? 1 : 0;
         closeDelay.stop();
+        closeDelay.setInterval(430);
         openDelay.stop();
         if (prior == View::Share) {
             ++shareSession;
@@ -11265,6 +12992,9 @@ struct ControlCenter::State {
         if (target == View::Settings && prior != View::Settings)
             settingsPage = SettingsPage::Overview;
         view = target;
+        openedViaShortcut = fromShortcut && target != View::Compact;
+        activatedInCurrentView = false;
+        viewOpenedAt.start();
         shortcutIdle.stop();
         if (target == View::Compact && shortcutSession && (!window->isVisible() || !windowsAnimationsEnabled()))
             shortcutIdle.start();
@@ -11299,6 +13029,7 @@ ControlCenter::ControlCenter(QSettings &settings)
                 if (tile->shell)
                     state->restoreTile(tile.key(), *tile);
             }
+            state->desktopWidgets.restoreScreens();
         });
     };
     connect(qApp, &QGuiApplication::screenAdded, this, restorePins);
@@ -11341,6 +13072,57 @@ ControlCenter::ControlCenter(QSettings &settings)
     state->networkMeter.setAdapter(state->option(QStringLiteral("NetworkMeterAdapter"), QString()).toString());
     if (state->pluginEnabled(networkMeterPluginId) && state->option(QStringLiteral("NetworkMeterEnabled"), false).toBool())
         state->enableNetworkMeter(true);
+    state->recentColors = settings.value(state->pluginKey(screenToolsPluginId, QStringLiteral("RecentColors"))).toStringList();
+    while (state->recentColors.size() > 8)
+        state->recentColors.removeLast();
+    connect(&state->screenTools, &ScreenTools::colorPicked, this, [this](const QColor &color, const QString &hex) {
+        state->handleColorPicked(color, hex);
+    });
+    connect(&state->screenTools, &ScreenTools::ocrStarted, this, [this] {
+        state->screenCapturePending = false;
+        state->ocrRunning = true;
+        state->applyPillVisibility();
+        state->updateScreenToolsTiles();
+        showStatus(QStringLiteral("Reading text…"));
+    });
+    connect(&state->screenTools, &ScreenTools::ocrFinished, this, [this](const OcrResult &result) {
+        state->handleOcrFinished(result);
+    });
+    connect(&state->screenTools, &ScreenTools::canceled, this, [this] {
+        state->screenCapturePending = false;
+        state->applyPillVisibility();
+    });
+    state->peripheralRefreshDebounce.setSingleShot(true);
+    state->peripheralRefreshDebounce.setInterval(1200);
+    connect(&state->peripheralRefreshDebounce, &QTimer::timeout, this, [this] {
+        if (state->peripheralBattery.isEnabled())
+            state->peripheralBattery.refresh(false);
+    });
+    connect(&state->peripheralBattery, &PeripheralBatteryMonitor::devicesChanged, this, [this] {
+        state->refreshPeripheralBatteryCard();
+    });
+    connect(&state->peripheralBattery, &PeripheralBatteryMonitor::alertTriggered, this,
+            [this](const PeripheralBatteryAlert &alert) {
+        state->showPeripheralBatteryAlert(alert);
+    });
+    state->desktopWidgets.setTheme(state->desktopWidgetTheme());
+    state->desktopWidgets.customizeRequested = [this](const QString &id) {
+        if (!isVisible())
+            show();
+        raise();
+        state->openWidgetDetails(id);
+    };
+    state->desktopWidgets.stateChanged = [this] {
+        if (state->view == View::Settings &&
+            (state->settingsPage == SettingsPage::Widgets || state->settingsPage == SettingsPage::WidgetDetails))
+            state->refreshSettingsPage();
+    };
+    state->desktopWidgets.peripheralRefreshRequested = [this] {
+        state->syncPeripheralBatterySettings();
+        if (state->peripheralBattery.isEnabled())
+            state->peripheralBattery.refresh(false);
+    };
+    state->syncPeripheralBatterySettings();
     place();
     QTimer::singleShot(0, this, [this] {
         if (state->windowsNotificationsEnabled() && !state->sessionLocked)
@@ -11369,15 +13151,25 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
 {
     if (eventType == QByteArrayLiteral("windows_generic_MSG")) {
         const auto &event = *static_cast<const MSG *>(message);
-        if (state && event.message == WM_DEVICECHANGE)
+        if (state && event.message == WM_DEVICECHANGE) {
             state->handleUsbChange(usbDeviceChange(event.wParam, event.lParam));
+            if (state->peripheralBattery.isEnabled() &&
+                (event.wParam == DBT_DEVICEARRIVAL || event.wParam == DBT_DEVICEREMOVECOMPLETE ||
+                 event.wParam == DBT_DEVNODES_CHANGED))
+                state->peripheralRefreshDebounce.start();
+        }
         if (state && event.message == WM_POWERBROADCAST) {
             if (event.wParam == PBT_APMPOWERSTATUSCHANGE || event.wParam == PBT_APMRESUMEAUTOMATIC)
                 emit powerStatusChanged();
-            if (event.wParam == PBT_APMSUSPEND)
+            if (event.wParam == PBT_APMSUSPEND) {
                 state->pauseNetworkMeter(true);
-            else if (event.wParam == PBT_APMRESUMEAUTOMATIC || event.wParam == PBT_APMRESUMESUSPEND)
+                state->peripheralBattery.setSuspended(true);
+                state->desktopWidgets.setSuspended(true);
+            } else if (event.wParam == PBT_APMRESUMEAUTOMATIC || event.wParam == PBT_APMRESUMESUSPEND) {
                 state->pauseNetworkMeter(false);
+                state->peripheralBattery.setSuspended(false);
+                state->desktopWidgets.setSuspended(false);
+            }
         }
         if (event.message == WM_WINDOWPOSCHANGING && state && state->resizingBackingWindow) {
             // The previous pixels are centered in a different client rectangle.
@@ -11420,13 +13212,26 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
 void ControlCenter::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() != QEvent::ActivationChange || isActiveWindow() || !state->dismissOnOutsideClick())
+    if (event->type() != QEvent::ActivationChange)
+        return;
+    if (isActiveWindow()) {
+        state->activatedInCurrentView = true;
+        return;
+    }
+    if (!state->dismissOnOutsideClick())
+        return;
+    if (state->openedViaShortcut && (!state->activatedInCurrentView ||
+        (state->viewOpenedAt.isValid() && state->viewOpenedAt.elapsed() < 450)))
         return;
     // Menus and dialogs can temporarily own focus while the panel is in use.
     QTimer::singleShot(0, this, [this] {
         if (isVisible() && !isActiveWindow() && state->dismissOnOutsideClick() && !state->selector &&
-            !QApplication::activePopupWidget() && !QApplication::activeModalWidget())
+            !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
+            if (state->openedViaShortcut && (!state->activatedInCurrentView ||
+                (state->viewOpenedAt.isValid() && state->viewOpenedAt.elapsed() < 450)))
+                return;
             state->changeView(View::Compact);
+        }
     });
 }
 
@@ -11582,6 +13387,36 @@ void ControlCenter::showStatus(const QString &message)
 void ControlCenter::showWindowsNotificationForTest(WindowsNotification item)
 {
     state->windowsNotifications.received(std::move(item));
+}
+
+void ControlCenter::triggerColorPickedForTest(const QColor &color)
+{
+    state->handleColorPicked(color, ScreenTools::formatHex(color, state->lowercaseHexEnabled()));
+}
+
+void ControlCenter::triggerOcrResultForTest(const QString &text, int lineCount, const QString &error)
+{
+    OcrResult result;
+    result.ok = error.isEmpty();
+    result.text = text;
+    result.lineCount = lineCount;
+    result.error = error;
+    state->handleOcrFinished(result);
+}
+
+void ControlCenter::setPeripheralBatteriesForTest(const QList<PeripheralBatteryInfo> &devices)
+{
+    state->peripheralBattery.applySnapshot(devices);
+}
+
+void ControlCenter::setSystemMonitorSampleForTest(const SystemMonitorSample &sample)
+{
+    state->desktopWidgets.injectSystemSampleForTest(sample);
+}
+
+QWidget *ControlCenter::desktopWidgetForTest(const QString &id) const
+{
+    return state->desktopWidgets.overlayWidget(id);
 }
 
 QRectF ControlCenter::paintedShellForTest() const
@@ -11941,8 +13776,12 @@ void ControlCenter::resizeEvent(QResizeEvent *event)
 
 void ControlCenter::mousePressEvent(QMouseEvent *event)
 {
-    if (state->dismissOnOutsideClick() && !state->paintedShell().contains(event->position()))
-        state->changeView(View::Compact);
+    if (state->paintedShell().contains(event->position())) {
+        state->openedViaShortcut = false;
+    } else if (state->dismissOnOutsideClick()) {
+        if (!state->openedViaShortcut || !state->viewOpenedAt.isValid() || state->viewOpenedAt.elapsed() >= 450)
+            state->changeView(View::Compact);
+    }
     QWidget::mousePressEvent(event);
 }
 
@@ -11950,6 +13789,12 @@ void ControlCenter::enterEvent(QEnterEvent *event)
 {
     QWidget::enterEvent(event);
     state->updateIdlePill();
+    if (state->view != View::Compact && state->pointerInShell()) {
+        const bool wasShortcut = std::exchange(state->openedViaShortcut, false);
+        state->closeDelay.setInterval(430);
+        if (wasShortcut && state->dismissOnLeave())
+            state->closeDelay.start(430);
+    }
     if (state->view == View::Compact) {
         if (!state->panel) {
             QTimer::singleShot(0, this, [this] {
@@ -11969,8 +13814,12 @@ void ControlCenter::leaveEvent(QEvent *event)
     QWidget::leaveEvent(event);
     state->updateIdlePill();
     state->openDelay.stop();
-    if (state->hoverOpened)
-        state->closeDelay.start();
+    if (state->dismissOnLeave()) {
+        if (state->openedViaShortcut && state->viewOpenedAt.isValid() && state->viewOpenedAt.elapsed() < 5000)
+            state->closeDelay.start(qMax<int>(430, 5000 - int(state->viewOpenedAt.elapsed())));
+        else
+            state->closeDelay.start(430);
+    }
 }
 
 void ControlCenter::dragEnterEvent(QDragEnterEvent *event)
@@ -12015,7 +13864,7 @@ void ControlCenter::dragLeaveEvent(QDragLeaveEvent *event)
         state->dropOverlay->hide();
     state->updateIdlePill();
     animateTo(state->dropHighlight, 0, 150);
-    if (state->hoverOpened)
+    if (state->dismissOnLeave())
         state->closeDelay.start();
     event->accept();
 }
@@ -12051,6 +13900,20 @@ void ControlCenter::keyPressEvent(QKeyEvent *event)
         QWidget::keyPressEvent(event);
         return;
     }
+    if (state->view == View::Settings && state->settingsPage == SettingsPage::Plugins &&
+        (state->pluginSearchOpen || !state->pluginSearchQuery.isEmpty())) {
+        state->pluginSearchQuery.clear();
+        state->pluginSearchOpen = false;
+        state->refreshSettingsPage();
+        return;
+    }
+    if (state->view == View::Settings && state->settingsPage == SettingsPage::Widgets &&
+        (state->widgetSearchOpen || !state->widgetSearchQuery.isEmpty())) {
+        state->widgetSearchQuery.clear();
+        state->widgetSearchOpen = false;
+        state->refreshSettingsPage();
+        return;
+    }
     const bool fullSettings = state->view == View::Settings && state->onboarding != Onboarding::Preview;
     state->changeView(fullSettings && !state->shortcutSession ? View::Panel : View::Compact);
 }
@@ -12079,6 +13942,7 @@ void ControlCenter::showEvent(QShowEvent *event)
     state->pollActiveTransfers();
     state->transferProgressUpdates.start();
     state->updatePinnedWindows();
+    state->desktopWidgets.setHostVisible(true);
     state->weather.start();
     emit pinnedControlsChanged();
     if (state->view != View::Compact)
@@ -12104,6 +13968,7 @@ void ControlCenter::hideEvent(QHideEvent *event)
     state->openDelay.stop();
     state->syncAudioMeter();
     state->updatePinnedWindows();
+    state->desktopWidgets.setHostVisible(false);
     emit pinnedControlsChanged();
     emit panelClosed();
 }

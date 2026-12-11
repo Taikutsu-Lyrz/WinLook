@@ -55,7 +55,8 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
         const auto asset = row.value(QStringLiteral("asset")).toString();
         const auto checksum = row.value(QStringLiteral("sha256")).toString();
         const auto size = assets.value(asset);
-        const bool bundledComponent = (id == QStringLiteral("desktop-lyrics") || id == QStringLiteral("agent-status")) &&
+        const bool bundledComponent = (id == QStringLiteral("desktop-lyrics") || id == QStringLiteral("agent-status") ||
+            id == QStringLiteral("screen-tools") || id == QStringLiteral("peripheral-battery")) &&
             row.value(QStringLiteral("bundled")).toBool() && asset.isEmpty() && checksum.isEmpty();
         const auto provider = row.value(QStringLiteral("provider")).toString();
         const bool externalConverter = id == QStringLiteral("file-converter") &&
