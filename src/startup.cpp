@@ -2,12 +2,14 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QSettings>
 #include <QTimer>
 #include <QXmlStreamWriter>
 #include <iterator>
+#include <optional>
 #include <windows.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -275,21 +277,41 @@ bool saveStartupPreference(bool enabled)
 }
 }
 
+namespace {
+std::optional<bool> cachedStartsAtSignIn;
+QElapsedTimer startupCacheTimer;
+
+void invalidateStartupCache()
+{
+    cachedStartsAtSignIn.reset();
+    startupCacheTimer.invalidate();
+}
+} // namespace
+
 bool startsAtSignIn()
 {
     const QSettings preferences;
     const auto choice = preferences.value(startupPreference);
     if (choice.isValid() && !choice.toBool())
         return false;
+    if (cachedStartsAtSignIn.has_value() && startupCacheTimer.isValid() && startupCacheTimer.elapsed() < 60'000)
+        return *cachedStartsAtSignIn;
+    bool result = false;
     const auto state = StartupTask().state();
-    if (state == TaskState::Enabled || state == TaskState::Disabled)
-        return state == TaskState::Enabled;
-    QSettings legacy(legacyKey, QSettings::NativeFormat);
-    return shortcutStartsWinLook(startupShortcut()) || ownsLegacyEntry(legacy);
+    if (state == TaskState::Enabled || state == TaskState::Disabled) {
+        result = state == TaskState::Enabled;
+    } else {
+        QSettings legacy(legacyKey, QSettings::NativeFormat);
+        result = shortcutStartsWinLook(startupShortcut()) || ownsLegacyEntry(legacy);
+    }
+    cachedStartsAtSignIn = result;
+    startupCacheTimer.start();
+    return result;
 }
 
 bool setStartsAtSignIn(bool enabled)
 {
+    invalidateStartupCache();
     const StartupTask task;
     const auto state = task.state();
     const auto path = startupShortcut();
@@ -303,7 +325,12 @@ bool setStartsAtSignIn(bool enabled)
         const bool removedTask = task.remove(state);
         const bool removedLegacy = removeLegacyEntry(legacy);
         const bool removedShortcut = !ownsShortcut || QFile::remove(path);
-        return removedTask && removedLegacy && removedShortcut;
+        const bool ok = removedTask && removedLegacy && removedShortcut;
+        if (ok) {
+            cachedStartsAtSignIn = false;
+            startupCacheTimer.start();
+        }
+        return ok;
     }
 
     if (task.enable(state)) {
@@ -318,11 +345,17 @@ bool setStartsAtSignIn(bool enabled)
                 return false;
         }
     }
-    return saveStartupPreference(true);
+    const bool ok = saveStartupPreference(true);
+    if (ok) {
+        cachedStartsAtSignIn = true;
+        startupCacheTimer.start();
+    }
+    return ok;
 }
 
 void migrateStartupRegistration()
 {
+    invalidateStartupCache();
     const QSettings preferences;
     const auto choice = preferences.value(startupPreference);
     if (choice.isValid() && !choice.toBool())

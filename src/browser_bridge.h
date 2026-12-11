@@ -36,6 +36,7 @@ struct BrowserTrack {
     int repeatMode = -1;
     bool seek = false;
     bool previous = false;
+    bool canSetPlaying = false;
     bool playing = false;
     qint64 seen = 0;
 };

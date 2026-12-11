@@ -42,7 +42,10 @@ target_compile_definitions(winlook_yaml PUBLIC YAML_DECLARE_STATIC PRIVATE _CRT_
 option(WINLOOK_TEST_FIXTURE "Build the offscreen UI regression fixture" OFF)
 add_library(WinLookNetworkMeter MODULE src/network_meter_windows.cpp)
 add_library(WinLookVideoBookmarks MODULE src/video_bookmarks_store.cpp)
-foreach(module WinLookNetworkMeter WinLookVideoBookmarks)
+add_library(WinLookScreenTools MODULE src/screen_tools_windows.cpp)
+add_library(WinLookPeripheralBattery MODULE src/peripheral_battery_windows.cpp)
+add_library(WinLookDesktopWidgets MODULE src/desktop_widgets_windows.cpp)
+foreach(module WinLookNetworkMeter WinLookVideoBookmarks WinLookScreenTools WinLookPeripheralBattery WinLookDesktopWidgets)
     target_compile_options(${module} PRIVATE /utf-8 /W4)
     target_compile_definitions(${module} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(${module} PRIVATE Qt6::Core)
@@ -50,6 +53,9 @@ foreach(module WinLookNetworkMeter WinLookVideoBookmarks)
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/optional-plugins")
 endforeach()
 target_link_libraries(WinLookNetworkMeter PRIVATE iphlpapi)
+target_link_libraries(WinLookScreenTools PRIVATE Qt6::Gui windowsapp ole32)
+target_link_libraries(WinLookPeripheralBattery PRIVATE cfgmgr32 windowsapp ole32 setupapi hid)
+target_link_libraries(WinLookDesktopWidgets PRIVATE Qt6::Gui Qt6::Widgets dxgi iphlpapi ole32 oleaut32 wbemuuid advapi32)
 set(WINLOOK_PUBLISHED_PLUGIN_DIR "" CACHE PATH "Folder with verified, compatible release plugin DLLs")
 if(WINLOOK_PUBLISHED_PLUGIN_DIR)
     set(network_dll "${WINLOOK_PUBLISHED_PLUGIN_DIR}/WinLookNetworkMeter.dll")
@@ -61,9 +67,22 @@ else()
     set(plugin_digest_dependencies WinLookNetworkMeter WinLookVideoBookmarks)
 endif()
 set(plugin_digests "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/plugin_digests.h")
+set(WINLOOK_ADDON_PLUGIN_DIR "" CACHE PATH "Folder with verified Screen Tools, Peripheral Battery and Desktop Widgets DLLs")
+if(WINLOOK_ADDON_PLUGIN_DIR)
+    set(screen_tools_dll "${WINLOOK_ADDON_PLUGIN_DIR}/WinLookScreenTools.dll")
+    set(peripheral_dll "${WINLOOK_ADDON_PLUGIN_DIR}/WinLookPeripheralBattery.dll")
+    set(widgets_dll "${WINLOOK_ADDON_PLUGIN_DIR}/WinLookDesktopWidgets.dll")
+    list(APPEND plugin_digest_dependencies "${screen_tools_dll}" "${peripheral_dll}" "${widgets_dll}")
+else()
+    set(screen_tools_dll "$<TARGET_FILE:WinLookScreenTools>")
+    set(peripheral_dll "$<TARGET_FILE:WinLookPeripheralBattery>")
+    set(widgets_dll "$<TARGET_FILE:WinLookDesktopWidgets>")
+    list(APPEND plugin_digest_dependencies WinLookScreenTools WinLookPeripheralBattery WinLookDesktopWidgets)
+endif()
 add_custom_command(OUTPUT "${plugin_digests}"
     COMMAND "${CMAKE_COMMAND}"
         "-DNETWORK_DLL=${network_dll}" "-DBOOKMARKS_DLL=${bookmarks_dll}"
+        "-DSCREEN_TOOLS_DLL=${screen_tools_dll}" "-DPERIPHERAL_DLL=${peripheral_dll}" "-DWIDGETS_DLL=${widgets_dll}"
         "-DOUTPUT=${plugin_digests}" -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/plugin-digests.cmake"
     DEPENDS ${plugin_digest_dependencies} packaging/plugin-digests.cmake
     VERBATIM)
@@ -83,6 +102,12 @@ qt_add_executable(WinLook WIN32
     src/video_bookmarks.h
     src/network_meter.cpp
     src/network_meter.h
+    src/desktop_widgets.cpp
+    src/desktop_widgets.h
+    src/peripheral_battery.cpp
+    src/peripheral_battery.h
+    src/screen_tools.cpp
+    src/screen_tools.h
     src/local_plugin.cpp
     src/local_plugin.h
     "${plugin_digests}"

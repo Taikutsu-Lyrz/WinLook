@@ -44,7 +44,12 @@ int main(int argc, char *argv[])
         QCoreApplication maintenance(argc, argv);
         configureApplicationIdentity();
         const auto file = maintenance.arguments().value(2);
-        return (LocalPlugin::networkMeter().install(file) || LocalPlugin::videoBookmarks().install(file)) ? 0 : 1;
+        for (auto *plugin : {&LocalPlugin::networkMeter(), &LocalPlugin::videoBookmarks(), &LocalPlugin::screenTools(),
+                             &LocalPlugin::peripheralBattery(), &LocalPlugin::desktopWidgets()}) {
+            if (plugin->install(file))
+                return 0;
+        }
+        return 1;
     }
     const auto argument = argc == 2 ? std::string_view(argv[1]) : std::string_view();
     if (argument == "--repair-startup" || argument == "--remove-startup") {

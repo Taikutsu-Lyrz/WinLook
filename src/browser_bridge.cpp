@@ -258,6 +258,7 @@ QJsonObject BrowserBridge::snapshot(const QJsonObject &body)
     track.artist = body.value(QStringLiteral("artist")).toString().simplified().left(200);
     track.album = body.value(QStringLiteral("album")).toString().simplified().left(200);
     track.playing = body.value(QStringLiteral("playing")).toBool();
+    track.canSetPlaying = body.value(QStringLiteral("canSetPlaying")).toBool();
     const auto videoDuration = body.value(QStringLiteral("durationMs")).toInteger();
     if (videoDuration > 0 && videoDuration <= 24 * 60 * 60 * 1000) {
         track.duration = videoDuration;
@@ -327,7 +328,8 @@ QJsonObject BrowserBridge::snapshot(const QJsonObject &body)
     const bool changed = prior == tracks.cend() || prior->id != track.id || prior->title != track.title
         || prior->provider != track.provider || prior->songTitle != track.songTitle || prior->artist != track.artist
         || prior->album != track.album || prior->queue != track.queue || prior->favorite != track.favorite
-        || prior->playing != track.playing || prior->shuffle != track.shuffle || prior->repeatMode != track.repeatMode
+        || prior->playing != track.playing || prior->canSetPlaying != track.canSetPlaying
+        || prior->shuffle != track.shuffle || prior->repeatMode != track.repeatMode
         || prior->seek != track.seek || prior->previous != track.previous || prior->waveform != track.waveform
         || prior->waveformDuration != track.waveformDuration || prior->duration != track.duration
         || prior->position != track.position;
@@ -412,6 +414,11 @@ void BrowserBridge::play(const BrowserTrack &track, const QString &id)
 
 void BrowserBridge::control(const BrowserTrack &track, MediaCommand command)
 {
+    if (command == MediaCommand::Toggle && track.canSetPlaying) {
+        enqueue(track, {{QStringLiteral("action"), QStringLiteral("set-playing")},
+                        {QStringLiteral("playing"), !track.playing}});
+        return;
+    }
     QString action;
     if (command == MediaCommand::Previous)
         action = QStringLiteral("previous");

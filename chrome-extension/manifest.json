@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WinLook Companion",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Connect playback and bookmarks to WinLook.",
   "permissions": ["storage", "activeTab", "scripting", "alarms"],
   "host_permissions": ["http://127.0.0.1:47381/*", "https://www.youtube.com/*", "https://music.youtube.com/*"],

@@ -26,7 +26,12 @@ QByteArray sha256(const QByteArray &bytes)
 }
 }
 
-LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest) : name(name), digest(digest) {}
+LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest, bool resident)
+    : name(name), digest(digest), resident(resident)
+{
+    if (resident)
+        QFile::remove(path() + QStringLiteral(".retired"));
+}
 
 LocalPlugin &LocalPlugin::networkMeter()
 {
@@ -37,6 +42,24 @@ LocalPlugin &LocalPlugin::networkMeter()
 LocalPlugin &LocalPlugin::videoBookmarks()
 {
     static LocalPlugin plugin(QStringLiteral("WinLookVideoBookmarks.dll"), WINLOOK_BOOKMARKS_DIGEST);
+    return plugin;
+}
+
+LocalPlugin &LocalPlugin::screenTools()
+{
+    static LocalPlugin plugin(QStringLiteral("WinLookScreenTools.dll"), WINLOOK_SCREEN_TOOLS_DIGEST, true);
+    return plugin;
+}
+
+LocalPlugin &LocalPlugin::peripheralBattery()
+{
+    static LocalPlugin plugin(QStringLiteral("WinLookPeripheralBattery.dll"), WINLOOK_PERIPHERAL_DIGEST, true);
+    return plugin;
+}
+
+LocalPlugin &LocalPlugin::desktopWidgets()
+{
+    static LocalPlugin plugin(QStringLiteral("WinLookDesktopWidgets.dll"), WINLOOK_WIDGETS_DIGEST, true);
     return plugin;
 }
 
@@ -53,11 +76,13 @@ QString LocalPlugin::path() const
 
 bool LocalPlugin::installed() const
 {
-    return module || sha256(readPackage(path())) == digest;
+    const QMutexLocker lock(&mutex);
+    return module ? !resident || QFile::exists(path()) : sha256(readPackage(path())) == digest;
 }
 
 bool LocalPlugin::install(const QString &source)
 {
+    const QMutexLocker lock(&mutex);
     const auto bytes = readPackage(source);
     if (sha256(bytes) != digest)
         return false;
@@ -72,6 +97,12 @@ bool LocalPlugin::install(const QString &source)
 
 bool LocalPlugin::remove()
 {
+    const QMutexLocker lock(&mutex);
+    // Worker calls and C++ objects can still be using a verified add-on's code.
+    // Retire its file and let Windows unmap the library at process exit.
+    if (resident && module)
+        return !QFile::exists(path()) || QFile::remove(path()) ||
+            QFile::rename(path(), path() + QStringLiteral(".retired"));
     if (module && !FreeLibrary(static_cast<HMODULE>(module)))
         return false;
     module = nullptr;
@@ -80,6 +111,9 @@ bool LocalPlugin::remove()
 
 QFunctionPointer LocalPlugin::resolve(const char *symbol)
 {
+    const QMutexLocker lock(&mutex);
+    if (resident && module && !QFile::exists(path()))
+        return nullptr;
     if (!module) {
         const auto absolute = QDir::toNativeSeparators(QFileInfo(path()).absoluteFilePath());
         // Hold the verified file open without write or delete sharing until the loader maps it.

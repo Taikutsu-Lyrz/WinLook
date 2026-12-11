@@ -168,6 +168,19 @@ int main(int argc, char **argv)
         check(bookmarks.install(modules.filePath(bookmarks.fileName())) && store.entries().size() == 1,
               "restoring the bookmark plugin preserves saved bookmarks");
         check(bookmarks.remove(), "release the restored bookmark module");
+        const auto verifyAddon = [&](LocalPlugin &plugin, const char *symbol) {
+            check(!plugin.installed() && !plugin.resolve(symbol), "an add-on is absent from a clean install");
+            check(!plugin.install(modules.filePath(network.fileName())), "reject another module's DLL");
+            check(plugin.install(modules.filePath(plugin.fileName())) && plugin.resolve(symbol),
+                  "install and load the separate verified add-on");
+            check(plugin.remove() && !plugin.installed() && !plugin.resolve(symbol),
+                  "removing a loaded add-on makes its entry point unavailable");
+            check(plugin.install(modules.filePath(plugin.fileName())) && plugin.resolve(symbol),
+                  "reinstall a retired add-on in the same WinLook session");
+        };
+        verifyAddon(LocalPlugin::screenTools(), "winlookRecognizeImage");
+        verifyAddon(LocalPlugin::peripheralBattery(), "winlookReadPeripheralBatteries");
+        verifyAddon(LocalPlugin::desktopWidgets(), "winlookOpenSystemMonitor");
         std::puts("Optional plugin install, verification, loading, removal, and bookmark restore passed.");
         return 0;
     }
@@ -584,6 +597,30 @@ int main(int argc, char **argv)
         bridge.favorite(bridge.tracks.value(QStringLiteral("1")), true);
         check(post(QStringLiteral("player"), player).value(QStringLiteral("action")).toString() == QStringLiteral("favorite"),
               "keep the existing playback command route working");
+        Playback browserPlayback;
+        browserPlayback.identity = QStringLiteral("chrome");
+        browserPlayback.sourceId = QStringLiteral("Chrome");
+        browserPlayback.title = QStringLiteral("Test video");
+        panel.setPlayback(browserPlayback);
+        const auto transport = [&](const QString &name) -> QAbstractButton * {
+            for (auto *button : panel.findChildren<QAbstractButton *>())
+                if (button->isVisible() && button->accessibleName() == name)
+                    return button;
+            return nullptr;
+        };
+        auto capable = player;
+        capable.insert(QStringLiteral("canSetPlaying"), true);
+        for (const bool playing : {true, false}) {
+            capable.insert(QStringLiteral("playing"), playing);
+            post(QStringLiteral("player"), capable);
+            auto *control = transport(playing ? QStringLiteral("Pause") : QStringLiteral("Play"));
+            check(control && control->isEnabled(), "use the paired YouTube player's state and capability");
+            control->click();
+            const auto response = post(QStringLiteral("player"), capable);
+            check(response.value(QStringLiteral("action")) == QStringLiteral("set-playing") &&
+                  response.value(QStringLiteral("playing")) == !playing,
+                  "send a targeted play or pause to the paired YouTube tab");
+        }
         const auto probe = post(QStringLiteral("bookmarks"), {{QStringLiteral("type"), QStringLiteral("probe")}});
         check(probe.value(QStringLiteral("connected")).toBool() && probe.value(QStringLiteral("enabled")).toBool(),
               "verify pairing and bookmark availability");
@@ -2368,6 +2405,36 @@ int main(int argc, char **argv)
         wait(450);
         click(QStringLiteral("All settings"));
         wait(450);
+        if (catalogInstall) {
+            auto *weather = action(QStringLiteral("Weather"));
+            auto *hourly = action(QStringLiteral("Hourly weather"));
+            auto *music = action(QStringLiteral("Music"));
+            check(weather && hourly && music, "find both Weather controls and the next row");
+            auto *group = weather->parentWidget();
+            const int musicY = music->y();
+            const int hourlyY = hourly->mapTo(&panel, QPoint()).y();
+            const auto origin = weather->mapToGlobal(weather->rect().center());
+            const auto drag = [&](int dy, bool release = false) {
+                const auto point = origin + QPoint(0, dy);
+                QMouseEvent event(release ? QEvent::MouseButtonRelease : QEvent::MouseMove,
+                                  weather->mapFromGlobal(point), point, release ? Qt::LeftButton : Qt::NoButton,
+                                  release ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(weather, &event);
+            };
+            sendPillMouse(weather, QEvent::MouseButtonPress);
+            drag(22);
+            wait(260);
+            check(group->y() == 22 && hourly->mapTo(&panel, QPoint()).y() == hourlyY + 22 && music->y() == musicY,
+                  "drag the entire Weather card without crossing halfway");
+            drag(32);
+            wait(260);
+            check(music->y() == 0 && group->y() == 32 && !settings.contains(QStringLiteral("Island/SectionOrder")),
+                  "move the neighbor before release, without committing the preview");
+            drag(32, true);
+            wait(260);
+            check(group->y() == music->height() + 7 && settings.value(QStringLiteral("Island/SectionOrder"))
+                      .toStringList().value(1) == QStringLiteral("5"), "snap and save the grouped Weather card");
+        }
         auto *openPlugins = action(QStringLiteral("Open plugins"));
         check(openPlugins, "find Plugins in Settings");
         openPlugins->click();
@@ -2398,6 +2465,27 @@ int main(int argc, char **argv)
         check(installed && available && installed->geometry().right() < available->geometry().left(),
               "installed and available plugins occupy separate columns");
         if (catalogInstall) {
+            click(QStringLiteral("Search plugins"));
+            auto *search = panel.findChild<QLineEdit *>(QStringLiteral("PluginSearchField"));
+            check(search && search->isVisible(), "show the plugin search field");
+            const auto fullShell = panel.paintedShellForTest();
+            search->setText(QStringLiteral("Network Meter"));
+            wait(60);
+            const auto intermediate = panel.paintedShellForTest();
+            wait(300);
+            const auto filteredShell = panel.paintedShellForTest();
+            check(filteredShell.topLeft() == fullShell.topLeft() && filteredShell.width() == fullShell.width() &&
+                  filteredShell.height() < fullShell.height(), "shrink the plugin page around filtered results");
+            if (windowsAnimationsEnabled())
+                check(intermediate.height() > filteredShell.height() && intermediate.height() < fullShell.height(),
+                      "animate intermediate heights during filtering");
+            const auto *results = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
+            check(results && results->mapTo(&panel, QPoint()).y() - search->mapTo(&panel, QPoint()).y()
+                      <= search->height() + 24,
+                  "keep filtered results just beneath the search field");
+            search->clear();
+            wait(350);
+            check(panel.paintedShellForTest() == fullShell, "expand the plugin page when the filter clears");
             const auto verifyInstall = [&](LocalPlugin &plugin, const QString &name) {
                 const auto install = QStringLiteral("Install %1").arg(name);
                 auto *button = action(install);
@@ -2416,7 +2504,22 @@ int main(int argc, char **argv)
             };
             verifyInstall(LocalPlugin::videoBookmarks(), QStringLiteral("Video Bookmarks"));
             verifyInstall(LocalPlugin::networkMeter(), QStringLiteral("Network Meter"));
-            std::puts("Video Bookmarks and Network Meter installed directly from GitHub in the Plugins page.");
+            verifyInstall(LocalPlugin::screenTools(), QStringLiteral("Screen Tools"));
+            verifyInstall(LocalPlugin::peripheralBattery(), QStringLiteral("Peripheral Battery"));
+            verifyInstall(LocalPlugin::desktopWidgets(), QStringLiteral("Desktop Widgets"));
+            click(QStringLiteral("Done"));
+            click(QStringLiteral("Open widgets"));
+            click(QStringLiteral("Add Clock"));
+            const auto clockVisible = [] {
+                for (auto *widget : QApplication::topLevelWidgets())
+                    if (widget->isVisible() && widget->objectName() == QStringLiteral("DesktopClockWidget"))
+                        return true;
+                return false;
+            };
+            check(clockVisible(), "add a clock through the installed Desktop Widgets plugin");
+            click(QStringLiteral("Remove Clock"));
+            check(!clockVisible(), "remove the clock from the desktop");
+            std::puts("All five optional modules installed directly from GitHub in the Plugins page.");
             return 0;
         }
         check(installed->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))) &&
@@ -3315,6 +3418,14 @@ int main(int argc, char **argv)
         check(expected != draw(separate, 1750), "independent suffix stays dim until its cue");
         check(expected == draw(partial, 3150), "joined suffix stays lit after the word animation");
         check(expected == draw(separate, 3150), "separately timed suffix stays lit after settling");
+        const auto sparse = DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><p begin='1s' end='4s'>and the <span begin='2s' end='2.5s'>music</span> "
+            "<span begin='2.5s' end='2.8s'>is</span> right</p></body></tt>"));
+        const auto complete = DesktopLyrics::parseTtml(QByteArrayLiteral(
+            "<tt><body><p begin='1s' end='4s'><span begin='1s' end='2s'>and the</span> "
+            "<span begin='2s' end='2.5s'>music</span> <span begin='2.5s' end='2.8s'>is</span> "
+            "<span begin='2.8s' end='4s'>right</span></p></body></tt>"));
+        check(draw(sparse, 4600) == draw(complete, 4600), "untimed prefix and suffix stay fully lit after their cues");
         std::puts("Outside dismissal, snap/size persistence, and hyphenated word lighting passed");
         return 0;
     }

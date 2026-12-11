@@ -55,25 +55,23 @@ if ((Get-FileHash -LiteralPath $package).Hash -ne 'b45a07b6b7711f26bac625f0fc4f4
 Expand-Archive -LiteralPath $package -DestinationPath build/deps
 $helper = Join-Path $PWD 'build/deps/LanDrop'
 
-$optionalModules = @('WinLookVideoBookmarks.dll', 'WinLookNetworkMeter.dll')
-$pluginOptions = @()
-$publishedPlugins = ''
-if ($version -in @('0.2.11', '0.2.12')) {
-    # The modules are unchanged from 0.2.10. Preserve their exact bytes for existing installs and catalog downloads.
-    $publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
-    New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
-    $pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook/releases/download/v0.2.10'
-    $digests = @{
-        'WinLookVideoBookmarks.dll' = '962a1593c7fce72044e4f04221286f00639e5d2edb397b0570cded5a94c9e6b8'
-        'WinLookNetworkMeter.dll' = '3314194c874831bb5c2fcac30272feaf162c79c386a25a84b6a02befff618b15'
-    }
-    foreach ($module in $optionalModules) {
-        $file = Join-Path $publishedPlugins $module
-        Invoke-WebRequest "$pluginBase/$module" -OutFile $file
-        if ((Get-FileHash -LiteralPath $file).Hash -ne $digests[$module]) { throw "$module checksum mismatch" }
-    }
-    $pluginOptions += "-DWINLOOK_PUBLISHED_PLUGIN_DIR=$publishedPlugins"
+$publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
+New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
+$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.8'
+$digests = [ordered]@{
+    'WinLookVideoBookmarks.dll' = '962a1593c7fce72044e4f04221286f00639e5d2edb397b0570cded5a94c9e6b8'
+    'WinLookNetworkMeter.dll' = '3314194c874831bb5c2fcac30272feaf162c79c386a25a84b6a02befff618b15'
+    'WinLookScreenTools.dll' = '979ad300c182d9087ced0e8ad23777671f8346fbffad65770f1144a1b4d61d7b'
+    'WinLookPeripheralBattery.dll' = 'adbe4d0c1f78abc25283b8da7e6274b2f2ad310978da7a176afead9777d85fd2'
+    'WinLookDesktopWidgets.dll' = 'b98f77a2fa643cd51bb1ea3b05b389e2d71855ad1adc44bd368daa2ae6786ced'
 }
+$optionalModules = @($digests.Keys)
+foreach ($module in $optionalModules) {
+    $file = Join-Path $publishedPlugins $module
+    Invoke-WebRequest "$pluginBase/$module" -OutFile $file
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $digests[$module]) { throw "$module checksum mismatch" }
+}
+$pluginOptions = @("-DWINLOOK_PUBLISHED_PLUGIN_DIR=$publishedPlugins", "-DWINLOOK_ADDON_PLUGIN_DIR=$publishedPlugins")
 
 cmake -S . -B build/app @cmakeOptions @pluginOptions "-DLANDROP_EXECUTABLE=$helper/landrop-desktop.exe" "-DQUICK_SHARE_RUNTIME=$helper/quick-share"
 cmake --build build/app --config Release --parallel 2
@@ -83,9 +81,8 @@ $runtime = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter 'Microso
 if (!$runtime) { throw 'Visual C++ app-local runtime was not found' }
 Copy-Item "$($runtime.FullName)/*.dll" -Destination dist
 Copy-Item build/app/Release/WinLookConverter.exe -Destination release
-$moduleDirectory = if ($publishedPlugins) { $publishedPlugins } else { 'build/app/optional-plugins/Release' }
 foreach ($module in $optionalModules) {
-    Copy-Item -LiteralPath (Join-Path $moduleDirectory $module) -Destination release
+    Copy-Item -LiteralPath (Join-Path $publishedPlugins $module) -Destination release
 }
 Compress-Archive -Path 'dist/chrome-extension/*' -DestinationPath 'release/WinLook-Chrome-Companion.zip'
 

@@ -1381,6 +1381,8 @@ void MediaWorker::refresh()
                         || (!apple && timeline && timeline.MaxSeekTime() > timeline.MinSeekTime());
                 }
                 if (apple) {
+                    playback.toggle |= bool(buttons->playPause) && IsWindowVisible(buttons->window)
+                        && !IsIconic(buttons->window);
                     playback.shuffle |= bool(buttons->shuffle.element);
                     playback.repeat |= bool(buttons->repeat.element);
                     if (buttons->shuffle.mode >= 0 && !playback.shuffleStateKnown) {
@@ -1513,13 +1515,23 @@ void MediaWorker::control(const QString &identity, MediaCommand command, qint64 
                         skip(false);
                     }
                 } else if (command == MediaCommand::Toggle) {
+                    using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
                     const auto info = session.GetPlaybackInfo();
-                    if (info && info.Controls() && info.Controls().IsPlayPauseToggleEnabled())
-                        waitFor(session.TryTogglePlayPauseAsync());
-                    else if (info && info.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                        waitFor(session.TryPauseAsync());
-                    else
-                        waitFor(session.TryPlayAsync());
+                    bool playing = info ? info.PlaybackStatus() == Status::Playing
+                        : state->lastPlayback.identity == identity && state->lastPlayback.playing;
+                    bool handled = false;
+                    if (apple) {
+                        const auto &transport = state->playerControls(true, true);
+                        if (transport.playPause) {
+                            if (const auto visibleState = applePlaybackState(controlText(transport.playPause.get()))) {
+                                playing = *visibleState;
+                                handled = TransportButton{transport.playPause}.press();
+                            }
+                        }
+                    }
+                    // Some sessions advertise toggle support but reject the toggle request.
+                    if (!handled && !dispatch([&] { return playing ? session.TryPauseAsync() : session.TryPlayAsync(); }))
+                        dispatch([&] { return session.TryTogglePlayPauseAsync(); });
                 } else if (command == MediaCommand::Next) {
                     state->recentRestart.invalidate();
                     skip(true);
@@ -1583,7 +1595,8 @@ void MediaWorker::control(const QString &identity, MediaCommand command, qint64 
     if (command == MediaCommand::Seek && !verifySeek)
         emit seekFinished(identity, position, seekAccepted);
     refresh();
-    if (watchTimer && (command == MediaCommand::Previous || command == MediaCommand::Next || command == MediaCommand::Seek)
+    if (watchTimer && (command == MediaCommand::Toggle || command == MediaCommand::Previous ||
+        command == MediaCommand::Next || command == MediaCommand::Seek)
         && watchTimer->remainingTime() > 90)
         watchTimer->start(90);
 }

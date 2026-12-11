@@ -63,7 +63,10 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
             asset.isEmpty() && checksum.isEmpty() && !row.value(QStringLiteral("bundled")).toBool();
         const bool optionalModule =
             (id == QStringLiteral("video-bookmarks") && asset == QStringLiteral("WinLookVideoBookmarks.dll")) ||
-            (id == QStringLiteral("network-meter") && asset == QStringLiteral("WinLookNetworkMeter.dll"));
+            (id == QStringLiteral("network-meter") && asset == QStringLiteral("WinLookNetworkMeter.dll")) ||
+            (id == QStringLiteral("screen-tools") && asset == QStringLiteral("WinLookScreenTools.dll")) ||
+            (id == QStringLiteral("peripheral-battery") && asset == QStringLiteral("WinLookPeripheralBattery.dll")) ||
+            (id == QStringLiteral("desktop-widgets") && asset == QStringLiteral("WinLookDesktopWidgets.dll"));
         const bool validDownload = (assetPattern.match(asset).hasMatch() || optionalModule) && hashPattern.match(checksum).hasMatch() &&
             size > 0 && size <= maxPackage;
         if (!idPattern.match(id).hasMatch() || seen.contains(id) || name.isEmpty() || name.size() > 64 ||

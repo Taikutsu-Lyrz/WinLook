@@ -1314,6 +1314,32 @@ QVector<DesktopLyrics::Line> DesktopLyrics::prepareTimeline(QVector<Line> lines)
         // A timed paragraph can start before its first word. Keep an untimed, sung prefix if present.
         if (std::none_of(prefix.begin(), prefix.end(), [](QChar character) { return character.isLetterOrNumber(); }))
             line.time = qMax(line.time, first->begin);
+
+        // A source can time only selected words in a paragraph. Fill the missing
+        // text between its known cues so it can light up and stay lit as well.
+        std::stable_sort(line.words.begin(), line.words.end(), [](const Word &a, const Word &b) {
+            return a.start < b.start;
+        });
+        QVector<Word> inferred;
+        const auto addUntimed = [&](int start, int end, qint64 begin, qint64 finish) {
+            const auto text = QStringView(line.text).mid(start, end - start);
+            if (std::any_of(text.begin(), text.end(), isWordCharacter))
+                inferred.append({start, end - start, begin, qMax(begin, finish)});
+        };
+        int covered = 0;
+        qint64 lastEnd = line.time;
+        for (const auto &word : std::as_const(line.words)) {
+            if (word.start > covered)
+                addUntimed(covered, word.start, qMin(lastEnd, word.begin), word.begin);
+            covered = qMax(covered, word.start + word.length);
+            lastEnd = qMax(lastEnd, word.end);
+        }
+        if (covered < line.text.size())
+            addUntimed(covered, int(line.text.size()), lastEnd, line.end > lastEnd ? line.end : lastEnd);
+        line.words.append(inferred);
+        std::stable_sort(line.words.begin(), line.words.end(), [](const Word &a, const Word &b) {
+            return a.start < b.start;
+        });
     }
     if (!hasVocals)
         return {};
@@ -2295,11 +2321,13 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         QVector<Emphasis> emphasis;
         if (timed) {
             for (const auto &word : line.words) {
-                if (position <= word.begin || word.end <= word.begin)
+                if (position < word.begin)
                     continue;
-                const qreal fill = qBound<qreal>(0, qreal(position - word.begin) / (word.end - word.begin), 1);
-                const auto elapsed = position - word.begin;
                 const auto duration = word.end - word.begin;
+                const qreal fill = duration > 0 ? qBound<qreal>(0, qreal(position - word.begin) / duration, 1) : 1;
+                if (fill == 0)
+                    continue;
+                const auto elapsed = position - word.begin;
                 const bool lighting = wordLighting && animationsEnabled;
                 const qreal strength = lighting ? easeLighting(elapsed / 125.0)
                     * (1 - easeLighting((elapsed - duration) / 380.0)) : 0;

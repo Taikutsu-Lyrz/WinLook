@@ -10,6 +10,8 @@ Publish plugin ZIPs and `plugins.json` together on the latest release of [WinLoo
 
 List File Converter with the ID `file-converter` and `provider: "imagemagick"`. WinLook verifies the SHA-256 of the pinned Windows portable archive from [ImageMagick’s official releases](https://github.com/ImageMagick/ImageMagick/releases) before installing the command-line engine.
 
+Publish Screen Tools, Peripheral Battery, and Desktop Widgets as separate DLLs with their corresponding source archive. Keep the catalog and the pinned DLL checksums in `packaging/build-release.ps1` in sync. A freshly compiled DLL will generally have a different checksum even when its source is unchanged.
+
 1. Verify the matching LanDrop source and include its archive on the release when it accompanies the Windows helper. Record the source link in [THIRD_PARTY.md](THIRD_PARTY.md).
 2. Build the installer from a clean checkout using [the build instructions](README.md#build-from-source). Verify setup and a file transfer on Windows.
 3. Tag the WinLook source revision and create a GitHub Release for that tag. For a tag such as `v0.2.1`, build WinLook and Inno Setup with version `0.2.1` and attach `WinLook_0.2.1_x64-setup.exe` and its `.sha256` file. The updater uses GitHub’s asset digest and the filename must match the tag version. Include the [third-party notices](THIRD_PARTY.md) and links to the matching dependency sources in the release notes.

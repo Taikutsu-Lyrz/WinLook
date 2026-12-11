@@ -202,7 +202,7 @@
     const controls = transport(video);
     const metadata = navigator.mediaSession?.metadata;
     return {
-      snapshot: { id, title, playing: !video.paused && !video.ended, favorite: like?.favorite ?? null,
+      snapshot: { id, title, playing: !video.paused && !video.ended, canSetPlaying: true, favorite: like?.favorite ?? null,
         songTitle: metadata?.title?.trim() || "", artist: metadata?.artist?.trim()?.replace(/\s+-\s+Topic$/i, "") || "",
         album: metadata?.album?.trim() || "",
         durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0,
@@ -241,6 +241,16 @@
         } else if (current.like.favorite !== command.enabled) {
           confirmation = { track: command.track, enabled: command.enabled, expires: Date.now() + 2400 };
           current.like.button.click();
+        }
+      } else if (command.action === "set-playing" && typeof command.playing === "boolean") {
+        const { video } = current.controls;
+        if (!command.playing) {
+          video.pause();
+        } else if (video.paused || video.ended) {
+          // Keep sampling the player even if buffering delays the play promise.
+          video.play().catch(() => {
+            if (video.isConnected && command.track === idFrom(location.href)) failed = true;
+          });
         }
       } else if (command.action === "play") {
         const item = current.queue.find(entry => entry.id === command.id);

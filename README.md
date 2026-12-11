@@ -50,7 +50,7 @@ To silence the bottom-right banners, choose **Set up Do not disturb** and turn i
 
 ## Plugins
 
-Open **All settings → Plugins** to view installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
+In **All settings**, select **Plugins** under **More settings** to view installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
 
 | Plugin | What it does |
 | --- | --- |
@@ -61,10 +61,15 @@ Open **All settings → Plugins** to view installed and available add-ons. WinLo
 | **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
 | **Video Bookmarks** | Save your spot in videos, articles, and PDFs from the pill. |
 | **Network Meter** | Show live download and upload rates for one Windows network adapter. |
+| **Screen Tools** | Copy a pixel color with Eyedropper or select a region for offline Windows OCR. |
+| **Peripheral Battery** | See charge levels and low-battery alerts for wireless peripherals that expose battery data. |
+| **Desktop Widgets** | Add a desktop clock and system monitor. Install Peripheral Battery to use its widget as well. |
+
+Install these add-ons in **All settings → Plugins**. Screen Tools adds Eyedropper and OCR to Quick Actions, and Desktop Widgets adds **Widgets** under **More settings**. Windows OCR uses installed recognition languages and processes captures locally.
 
 ## Video Bookmarks
 
-1. In **All settings → Plugins**, select **Install** on Video Bookmarks. For an offline install, download `WinLookVideoBookmarks.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases) and select **Install from file**. Load or reload Chrome Companion 1.6.1 and pair it with WinLook.
+1. In **All settings → Plugins**, select **Install** on Video Bookmarks. For an offline install, download `WinLookVideoBookmarks.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases) and select **Install from file**. Load or reload Chrome Companion 1.6.2 and pair it with WinLook.
 2. Select **Bookmark** in the pill’s **Quick Actions**. It captures a video’s current time or an article’s scroll position. When multiple background videos qualify, choose one to capture its current time. Drag or hide the tile under **All settings → Quick actions**.
 3. Open **Plugins → Video Bookmarks → View bookmarks** to reopen an item, copy its link, or edit its title, position, and note. **Undo deletion** restores the last deleted bookmark while WinLook is running.
 
@@ -149,6 +154,10 @@ For a complete installer with file transfers:
 2. Configure WinLook with `-DLANDROP_EXECUTABLE=<path to landrop-desktop.exe>` and `-DQUICK_SHARE_RUNTIME=<path to the x64 embedded Python runtime and Quick Share packages>`. See the [LanDrop build notes](https://github.com/Taikutsu-Lyrz/LanDrop#experimental-quick-share-on-windows) for the Python dependencies.
 3. Install into a fresh staging directory and copy the Visual C++ x64 app-local runtime DLLs into the staging root and its `LanDrop` folder. The staged helper goes at `LanDrop/landrop-desktop.exe`, with the embedded Python runtime under `LanDrop/quick-share`.
 4. Compile `packaging/WinLook.iss` with Inno Setup. Pass `/DPackageDir=<stage>` and `/DWebView2Installer=<Microsoft Evergreen Bootstrapper>`. [Get the bootstrapper from Microsoft](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+
+## Contributions
+
+- **[Faridoon Yoldash (FYoldash)](https://github.com/FYoldash)** contributed Screen Tools, Peripheral Battery, Desktop Widgets, plugin search, shortcut and panel-closing improvements, USB receiver battery support, and resource optimizations. See [pull request #1](https://github.com/Taikutsu-Lyrz/WinLook/pull/1) for the original contributions.
 
 ## License and credits
 
