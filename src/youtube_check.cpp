@@ -1,3 +1,4 @@
+#include "youtube_downloader.h"
 #include "browser_bridge.h"
 #include "agent_status.h"
 #include "control_center.h"
@@ -131,6 +132,109 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     installDisplayLinkedAnimations();
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().value(1) == QStringLiteral("--youtube-downloader")) {
+        // 1. URL normalization, validation, and YouTube ID resolution.
+        check(YouTubeDownloader::normalizeUrl(QStringLiteral("youtu.be/dQw4w9WgXcQ")) ==
+              QStringLiteral("https://youtu.be/dQw4w9WgXcQ"), "normalize bare youtu.be link");
+        check(YouTubeDownloader::isYouTubeUrl(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ")) &&
+              YouTubeDownloader::isYouTubeUrl(QStringLiteral("https://music.youtube.com/watch?v=dQw4w9WgXcQ")) &&
+              YouTubeDownloader::isValidMediaUrl(QStringLiteral("https://example.com/clip.mp4")),
+              "accept valid YouTube and media URLs");
+        check(!YouTubeDownloader::isValidMediaUrl(QStringLiteral("--exec=calc.exe")) &&
+              !YouTubeDownloader::isValidMediaUrl(QStringLiteral("file:///C:/Windows/win.ini")) &&
+              !YouTubeDownloader::isValidMediaUrl(QStringLiteral("https://youtu.be/abc def")),
+              "reject option injection, local file URLs, and whitespace URLs");
+        check(YouTubeDownloader::urlForYouTubeVideoId(QStringLiteral("dQw4w9WgXcQ")) ==
+              QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ") &&
+              YouTubeDownloader::urlForYouTubeVideoId(QStringLiteral("../bad")).isEmpty(),
+              "build canonical YouTube watch URLs only for valid 11-character IDs");
+
+        // 2. Official GitHub checksum parser.
+        const QByteArray sampleSums =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp.exe\n"
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *ffmpeg-master-latest-win64-gpl.zip\n";
+        check(YouTubeDownloader::parseChecksumFile(sampleSums, QStringLiteral("yt-dlp.exe")) ==
+              QByteArray("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+              "parse SHA2-256SUMS entry for yt-dlp.exe");
+        check(YouTubeDownloader::parseChecksumFile(sampleSums, QStringLiteral("ffmpeg-master-latest-win64-gpl.zip")) ==
+              QByteArray("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
+              "parse checksums.sha256 entry with asterisk prefix");
+
+        // 3. CLI arguments for MP4 video and MP3 audio extraction.
+        {
+            MediaDownloadRequest mp4Req;
+            mp4Req.url = QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+            mp4Req.format = MediaDownloadFormat::VideoMp4;
+            mp4Req.videoQuality = QStringLiteral("1080p");
+            mp4Req.outputFolder = QStringLiteral("C:/Temp/Media");
+            mp4Req.embedMetadata = true;
+            mp4Req.allowPlaylist = false;
+            const auto args = YouTubeDownloader::buildArguments(mp4Req, QStringLiteral("C:/Tools/ffmpeg.exe"),
+                                                                QStringLiteral("node:C:/Tools/node.exe"));
+            check(args.contains(QStringLiteral("--no-exec")) &&
+                  args.contains(QStringLiteral("--no-playlist")) &&
+                  args.contains(QStringLiteral("--js-runtimes")) &&
+                  args.contains(QStringLiteral("node:C:/Tools/node.exe")) &&
+                  args.contains(QStringLiteral("--merge-output-format")) &&
+                  args.contains(QStringLiteral("mp4")) &&
+                  args.contains(QStringLiteral("--ffmpeg-location")) &&
+                  args.size() >= 2 && args.at(args.size() - 2) == QStringLiteral("--") &&
+                  args.last() == mp4Req.url,
+                  "build safe MP4 1080p yt-dlp arguments with JS runtime, ffmpeg location, and -- separator");
+            check(YouTubeDownloader::jsRuntimeDisplayName(QStringLiteral("node:C:/Tools/node.exe")) == QStringLiteral("Node.js") &&
+                  YouTubeDownloader::jsRuntimeDisplayName(QStringLiteral("deno:C:/Tools/deno.exe")) == QStringLiteral("Deno"),
+                  "format JS runtime display names cleanly");
+        }
+        {
+            MediaDownloadRequest mp3Req;
+            mp3Req.url = QStringLiteral("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+            mp3Req.format = MediaDownloadFormat::AudioMp3;
+            mp3Req.audioBitrateKbps = 320;
+            mp3Req.outputFolder = QStringLiteral("C:/Temp/Media");
+            mp3Req.embedMetadata = true;
+            const auto args = YouTubeDownloader::buildArguments(mp3Req, QStringLiteral("C:/Tools/ffmpeg.exe"));
+            check(args.contains(QStringLiteral("-f")) &&
+                  args.contains(QStringLiteral("bestaudio/best")) &&
+                  args.contains(QStringLiteral("-x")) &&
+                  args.contains(QStringLiteral("--audio-format")) &&
+                  args.contains(QStringLiteral("mp3")) &&
+                  args.contains(QStringLiteral("320K")) &&
+                  args.contains(QStringLiteral("--ignore-config")) && !args.contains(QStringLiteral("--cookies-from-browser")) &&
+                  args.contains(QStringLiteral("--encoding")) &&
+                  args.contains(QStringLiteral("--embed-metadata")) &&
+                  args.contains(QStringLiteral("--embed-thumbnail")),
+                  "build MP3 320kbps extraction arguments with explicit bestaudio selector, anonymous mode, UTF-8 encoding, and metadata");
+        }
+
+        // 4. Progress parser for startup phases, download percentage, and post-processing stages.
+        {
+            MediaDownloadProgress state;
+            const auto p0 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[youtube] dQw4w9WgXcQ: Downloading webpage"), state);
+            check(p0 && p0->active && p0->phase.contains(QStringLiteral("Connecting")),
+                  "detect YouTube webpage connecting startup phase");
+            const auto pJs = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[youtube] [jsc:node] Solving JS challenges using node"), *p0);
+            check(pJs && pJs->active && pJs->phase.contains(QStringLiteral("Resolving")),
+                  "detect YouTube JS stream resolution startup phase");
+            const auto pDest = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[download] Destination: C:\\Media\\WinLook Demo Track [dQw4w9WgXcQ].mp4"), *pJs);
+            check(pDest && pDest->active && !pDest->title.isEmpty(),
+                  "extract title from download destination line before first percent tick");
+            const auto p1 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("WLPROG| 47.6%|  5.2MiB/s|00:11|WinLook Demo Track"), *pDest);
+            check(p1 && p1->active && !p1->postProcessing && p1->percent == 48 &&
+                  p1->speed == QStringLiteral("5.2MiB/s") && p1->eta == QStringLiteral("00:11") &&
+                  p1->title == QStringLiteral("WinLook Demo Track"),
+                  "parse structured WLPROG download progress lines");
+            const auto p2 = YouTubeDownloader::parseProgressLine(
+                QStringLiteral("[ExtractAudio] Destination: demo.mp3"), *p1);
+            check(p2 && p2->postProcessing && p2->phase.contains(QStringLiteral("MP3")),
+                  "detect MP3 audio extraction post-processing stage");
+        }
+
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--codex-window")) {
         const auto expected = app.arguments().value(2).toUInt();
         check(expected && codexTargetMatchesForTest(expected), "find the running Codex window or package with a stale PID");
@@ -181,6 +285,32 @@ int main(int argc, char **argv)
         verifyAddon(LocalPlugin::screenTools(), "winlookRecognizeImage");
         verifyAddon(LocalPlugin::peripheralBattery(), "winlookReadPeripheralBatteries");
         verifyAddon(LocalPlugin::desktopWidgets(), "winlookOpenSystemMonitor");
+        auto &downloader = LocalPlugin::downloader();
+        verifyAddon(downloader, "createWinLookDownloaderV1");
+        const auto factory = reinterpret_cast<CreateDownloader>(downloader.resolve("createWinLookDownloaderV1"));
+        check(factory, "load verified downloader DLL");
+        {
+            std::unique_ptr<DownloadEngine> api(factory(&settings));
+            check(api && api->defaultVideoQuality() == QStringLiteral("1080p"), "create downloader engine");
+            MediaDownloadRequest request;
+            request.url = QStringLiteral("https://example.com/foo");
+            check(!api->startDownload(request) && !api->lastError().isEmpty(), "reject non-YouTube URLs");
+            check(api->videoUrl(QStringLiteral("aqz-KE-bpKQ")).endsWith(QStringLiteral("aqz-KE-bpKQ")),
+                "convert the selected video ID");
+        }
+        {
+            settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+            settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
+            ControlCenter preview(settings);
+            preview.show();
+            preview.toggle();
+            QEventLoop loop;
+            QTimer::singleShot(480, &loop, &QEventLoop::quit);
+            loop.exec();
+            auto *field = preview.findChild<QLineEdit *>(QStringLiteral("DownloadLink"));
+            check(field && field->isVisible(), "installed downloader is visible in Control center");
+        }
+        check(downloader.remove() && !downloader.installed(), "remove downloader plugin");
         std::puts("Optional plugin install, verification, loading, removal, and bookmark restore passed.");
         return 0;
     }
@@ -2375,7 +2505,7 @@ int main(int argc, char **argv)
         check(directory.isValid(), "create an isolated plugin catalog profile");
         QSettings settings(directory.filePath(QStringLiteral("catalog.ini")), QSettings::IniFormat);
         qputenv("LOCALAPPDATA", directory.filePath(QStringLiteral("profile")).toUtf8());
-        if (catalogInstall)
+        if (catalogInstall || catalogUiOnly)
             qputenv("WINLOOK_FIXTURE_PLUGIN_DIR", directory.filePath(QStringLiteral("plugins")).toUtf8());
         settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
         settings.setValue(QStringLiteral("Island/InterfaceSounds"), false);
@@ -2464,6 +2594,37 @@ int main(int argc, char **argv)
         auto *available = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
         check(installed && available && installed->geometry().right() < available->geometry().left(),
               "installed and available plugins occupy separate columns");
+        if (catalogUiOnly) {
+            const auto columnsFilled = [&] {
+                for (const auto &name : {QStringLiteral("InstalledPlugins"), QStringLiteral("AvailablePlugins")}) {
+                    auto *side = panel.findChild<QWidget *>(name);
+                    check(side, "filtered column exists");
+                    bool visible = false;
+                    for (auto *item : side->findChildren<QAbstractButton *>())
+                        visible |= item->isVisible() && item->text() == QStringLiteral("View details");
+                    check(visible, "filtered cards use both columns");
+                }
+            };
+            click(QStringLiteral("Filter plugins by status"));
+            click(QStringLiteral("Not installed"));
+            check(!action(QStringLiteral("View Desktop Lyrics")) && action(QStringLiteral("View YouTube Downloader")),
+                  "available excludes installed plugins");
+            columnsFilled();
+            click(QStringLiteral("Sort plugins"));
+            click(QStringLiteral("Name Z–A"));
+            columnsFilled();
+            click(QStringLiteral("Filter plugins by status"));
+            click(QStringLiteral("Enabled"));
+            check(action(QStringLiteral("View Desktop Lyrics")) && !action(QStringLiteral("View YouTube Downloader")),
+                  "enabled excludes uninstalled plugins");
+            columnsFilled();
+            click(QStringLiteral("Filter plugins by status"));
+            click(QStringLiteral("Default"));
+            installed = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
+            available = panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins"));
+            check(installed && available && installed->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))) &&
+                available->isAncestorOf(action(QStringLiteral("View YouTube Downloader"))), "restore default split");
+        }
         if (catalogInstall) {
             click(QStringLiteral("Search plugins"));
             auto *search = panel.findChild<QLineEdit *>(QStringLiteral("PluginSearchField"));
@@ -2502,6 +2663,7 @@ int main(int argc, char **argv)
                 check(details && column && column->isAncestorOf(details) && !action(install),
                       qPrintable(QStringLiteral("%1 moves to Installed after download").arg(name)));
             };
+            verifyInstall(LocalPlugin::downloader(), QStringLiteral("YouTube Downloader"));
             verifyInstall(LocalPlugin::videoBookmarks(), QStringLiteral("Video Bookmarks"));
             verifyInstall(LocalPlugin::networkMeter(), QStringLiteral("Network Meter"));
             verifyInstall(LocalPlugin::screenTools(), QStringLiteral("Screen Tools"));
@@ -2519,7 +2681,7 @@ int main(int argc, char **argv)
             check(clockVisible(), "add a clock through the installed Desktop Widgets plugin");
             click(QStringLiteral("Remove Clock"));
             check(!clockVisible(), "remove the clock from the desktop");
-            std::puts("All five optional modules installed directly from GitHub in the Plugins page.");
+            std::puts("All six optional modules installed directly from GitHub in the Plugins page.");
             return 0;
         }
         check(installed->isAncestorOf(action(QStringLiteral("View Desktop Lyrics"))) &&

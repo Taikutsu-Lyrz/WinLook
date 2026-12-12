@@ -45,7 +45,9 @@ add_library(WinLookVideoBookmarks MODULE src/video_bookmarks_store.cpp)
 add_library(WinLookScreenTools MODULE src/screen_tools_windows.cpp)
 add_library(WinLookPeripheralBattery MODULE src/peripheral_battery_windows.cpp)
 add_library(WinLookDesktopWidgets MODULE src/desktop_widgets_windows.cpp)
-foreach(module WinLookNetworkMeter WinLookVideoBookmarks WinLookScreenTools WinLookPeripheralBattery WinLookDesktopWidgets)
+add_library(WinLookDownloader MODULE src/youtube_downloader.cpp src/youtube_downloader.h)
+target_link_libraries(WinLookDownloader PRIVATE Qt6::Network)
+foreach(module WinLookDownloader WinLookNetworkMeter WinLookVideoBookmarks WinLookScreenTools WinLookPeripheralBattery WinLookDesktopWidgets)
     target_compile_options(${module} PRIVATE /utf-8 /W4)
     target_compile_definitions(${module} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(${module} PRIVATE Qt6::Core)
@@ -79,8 +81,16 @@ else()
     set(widgets_dll "$<TARGET_FILE:WinLookDesktopWidgets>")
     list(APPEND plugin_digest_dependencies WinLookScreenTools WinLookPeripheralBattery WinLookDesktopWidgets)
 endif()
+set(WINLOOK_DOWNLOADER_DLL "" CACHE FILEPATH "Verified optional downloader for release builds")
+if(WINLOOK_DOWNLOADER_DLL)
+    list(APPEND plugin_digest_dependencies "${WINLOOK_DOWNLOADER_DLL}")
+else()
+    set(WINLOOK_DOWNLOADER_DLL "$<TARGET_FILE:WinLookDownloader>")
+    list(APPEND plugin_digest_dependencies WinLookDownloader)
+endif()
 add_custom_command(OUTPUT "${plugin_digests}"
     COMMAND "${CMAKE_COMMAND}"
+        "-DDOWNLOADER_DLL=${WINLOOK_DOWNLOADER_DLL}"
         "-DNETWORK_DLL=${network_dll}" "-DBOOKMARKS_DLL=${bookmarks_dll}"
         "-DSCREEN_TOOLS_DLL=${screen_tools_dll}" "-DPERIPHERAL_DLL=${peripheral_dll}" "-DWIDGETS_DLL=${widgets_dll}"
         "-DOUTPUT=${plugin_digests}" -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/plugin-digests.cmake"
@@ -88,7 +98,7 @@ add_custom_command(OUTPUT "${plugin_digests}"
     VERBATIM)
 set(winlook_entry src/main.cpp)
 if(WINLOOK_TEST_FIXTURE)
-    set(winlook_entry src/youtube_check.cpp)
+    set(winlook_entry src/youtube_check.cpp src/youtube_downloader.cpp src/youtube_downloader.h)
 endif()
 qt_add_executable(WinLook WIN32
     ${winlook_entry}
@@ -96,6 +106,7 @@ qt_add_executable(WinLook WIN32
     src/startup.cpp
     src/startup.h
     src/control_center.cpp
+    src/download_engine.h
     src/agent_status.cpp
     src/agent_status.h
     src/video_bookmarks.cpp

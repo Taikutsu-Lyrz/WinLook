@@ -33,6 +33,12 @@ LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest, bool res
         QFile::remove(path() + QStringLiteral(".retired"));
 }
 
+LocalPlugin &LocalPlugin::downloader()
+{
+    static LocalPlugin plugin(QStringLiteral("WinLookDownloader.dll"), WINLOOK_DOWNLOADER_DIGEST, true);
+    return plugin;
+}
+
 LocalPlugin &LocalPlugin::networkMeter()
 {
     static LocalPlugin plugin(QStringLiteral("WinLookNetworkMeter.dll"), WINLOOK_NETWORK_DIGEST);

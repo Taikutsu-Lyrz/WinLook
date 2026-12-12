@@ -19,3 +19,9 @@ WinLook's license applies to its original code. Bundled components retain their 
 | LRCLIB | Optional online lyrics lookup. [LRCLIB API documentation](https://lrclib.net/docs). |
 | LyricsPlus | Optional timed lyrics lookup provided by ibratabian17 and contributors. [LyricsPlus project](https://github.com/ibratabian17/lyricsplus). |
 | Apple catalog and Zarz-LRC | WinLook can match track metadata through Apple's catalog and request timed lyrics from Zarz-LRC by Zarz Eleutherius. [Apple Search API](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/) · [Zarz-LRC](https://lyrics.zarz.moe/). |
+
+## YouTube Downloader
+
+Thanks to [Faridoon Yoldash](https://github.com/FYoldash) for the downloader engine and filter and sort features in [PR #2](https://github.com/Taikutsu-Lyrz/WinLook/pull/2). External tools are provided by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg Builds](https://github.com/yt-dlp/FFmpeg-Builds).
+
+WinLook downloads the command-line tools only on request. Their upstream licenses apply to the downloaded binaries.

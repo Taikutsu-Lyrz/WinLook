@@ -5,6 +5,7 @@
 
 class LocalPlugin {
 public:
+    static LocalPlugin &downloader();
     static LocalPlugin &networkMeter();
     static LocalPlugin &videoBookmarks();
     static LocalPlugin &screenTools();

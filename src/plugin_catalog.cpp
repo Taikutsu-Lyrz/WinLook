@@ -62,6 +62,7 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
             (provider == QStringLiteral("imagemagick") || provider == QStringLiteral("filee")) &&
             asset.isEmpty() && checksum.isEmpty() && !row.value(QStringLiteral("bundled")).toBool();
         const bool optionalModule =
+            (id == QStringLiteral("youtube-downloader") && asset == QStringLiteral("WinLookDownloader.dll")) ||
             (id == QStringLiteral("video-bookmarks") && asset == QStringLiteral("WinLookVideoBookmarks.dll")) ||
             (id == QStringLiteral("network-meter") && asset == QStringLiteral("WinLookNetworkMeter.dll")) ||
             (id == QStringLiteral("screen-tools") && asset == QStringLiteral("WinLookScreenTools.dll")) ||

@@ -45,7 +45,7 @@ int main(int argc, char *argv[])
         configureApplicationIdentity();
         const auto file = maintenance.arguments().value(2);
         for (auto *plugin : {&LocalPlugin::networkMeter(), &LocalPlugin::videoBookmarks(), &LocalPlugin::screenTools(),
-                             &LocalPlugin::peripheralBattery(), &LocalPlugin::desktopWidgets()}) {
+                             &LocalPlugin::peripheralBattery(), &LocalPlugin::desktopWidgets(), &LocalPlugin::downloader()}) {
             if (plugin->install(file))
                 return 0;
         }

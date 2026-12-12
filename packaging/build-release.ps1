@@ -33,6 +33,8 @@ $log = 'build/fixture/agent-status'
 $fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--agent-status' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
 Get-Content "$log.log", "$log.err"
 if ($fixture.ExitCode) { throw 'Agent Status verification failed' }
+$downloaderCheck = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--youtube-downloader' -WindowStyle Hidden -PassThru -Wait
+if ($downloaderCheck.ExitCode) { throw 'Downloader verification failed' }
 $modulePath = Join-Path $PWD 'build/fixture/optional-plugins/Release'
 $log = 'build/fixture/optional-plugins'
 $fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList @('--optional-plugins', ('"{0}"' -f $modulePath)) -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
@@ -57,8 +59,9 @@ $helper = Join-Path $PWD 'build/deps/LanDrop'
 
 $publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
 New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
-$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.8'
+$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.9'
 $digests = [ordered]@{
+    'WinLookDownloader.dll' = '357c818d2c99c84f3e7e5cf6d419625dc9faeabcb34090df7bd6473b5c44e759'
     'WinLookVideoBookmarks.dll' = '962a1593c7fce72044e4f04221286f00639e5d2edb397b0570cded5a94c9e6b8'
     'WinLookNetworkMeter.dll' = '3314194c874831bb5c2fcac30272feaf162c79c386a25a84b6a02befff618b15'
     'WinLookScreenTools.dll' = '979ad300c182d9087ced0e8ad23777671f8346fbffad65770f1144a1b4d61d7b'
@@ -71,7 +74,7 @@ foreach ($module in $optionalModules) {
     Invoke-WebRequest "$pluginBase/$module" -OutFile $file
     if ((Get-FileHash -LiteralPath $file).Hash -ne $digests[$module]) { throw "$module checksum mismatch" }
 }
-$pluginOptions = @("-DWINLOOK_PUBLISHED_PLUGIN_DIR=$publishedPlugins", "-DWINLOOK_ADDON_PLUGIN_DIR=$publishedPlugins")
+$pluginOptions = @("-DWINLOOK_PUBLISHED_PLUGIN_DIR=$publishedPlugins", "-DWINLOOK_ADDON_PLUGIN_DIR=$publishedPlugins", "-DWINLOOK_DOWNLOADER_DLL=$publishedPlugins/WinLookDownloader.dll")
 
 cmake -S . -B build/app @cmakeOptions @pluginOptions "-DLANDROP_EXECUTABLE=$helper/landrop-desktop.exe" "-DQUICK_SHARE_RUNTIME=$helper/quick-share"
 cmake --build build/app --config Release --parallel 2

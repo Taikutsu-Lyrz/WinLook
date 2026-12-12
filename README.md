@@ -57,6 +57,7 @@ In **All settings**, select **Plugins** under **More settings** to view installe
 | **LanDrop** | Shares files with LanDrop, LocalSend, and compatible Quick Share devices. Its details page includes transfer history. |
 | **Desktop Lyrics** | Displays synced lyrics and lets you adjust their appearance, placement, and timing. |
 | **Chrome companion** | Adds YouTube and YouTube Music playback data and controls after pairing. |
+| **YouTube Downloader** | Download public videos with optional yt-dlp and FFmpeg tools. |
 | **File Converter** | Converts dropped files offline through a separate executable. |
 | **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
 | **Video Bookmarks** | Save your spot in videos, articles, and PDFs from the pill. |
@@ -66,6 +67,18 @@ In **All settings**, select **Plugins** under **More settings** to view installe
 | **Desktop Widgets** | Add a desktop clock and system monitor. Install Peripheral Battery to use its widget as well. |
 
 Install these add-ons in **All settings → Plugins**. Screen Tools adds Eyedropper and OCR to Quick Actions, and Desktop Widgets adds **Widgets** under **More settings**. Windows OCR uses installed recognition languages and processes captures locally.
+
+The default Plugins view separates **Installed** and **Available**. Choose **All**, **Installed**, **Not installed**, **Enabled**, or **Disabled** to use both columns for matching items. Sort by name or status and search within the results.
+
+### YouTube Downloader
+
+Open **All settings → Plugins**, choose **Not installed**, and install **YouTube Downloader**. The DLL, yt-dlp and FFmpeg are separate downloads. Install yt-dlp from the downloader card, then paste a public YouTube link or select **Current video** with the paired Chrome companion. Check the link, choose an MP4 quality or MP3 bitrate, and select **Download**. Use **Cancel** to stop a job. FFmpeg is required for MP3 and for merging separate audio and video tracks.
+
+The plugin checks tool downloads against upstream SHA-256 checksums. A supported JavaScript runtime such as Node.js or Deno can make additional formats available. The companion supplies a video ID. WinLook never requests browser cookies. YouTube may require sign-in or restrict a format. In those cases, use YouTube’s own playback or download options. Only save media you have permission to download.
+
+In plugin details, choose a folder, opt into playlists, manage metadata, clear local download history or remove managed tools. Removing the plugin leaves saved media alone. The default folder is **Downloads → WinLook Media**.
+
+Thanks to [Faridoon Yoldash](https://github.com/FYoldash) for the downloader engine and filter and sort features in [PR #2](https://github.com/Taikutsu-Lyrz/WinLook/pull/2). External tools are provided by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg Builds](https://github.com/yt-dlp/FFmpeg-Builds).
 
 ## Video Bookmarks
 

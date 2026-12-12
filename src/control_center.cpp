@@ -1,4 +1,5 @@
 #include "control_center.h"
+#include "download_engine.h"
 #include "agent_status.h"
 #include "crisp_text.h"
 #include "desktop_lyrics.h"
@@ -147,6 +148,7 @@ constexpr int panelSideMargin = 25;
 enum class View { Compact, Panel, Settings, Share, Convert };
 enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
+const auto downloadId = QStringLiteral("youtube-downloader");
 const auto converterPluginId = QStringLiteral("file-converter");
 enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails };
 enum class PanelCloseMode { MinimizeButton, ClickOutside, LeaveWindow };
@@ -2691,14 +2693,14 @@ constexpr int eyedropperTile = 6;
 constexpr int ocrTile = 7;
 enum PanelSection {
     Music, QuickActions, Volume, Brightness, FocusTimer, WeatherSection, LyricsSection, ChromeSection,
-    NetworkSection, PeripheralBatterySection
+    NetworkSection, PeripheralBatterySection, DownloadSection
 };
-constexpr std::array<const char *, 10> sectionNames{
+constexpr std::array<const char *, 11> sectionNames{
     "Music", "Quick actions", "Volume", "Brightness", "Focus timer", "Weather", "Desktop lyrics",
-    "Chrome companion", "Network Meter", "Peripheral Battery"};
-constexpr std::array<const char *, 10> sectionAssets{
+    "Chrome companion", "Network Meter", "Peripheral Battery", "YouTube Downloader"};
+constexpr std::array<const char *, 11> sectionAssets{
     "MusicQueue", "Settings", "VolumeIcon", "BrightnessIcon", "FocusIcon", "WeatherIcon",
-    "MusicQueue", "Settings", "LanDrop", "Battery"};
+    "MusicQueue", "Settings", "LanDrop", "Battery", "MusicQueue"};
 enum class ReceiveState { Unknown, Stopped, Paused, Receiving };
 
 // Move the live controls, including grouped rows, so the rounded corners and
@@ -3650,6 +3652,9 @@ private:
 struct ControlCenter::State {
     ControlCenter *window;
     QSettings &settings;
+    std::unique_ptr<DownloadEngine> engine;
+    QString downloadLink;
+    QPointer<QLineEdit> panelDownloadLink;
     NetworkMeter networkMeter;
     QTimer networkTimer;
     QPointer<QLabel> networkAdapterLabel, networkRatesLabel, networkDownloaded, networkUploaded, networkDuration;
@@ -5000,6 +5005,8 @@ struct ControlCenter::State {
         QList<int> defaults = quickActions ? QList<int>{0, 1, lanDropTile, 2}
             : QList<int>{Music, QuickActions, Volume, FocusTimer, Brightness, LyricsSection, ChromeSection,
                          NetworkSection, PeripheralBatterySection};
+        if (!quickActions && pluginInstalled(downloadId))
+            defaults.append(DownloadSection);
         if (quickActions && pluginInstalled(videoBookmarksPluginId))
             defaults.append(bookmarkTile);
         if (quickActions)
@@ -6836,6 +6843,279 @@ struct ControlCenter::State {
         return card;
     }
 
+    QToolButton *choiceButton(const QString &title, const QStringList &labels, int current,
+                              std::function<void(int)> choose)
+    {
+        auto *button = actionButton(labels.value(current, labels.first()));
+        button->setAccessibleName(title);
+        QObject::connect(button, &QToolButton::clicked, button, [this, button, title, labels, choose] {
+            auto *popup = makeSelector(button, title);
+            if (!popup)
+                return;
+            auto *list = popup->addList(int(labels.size()), 6);
+            for (int i = 0; i < labels.size(); ++i) {
+                popup->addChoice(list, labels[i], [button, choose, labels, i] {
+                    button->setText(labels[i]);
+                    choose(i);
+                }, labels[i] == button->text());
+            }
+            popup->open(225, Qt::AlignRight);
+        });
+        return button;
+    }
+
+    struct BrowseOptions {
+        int filter = 0;
+        int sort = 0;
+    } pluginsView, widgetsView;
+
+    template<class Entries, class Rank>
+    void browseControls(QVBoxLayout *layout, Entries &entries, bool widgets, Rank rank)
+    {
+        auto &viewOptions = widgets ? widgetsView : pluginsView;
+        const auto noun = widgets ? QStringLiteral("widgets") : QStringLiteral("plugins");
+        QStringList filters{QStringLiteral("Default"), QStringLiteral("All"),
+            widgets ? QStringLiteral("Active") : QStringLiteral("Installed"),
+            widgets ? QStringLiteral("Available") : QStringLiteral("Not installed")};
+        if (!widgets)
+            filters << QStringLiteral("Enabled") << QStringLiteral("Disabled");
+        auto *bar = row(nullptr, 8);
+        bar->addWidget(choiceButton(QStringLiteral("Filter %1 by status").arg(noun), filters,
+            viewOptions.filter, [this, widgets](int index) {
+                (widgets ? widgetsView : pluginsView).filter = index;
+                refreshSettingsPage();
+            }));
+        bar->addWidget(choiceButton(QStringLiteral("Sort %1").arg(noun),
+            {QStringLiteral("Sort"), QStringLiteral("Name A–Z"), QStringLiteral("Name Z–A"), QStringLiteral("Status")},
+            viewOptions.sort, [this, widgets](int index) {
+                (widgets ? widgetsView : pluginsView).sort = index;
+                refreshSettingsPage();
+            }));
+        bar->addStretch();
+        layout->insertLayout(1, bar);
+        const int filter = viewOptions.filter;
+        entries.removeIf([&](const auto &item) {
+            const int status = rank(item.id); // enabled, disabled, available
+            return (filter == 2 && status == 2) || (filter == 3 && status != 2)
+                || (filter == 4 && status != 0) || (filter == 5 && status != 1);
+        });
+        if (viewOptions.sort)
+            std::stable_sort(entries.begin(), entries.end(), [&](const auto &a, const auto &b) {
+                if (viewOptions.sort == 3 && rank(a.id) != rank(b.id))
+                    return rank(a.id) < rank(b.id);
+                const int order = QString::compare(a.name, b.name, Qt::CaseInsensitive);
+                return viewOptions.sort == 2 ? order > 0 : order < 0;
+            });
+    }
+
+    DownloadEngine *downloads()
+    {
+        if (!pluginEnabled(downloadId))
+            return nullptr;
+        if (!engine) {
+            const auto create = reinterpret_cast<CreateDownloader>(
+                LocalPlugin::downloader().resolve("createWinLookDownloaderV1"));
+            if (create)
+                engine.reset(create(&settings));
+        }
+        return engine.get();
+    }
+
+    void fillDownloadLink(QLineEdit *field)
+    {
+        if (browser && engine) {
+            const auto url = engine->videoUrl(browser->matching(playback).id);
+            if (!url.isEmpty()) {
+                field->setText(url);
+                return;
+            }
+        }
+        window->showStatus(QStringLiteral("No matching YouTube video. Paste a link instead."));
+    }
+
+    void addDownloadControls(QVBoxLayout *card, DownloadEngine *api)
+    {
+        auto *link = settingsField(downloadLink, QStringLiteral("Paste a YouTube link"));
+        link->setObjectName(QStringLiteral("DownloadLink"));
+        card->addWidget(link);
+        if (card->parentWidget()->objectName() == QStringLiteral("YouTubeDownloaderCard"))
+            panelDownloadLink = link;
+        QObject::connect(link, &QLineEdit::textChanged, link, [this, link](const QString &url) {
+            downloadLink = url;
+            if (panelDownloadLink && panelDownloadLink != link)
+                panelDownloadLink->setText(url);
+        });
+        auto *choices = row(nullptr, 6);
+        auto *current = actionButton(QStringLiteral("Current video"));
+        choices->addWidget(current);
+        QObject::connect(current, &QToolButton::clicked, link, [this, link] { fillDownloadLink(link); });
+        const QStringList formats{QStringLiteral("Best MP4"), QStringLiteral("1080p"), QStringLiteral("720p"),
+            QStringLiteral("480p"), QStringLiteral("MP3 128"), QStringLiteral("MP3 192"),
+            QStringLiteral("MP3 256"), QStringLiteral("MP3 320")};
+        const auto selected = api->defaultFormat() == MediaDownloadFormat::AudioMp3
+            ? QStringLiteral("MP3 %1").arg(api->defaultAudioBitrate()) : api->defaultVideoQuality();
+        auto *format = choiceButton(QStringLiteral("Video quality or MP3 bitrate"), formats,
+            qMax(0, int(formats.indexOf(selected))), [api, formats](int i) {
+                api->setDefaultFormat(i < 4 ? MediaDownloadFormat::VideoMp4 : MediaDownloadFormat::AudioMp3);
+                if (i >= 4)
+                    api->setDefaultAudioBitrate(formats[i].right(3).toInt());
+                else
+                    api->setDefaultVideoQuality(i ? formats[i] : QStringLiteral("best"));
+            });
+        choices->addWidget(format);
+        choices->addStretch();
+        card->addLayout(choices);
+        auto *status = textLabel({}, 11, theme.subtle);
+        status->setWordWrap(true);
+        card->addWidget(status);
+        auto *progress = new QProgressBar;
+        progress->setFixedHeight(4);
+        progress->setTextVisible(false);
+        progress->setStyleSheet(QStringLiteral("QProgressBar{border:0;border-radius:2px;background:%1;}"
+            "QProgressBar::chunk{border-radius:2px;background:%2;}").arg(theme.track.name(), theme.foreground.name()));
+        card->addWidget(progress);
+        auto *actions = row(nullptr, 6);
+        auto *go = actionButton(QStringLiteral("Download"), true);
+        auto *folder = actionButton(QStringLiteral("Open folder"));
+        actions->addWidget(go);
+        actions->addWidget(folder);
+        actions->addStretch();
+        card->addLayout(actions);
+        const auto refresh = [this, api, status, progress, go, link, current, format, formats] {
+            const auto quality = api->defaultVideoQuality();
+            format->setText(api->defaultFormat() == MediaDownloadFormat::AudioMp3 ?
+                QStringLiteral("MP3 %1").arg(api->defaultAudioBitrate()) :
+                quality == QStringLiteral("best") ? formats.first() : quality);
+            const auto &p = api->progress();
+            const bool busy = api->downloading() || api->toolBusy();
+            format->setEnabled(!busy);
+            current->setEnabled(!busy);
+            link->setEnabled(!busy);
+            const int percent = api->toolBusy() ? api->toolProgress() : p.percent;
+            progress->setVisible(busy);
+            progress->setRange(0, percent < 0 ? 0 : 100);
+            progress->setValue(qMax(0, percent));
+            QString message;
+            if (api->toolBusy())
+                message = api->toolStatus();
+            else if (api->downloading())
+                message = QStringLiteral("%1  %2  %3  %4").arg(p.phase, percent < 0 ? QString{} :
+                    QString::number(percent) + u'%', p.speed, p.eta.isEmpty() ? QString{} : QStringLiteral("ETA ") + p.eta);
+            else if (!api->lastError().isEmpty())
+                message = api->lastError();
+            else if (!api->toolStatus().isEmpty())
+                message = api->toolStatus();
+            else if (const auto history = api->history(); !history.isEmpty())
+                message = QStringLiteral("Saved · ") + history.first().title.left(65);
+            status->setVisible(!message.isEmpty());
+            status->setText(message.left(180));
+            go->setText(busy ? QStringLiteral("Cancel") : api->ytDlpExecutable().isEmpty()
+                ? QStringLiteral("Install yt-dlp") : api->defaultFormat() == MediaDownloadFormat::AudioMp3 &&
+                api->ffmpegExecutable().isEmpty() ? QStringLiteral("Install FFmpeg") : QStringLiteral("Download"));
+            queuePageLayout();
+        };
+        api->observe(go, refresh);
+        refresh();
+        QObject::connect(folder, &QToolButton::clicked, folder, [api] {
+            if (QDir().mkpath(api->saveFolder()))
+                QDesktopServices::openUrl(QUrl::fromLocalFile(api->saveFolder()));
+        });
+        QObject::connect(go, &QToolButton::clicked, go, [api, link] {
+            if (api->toolBusy())
+                return api->cancelToolInstall();
+            if (api->downloading())
+                return api->cancelDownload();
+            if (api->ytDlpExecutable().isEmpty())
+                return api->installYtDlp();
+            if (api->defaultFormat() == MediaDownloadFormat::AudioMp3 && api->ffmpegExecutable().isEmpty())
+                return api->installFfmpeg();
+            MediaDownloadRequest request;
+            request.url = link->text().trimmed();
+            request.format = api->defaultFormat();
+            request.videoQuality = api->defaultVideoQuality();
+            request.audioBitrateKbps = api->defaultAudioBitrate();
+            request.outputFolder = api->saveFolder();
+            request.embedMetadata = api->embedMetadata();
+            request.allowPlaylist = api->allowPlaylist();
+            api->startDownload(request);
+        });
+    }
+
+    QWidget *downloadCard()
+    {
+        auto *surface = new Surface(theme.card, 16, theme.cardOutline);
+        surface->setObjectName(QStringLiteral("YouTubeDownloaderCard"));
+        auto *card = column(surface, QMargins(13, 10, 13, 10), 8);
+        card->addWidget(textLabel(QStringLiteral("YouTube Downloader"), 12, theme.foreground, QFont::Bold));
+        if (auto *api = downloads())
+            addDownloadControls(card, api);
+        else
+            addPluginDescription(card, QStringLiteral("Enable the downloader in Plugins."));
+        return surface;
+    }
+
+    void downloadPreferences(QVBoxLayout *layout, DownloadEngine *api)
+    {
+        auto *tools = settingsGroup(layout, QStringLiteral("Download tools"),
+            QStringLiteral("Public videos only. No browser cookies are read. Use only for content you have permission to save."));
+        addDownloadControls(tools, api);
+        auto *line = row(nullptr, 6);
+        const auto tool = [&](const QString &name, auto fn) {
+            auto *button = actionButton(name);
+            line->addWidget(button);
+            QObject::connect(button, &QToolButton::clicked, button, [api, fn] { (api->*fn)(); });
+            const auto enable = [api, button] { button->setEnabled(!api->toolBusy() && !api->downloading()); };
+            api->observe(button, enable);
+            enable();
+        };
+        tool(QStringLiteral("Get yt-dlp"), &DownloadEngine::installYtDlp);
+        tool(QStringLiteral("Get FFmpeg"), &DownloadEngine::installFfmpeg);
+        line->addStretch();
+        tools->addLayout(line);
+        auto *runtimeInfo = textLabel(api->runtime().isEmpty() ?
+            QStringLiteral("Install Node.js or Deno for more YouTube formats.") :
+            QStringLiteral("JavaScript · ") + api->runtime(), 11, theme.subtle);
+        runtimeInfo->setWordWrap(true);
+        tools->addWidget(runtimeInfo);
+        auto *folder = actionButton(QStringLiteral("Change save folder…"));
+        folder->setToolTip(api->saveFolder());
+        QObject::connect(folder, &QToolButton::clicked, folder, [this, api] {
+            const auto path = QFileDialog::getExistingDirectory(window, QStringLiteral("Save downloads"), api->saveFolder());
+            if (!path.isEmpty()) {
+                api->setSaveFolder(path);
+                refreshSettingsPage();
+            }
+        });
+        tools->addWidget(folder);
+        auto *clean = actionButton(QStringLiteral("Remove managed tools"));
+        tools->addWidget(clean);
+        QObject::connect(clean, &QToolButton::clicked, clean, [this, api] {
+            if (!api->removeManagedTools())
+                window->showStatus(QStringLiteral("Tools are busy or could not be removed."));
+            else
+                refreshSettingsPage();
+        });
+        tools->addWidget(settingsToggle(QStringLiteral("Embed metadata"), {}, {}, QStringLiteral("EnabledSwitch"),
+            api->embedMetadata(), [api](bool value) { api->setEmbedMetadata(value); return true; }));
+        tools->addWidget(settingsToggle(QStringLiteral("Allow playlists"), QStringLiteral("May save multiple files"),
+            {}, QStringLiteral("EnabledSwitch"), api->allowPlaylist(), [api](bool value) {
+                api->setAllowPlaylist(value);
+                return true;
+            }));
+        const auto records = api->history();
+        if (!records.isEmpty()) {
+            auto *history = settingsGroup(layout, QStringLiteral("Recent downloads"), {});
+            for (const auto &record : records)
+                addPluginDescription(history, record.title.left(120));
+            auto *clear = actionButton(QStringLiteral("Clear history"));
+            history->addWidget(clear);
+            QObject::connect(clear, &QToolButton::clicked, clear, [this, api] {
+                api->clearHistory();
+                refreshSettingsPage();
+            });
+        }
+    }
+
     QWidget *makeChromePanelCard()
     {
         auto *card = new Surface(theme.card, 16, theme.cardOutline);
@@ -8216,6 +8496,7 @@ struct ControlCenter::State {
         sections[ChromeSection] = makeChromePanelCard();
         sections[NetworkSection] = makeNetworkPanelCard();
         sections[PeripheralBatterySection] = makePeripheralBatteryPanelCard();
+        sections[DownloadSection] = pluginEnabled(downloadId) ? downloadCard() : nullptr;
         arrangeModules();
         layout->addWidget(moduleArea);
         layout->addWidget(makeFooter());
@@ -9124,6 +9405,23 @@ struct ControlCenter::State {
         chromeButtons->addWidget(copyKey);
         chromeButtons->addStretch();
         chrome->addWidget(chromeActions);
+        if (pluginEnabled(downloadId)) {
+            auto *download = actionButton(QStringLiteral("Download current video"));
+            chrome->addWidget(download);
+            QObject::connect(download, &QToolButton::clicked, download, [this] {
+                auto *api = downloads();
+                const auto url = api && browser ? api->videoUrl(browser->matching(playback).id) : QString{};
+                if (url.isEmpty()) {
+                    window->showStatus(QStringLiteral("No matching YouTube video."));
+                    return;
+                }
+                downloadLink = url;
+                if (panelDownloadLink)
+                    panelDownloadLink->setText(url);
+                selectedPlugin = downloadId;
+                openSettingsPage(SettingsPage::PluginDetails, 0);
+            });
+        }
         QObject::connect(openFolder, &QToolButton::clicked, window, &ControlCenter::chromeCompanionFolderRequested);
         QObject::connect(copyKey, &QToolButton::clicked, window, &ControlCenter::chromeCompanionKeyRequested);
     }
@@ -9570,6 +9868,8 @@ struct ControlCenter::State {
 
     static LocalPlugin *optionalPlugin(const QString &id)
     {
+        if (id == downloadId)
+            return &LocalPlugin::downloader();
         if (id == videoBookmarksPluginId)
             return &LocalPlugin::videoBookmarks();
         if (id == networkMeterPluginId)
@@ -9608,6 +9908,15 @@ struct ControlCenter::State {
     {
         settings.setValue(pluginKey(id, QStringLiteral("Removed")), !installed);
         settings.setValue(pluginKey(id, QStringLiteral("Enabled")), enabled);
+        if (id == downloadId && panel) {
+            if (auto *old = sections[DownloadSection]) {
+                old->hide();
+                old->deleteLater();
+            }
+            sections[DownloadSection] = installed && enabled ? downloadCard() : nullptr;
+            arrangeModules();
+            place();
+        }
         if (id == agentStatusPluginId)
             agentStatus.setEnabled(installed && enabled);
         if (id == videoBookmarksPluginId) {
@@ -9665,6 +9974,11 @@ struct ControlCenter::State {
 
     void changePluginState(const QString &id, bool installed, bool enabled)
     {
+        if (id == downloadId && !enabled && engine) {
+            engine->cancelDownload();
+            engine->cancelToolInstall();
+            engine->releaseIdleResources();
+        }
         if (auto *plugin = optionalPlugin(id); plugin && !installed) {
             if (id == networkMeterPluginId)
                 enableNetworkMeter(false);
@@ -10033,6 +10347,8 @@ struct ControlCenter::State {
 
     static PluginEntry bundledPluginListing(const QString &id)
     {
+        if (id == downloadId)
+            return {id, QStringLiteral("YouTube Downloader"), QStringLiteral("Save public videos as MP4 or MP3 with optional yt-dlp and FFmpeg tools."), {}, {}, {}, {}, 0};
         if (id == QStringLiteral("landrop"))
             return {id, QStringLiteral("LanDrop"), QStringLiteral("Share files from the pill with LanDrop, LocalSend, and compatible Quick Share devices."),
                     {}, {}, {}, {}, 0};
@@ -10279,13 +10595,17 @@ struct ControlCenter::State {
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
-                               networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId, desktopWidgetsPluginId}) {
+                               networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId, desktopWidgetsPluginId, downloadId}) {
             entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
             if (!managedPlugin(entry.id))
                 entries.append(entry);
         }
+        browseControls(layout, entries, false, [this](const QString &id) {
+            return !pluginInstalled(id) ? 2 : pluginEnabled(id) ? 0 : 1;
+        });
+        const bool combined = pluginsView.filter != 0;
         auto *groups = new QWidget;
         const bool sideBySide = settingsPageColumns() == 2;
         auto *split = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, groups);
@@ -10299,8 +10619,10 @@ struct ControlCenter::State {
         auto *availableCards = column(available, {}, settingsGap);
         installedCards->setAlignment(Qt::AlignTop);
         availableCards->setAlignment(Qt::AlignTop);
-        installedCards->addWidget(textLabel(QStringLiteral("Installed"), 15, theme.foreground, QFont::Bold));
-        availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
+        if (!combined) {
+            installedCards->addWidget(textLabel(QStringLiteral("Installed"), 15, theme.foreground, QFont::Bold));
+            availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
+        }
         split->addWidget(installed, sideBySide ? 1 : 0);
         split->addWidget(available, sideBySide ? 1 : 0);
         const auto catalogStatus = pluginCatalog.loading() ? QStringLiteral("Checking GitHub for plugins…")
@@ -10358,13 +10680,36 @@ struct ControlCenter::State {
         availableEmpty->setWordWrap(true);
         availableCards->addWidget(availableEmpty);
 
-        const auto applyFilter = [items, installedEmpty = QPointer<QLabel>(installedEmpty),
+        const auto applyFilter = [items, combined, sideBySide, installedCards, availableCards, installedEmpty = QPointer<QLabel>(installedEmpty),
                                   availableEmpty = QPointer<QLabel>(availableEmpty),
                                   installedTotal, availableTotal,
                                   clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
             const auto query = raw.trimmed().toCaseFolded();
             if (clear)
                 clear->setVisible(!query.isEmpty());
+            if (combined) {
+                int shown = 0;
+                for (const auto &item : *items) {
+                    if (!item.card)
+                        continue;
+                    const bool match = item.haystack.contains(query);
+                    if (match) {
+                        auto *target = sideBySide && (shown % 2) ? availableCards : installedCards;
+                        ++shown;
+                        if (auto *parent = item.card->parentWidget(); parent && parent->layout())
+                            parent->layout()->removeWidget(item.card);
+                        target->addWidget(item.card);
+                    }
+                    item.card->setVisible(match);
+                }
+                if (installedEmpty) {
+                    installedEmpty->setText(QStringLiteral("No matching plugins."));
+                    installedEmpty->setVisible(shown == 0);
+                }
+                if (availableEmpty)
+                    availableEmpty->hide();
+                return;
+            }
             int shownInstalled = 0;
             int shownAvailable = 0;
             for (const auto &item : *items) {
@@ -10431,6 +10776,11 @@ struct ControlCenter::State {
             layout->addWidget(searchRow);
         }
 
+        auto entries = DesktopWidgets::catalog();
+        browseControls(layout, entries, true, [this](const QString &id) {
+            return desktopWidgets.isActive(id) ? 0 : 2;
+        });
+        const bool combined = widgetsView.filter != 0;
         auto *groups = new QWidget;
         const bool sideBySide = settingsPageColumns() == 2;
         auto *split = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, groups);
@@ -10444,8 +10794,10 @@ struct ControlCenter::State {
         auto *availableCards = column(availablePane, {}, settingsGap);
         activeCards->setAlignment(Qt::AlignTop);
         availableCards->setAlignment(Qt::AlignTop);
-        activeCards->addWidget(textLabel(QStringLiteral("Active on desktop"), 15, theme.foreground, QFont::Bold));
-        availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
+        if (!combined) {
+            activeCards->addWidget(textLabel(QStringLiteral("Active on desktop"), 15, theme.foreground, QFont::Bold));
+            availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
+        }
         split->addWidget(activePane, sideBySide ? 1 : 0);
         split->addWidget(availablePane, sideBySide ? 1 : 0);
 
@@ -10458,7 +10810,7 @@ struct ControlCenter::State {
         int activeCount = 0;
         int availableCount = 0;
 
-        for (const auto &entry : DesktopWidgets::catalog()) {
+        for (const auto &entry : entries) {
             if (entry.id == DesktopWidgets::peripheralBatteryId && !pluginEnabled(peripheralBatteryPluginId))
                 continue;
             const bool active = desktopWidgets.isActive(entry.id);
@@ -10507,13 +10859,36 @@ struct ControlCenter::State {
         availableEmpty->setWordWrap(true);
         availableCards->addWidget(availableEmpty);
 
-        const auto applyFilter = [items, activeEmpty = QPointer<QLabel>(activeEmpty),
+        const auto applyFilter = [items, combined, sideBySide, activeCards, availableCards, activeEmpty = QPointer<QLabel>(activeEmpty),
                                   availableEmpty = QPointer<QLabel>(availableEmpty),
                                   activeCount, availableCount,
                                   clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
             const auto query = raw.trimmed().toCaseFolded();
             if (clear)
                 clear->setVisible(!query.isEmpty());
+            if (combined) {
+                int shown = 0;
+                for (const auto &item : *items) {
+                    if (!item.card)
+                        continue;
+                    const bool match = item.haystack.contains(query);
+                    if (match) {
+                        auto *target = sideBySide && (shown % 2) ? availableCards : activeCards;
+                        ++shown;
+                        if (auto *parent = item.card->parentWidget(); parent && parent->layout())
+                            parent->layout()->removeWidget(item.card);
+                        target->addWidget(item.card);
+                    }
+                    item.card->setVisible(match);
+                }
+                if (activeEmpty) {
+                    activeEmpty->setText(QStringLiteral("No matching widgets."));
+                    activeEmpty->setVisible(shown == 0);
+                }
+                if (availableEmpty)
+                    availableEmpty->hide();
+                return;
+            }
             int shownActive = 0;
             int shownAvailable = 0;
             for (const auto &item : *items) {
@@ -10935,7 +11310,7 @@ struct ControlCenter::State {
     {
         return selectedPlugin == QStringLiteral("landrop") ||
             (pluginEnabled(selectedPlugin) && (selectedPlugin == QStringLiteral("chrome-companion") ||
-                selectedPlugin == converterPluginId ||
+                selectedPlugin == converterPluginId || selectedPlugin == downloadId ||
                 selectedPlugin == screenToolsPluginId ||
                 selectedPlugin == peripheralBatteryPluginId ||
                 (selectedPlugin == QStringLiteral("desktop-lyrics") && desktopLyrics)));
@@ -11129,6 +11504,13 @@ struct ControlCenter::State {
             }
             buttons->addStretch();
             package->addWidget(actions);
+        }
+        if (entry.id == downloadId && sideCards) {
+            if (auto *api = downloads())
+                downloadPreferences(sideCards, api);
+            else
+                addPluginDescription(package, QStringLiteral("Could not load the downloader. Reinstall the plugin."));
+            return;
         }
         if (entry.id == converterPluginId) {
             addConverterPackage(package);
