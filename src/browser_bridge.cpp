@@ -274,6 +274,7 @@ QJsonObject BrowserBridge::snapshot(const QJsonObject &body)
     if (repeat >= 0 && repeat <= 2)
         track.repeatMode = repeat;
     track.seek = body.value(QStringLiteral("seek")).toBool();
+    track.next = body.value(QStringLiteral("next")).toBool();
     track.previous = body.value(QStringLiteral("previous")).toBool();
     if (track.tab.isEmpty() || !videoId(track.id) || track.title.isEmpty()
         || (track.provider != QStringLiteral("YouTube") && track.provider != QStringLiteral("YouTube Music")))
@@ -330,7 +331,7 @@ QJsonObject BrowserBridge::snapshot(const QJsonObject &body)
         || prior->album != track.album || prior->queue != track.queue || prior->favorite != track.favorite
         || prior->playing != track.playing || prior->canSetPlaying != track.canSetPlaying
         || prior->shuffle != track.shuffle || prior->repeatMode != track.repeatMode
-        || prior->seek != track.seek || prior->previous != track.previous || prior->waveform != track.waveform
+        || prior->seek != track.seek || prior->previous != track.previous || prior->next != track.next || prior->waveform != track.waveform
         || prior->waveformDuration != track.waveformDuration || prior->duration != track.duration
         || prior->position != track.position;
     if (tracks.size() < 32 || tracks.contains(track.tab))
@@ -420,7 +421,9 @@ void BrowserBridge::control(const BrowserTrack &track, MediaCommand command)
         return;
     }
     QString action;
-    if (command == MediaCommand::Previous)
+    if (command == MediaCommand::Next && track.next)
+        action = QStringLiteral("next");
+    else if (command == MediaCommand::Previous)
         action = QStringLiteral("previous");
     else if (command == MediaCommand::Shuffle)
         action = QStringLiteral("shuffle");

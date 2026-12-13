@@ -7,6 +7,7 @@
 #include "startup.h"
 #include "update_installer.h"
 
+#include "idle_memory.h"
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
@@ -62,6 +63,7 @@ int main(int argc, char *argv[])
     }
 
     QApplication app(argc, argv);
+    QPixmapCache::setCacheLimit(4096); // KiB
     configureApplicationIdentity();
     if (argument == "--sign-in" && !signInLaunchAllowed())
         return 0;
@@ -79,6 +81,7 @@ int main(int argc, char *argv[])
     app.setQuitOnLastWindowClosed(false);
     app.setWindowIcon(QIcon(QStringLiteral(":/assets/WinLook.ico")));
     QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Nunito.ttf"));
+    QFontDatabase::addApplicationFont(QStringLiteral(":/assets/Inter.ttf"));
     QSettings settings;
     const auto currentVersion = app.applicationVersion();
     const auto versionKey = QStringLiteral("Updates/LastRunVersion");
@@ -138,11 +141,14 @@ int main(int argc, char *argv[])
     auto *themes = menu.addMenu(QStringLiteral("Appearance"));
     auto *themeGroup = new QActionGroup(themes);
     const auto savedTheme = settings.value(QStringLiteral("Island/Theme"), QStringLiteral("System")).toString();
-    for (const auto &theme : {QStringLiteral("System"), QStringLiteral("Light"), QStringLiteral("Dark")}) {
+    for (const auto &theme : {QStringLiteral("System"), QStringLiteral("Light"), QStringLiteral("Dark"), QStringLiteral("True Black")}) {
         auto *action = themes->addAction(theme);
         themeGroup->addAction(action);
         action->setCheckable(true);
         action->setChecked(theme == savedTheme);
+        QObject::connect(&island, &ControlCenter::themeChanged, action, [action, theme](const QString &current) {
+            action->setChecked(theme == current);
+        });
         QObject::connect(action, &QAction::triggered, &island, [&island, theme] { island.setTheme(theme); });
     }
     QObject::connect(&tray, &QSystemTrayIcon::activated, &island, [&](QSystemTrayIcon::ActivationReason reason) {
@@ -449,6 +455,21 @@ int main(int argc, char *argv[])
     QTimer timeline;
     timeline.setInterval(160);
     QObject::connect(&timeline, &QTimer::timeout, &island, &ControlCenter::tick);
+    // Run after deleteLater has disposed of the panel. A busy plugin gets
+    // another chance after completion without keeping an idle poll running.
+    IdleMemory idleMemory;
+    QTimer reclaim;
+    reclaim.setSingleShot(true);
+    reclaim.setTimerType(Qt::VeryCoarseTimer);
+    QObject::connect(&reclaim, &QTimer::timeout, &app, [&] {
+        if (island.isExpanded())
+            return;
+        if (!island.releaseIdleResources()) {
+            reclaim.start(30000);
+            return;
+        }
+        idleMemory.trim();
+    });
     QTimer controlIdle;
     controlIdle.setSingleShot(true);
     controlIdle.setInterval(16000);
@@ -462,12 +483,15 @@ int main(int argc, char *argv[])
             displaysReady = false;
             QMetaObject::invokeMethod(displays, &BrightnessWorker::shutdown, Qt::QueuedConnection);
         }
+        island.releaseIdlePanel();
+        reclaim.start(4000);
         if (systemThread.isRunning() && !island.isVisible())
             QMetaObject::invokeMethod(system, &SystemWorker::releaseIdleControls, Qt::QueuedConnection);
         if (radioThread.isRunning())
             QMetaObject::invokeMethod(radios, &SystemWorker::shutdown, Qt::QueuedConnection);
     });
     QObject::connect(&island, &ControlCenter::panelOpened, &app, [&] {
+        reclaim.stop();
         controlIdle.stop();
         refreshSound();
         if (displaysReady)
@@ -487,6 +511,8 @@ int main(int argc, char *argv[])
     });
     tray.show();
     island.show();
+    if (!island.isExpanded())
+        controlIdle.start();
     if (upgraded) {
         ReleaseUpdate installed;
         installed.version = currentVersion;

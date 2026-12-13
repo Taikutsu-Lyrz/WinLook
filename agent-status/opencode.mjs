@@ -15,8 +15,8 @@ export async function WinLookAgentStatus({ client, directory }) {
         const { state = "closed", ...activity } = sessions.get(id) ?? {};
         status.publish("OpenCode", id, directory, request?.state ?? state, {
             ...activity, processId: process.pid, windowsTerminal: Boolean(process.env.WT_SESSION),
-            ...(request?.token ? { token: request.token, detail: request.detail,
-                questions: request.questions, replyFailed: request.replyFailed } : {}),
+            ...(request ? { token: request.token, detail: request.detail,
+                alwaysScope: request.alwaysScope, questions: request.questions, replyFailed: request.replyFailed } : {}),
         });
     };
 
@@ -39,7 +39,7 @@ export async function WinLookAgentStatus({ client, directory }) {
             if (message?.info?.role !== "assistant" || message.info.time?.created < session.started ||
                 !Number.isFinite(message.info.time?.created)) return;
             if (message.info.error) {
-                session.state = message.info.error.name === "MessageAbortedError" ? "interrupted" : "error";
+                session.state = status.terminalError(message.info.error);
             } else {
                 session.preview = (message.parts ?? []).filter(part => part.type === "text" &&
                     !part.synthetic && !part.ignored && typeof part.text === "string")
@@ -57,14 +57,20 @@ export async function WinLookAgentStatus({ client, directory }) {
         const request = [...pending.values()].find(item => item.token && file === item.token + ".json");
         const target = path.join(replies, file);
         if (!request) return;
+        if (request.inFlight) return;
         let command;
         try {
             const fd = fs.openSync(target, "r");
+            let identity;
             try {
-                if (fs.fstatSync(fd).size > 20000) return;
+                const fileStat = fs.fstatSync(fd, { bigint: true });
+                if (fileStat.size > 20000n) return;
+                identity = [fileStat.ino, fileStat.birthtimeNs, fileStat.mtimeNs, fileStat.size].join(":");
+                if (identity === request.consumedFile) return;
                 command = JSON.parse(fs.readFileSync(fd, "utf8"));
             } finally { fs.closeSync(fd); }
-            if (command.token !== request.token || request.inFlight) return;
+            if (command?.token !== request.token) return;
+            request.consumedFile = identity;
             request.inFlight = true;
         } catch {
             request.inFlight = false;
@@ -77,10 +83,20 @@ export async function WinLookAgentStatus({ client, directory }) {
         try {
             let result;
             if (request.state === "approval") {
-                if (!["once", "reject"].includes(command.decision)) throw new Error();
-                result = await client.postSessionIdPermissionsPermissionId({
-                    path: { id: request.session, permissionID: request.id },
-                    query: { directory }, body: { response: command.decision } });
+                if (!["once", "reject"].includes(command.decision) &&
+                    !(command.decision === "always" && request.alwaysScope)) throw new Error();
+                if (client.permission?.reply) {
+                    result = await client.permission.reply({ requestID: request.id, directory, reply: command.decision });
+                } else if (client.postSessionIdPermissionsPermissionId) {
+                    result = await client.postSessionIdPermissionsPermissionId({
+                        path: { id: request.session, permissionID: request.id },
+                        query: { directory }, body: { response: command.decision } });
+                } else {
+                    result = await client._client.post({
+                        url: "/permission/{requestID}/reply", path: { requestID: request.id },
+                        query: { directory }, body: { reply: command.decision },
+                        headers: { "Content-Type": "application/json" } });
+                }
             } else {
                 const answers = command.answers;
                 if (command.decision !== "answer" || !Array.isArray(answers) ||
@@ -96,25 +112,37 @@ export async function WinLookAgentStatus({ client, directory }) {
                     url: "/question/{requestID}/reply", path: { requestID: request.id },
                     query: { directory }, body: { answers }, headers: { "Content-Type": "application/json" } });
             }
-            if (result?.error || result?.response?.ok === false) throw new Error();
+            if (result?.error || result?.data === false || result?.response?.ok === false) throw new Error();
             if (pending.get(request.id) === request) pending.delete(request.id);
         } catch {
             request.replyFailed = true;
         } finally {
             try { fs.rmSync(target, { force: true }); } catch {}
             request.inFlight = false;
+            updateReplyPoll();
             write(request.session);
         }
     }
 
-    let watcher;
-    function watchReplies() {
-        if (watcher) return true;
-        try {
-            watcher = fs.watch(replies, { persistent: false }, (_, file) => receive(file));
-            watcher.on("error", () => { watcher?.close(); watcher = undefined; });
-            return true;
-        } catch { return false; }
+    let replyPoll;
+    function updateReplyPoll() {
+        const live = [...pending.values()].some(request => request.token);
+        if (!live) {
+            clearInterval(replyPoll);
+            replyPoll = undefined;
+        } else if (!replyPoll) {
+            // WinLook publishes via an atomic rename; Windows directory notifications may miss it.
+            // Poll only known live tokens, never scan or replay files from interrupted sessions.
+            replyPoll = setInterval(() => {
+                for (const request of pending.values())
+                    if (request.token) receive(request.token + ".json");
+            }, 150);
+            replyPoll.unref();
+        }
+    }
+
+    function replyDirectoryReady() {
+        try { return fs.statSync(replies).isDirectory(); } catch { return false; }
     }
 
     return {
@@ -149,10 +177,14 @@ export async function WinLookAgentStatus({ client, directory }) {
                     session.title = title;
                 }
                 break;
-            case "session.error":
-                sessions.set(id, { title: session?.title, started: session?.started, finished: Date.now(),
-                    state: data.error?.name === "MessageAbortedError" ? "interrupted" : "error" });
+            case "session.error": {
+                for (const [requestId, request] of pending)
+                    if (request.session === id) pending.delete(requestId);
+                const state = status.terminalError(data.error);
+                const finished = state === session?.state && session.finished ? session.finished : Date.now();
+                sessions.set(id, { title: session?.title, started: session?.started, finished, state });
                 break;
+            }
             case "session.deleted":
                 sessions.delete(id);
                 for (const [requestId, request] of pending)
@@ -173,14 +205,27 @@ export async function WinLookAgentStatus({ client, directory }) {
                     request.questions = data.questions.map(item => ({ question: item.question,
                         multiple: item.multiple === true, custom: item.custom !== false,
                         options: item.options.map(option => option.label) }));
-                } else if (!question && client.postSessionIdPermissionsPermissionId && typeof data.permission === "string" &&
+                } else if (!question && typeof data.permission === "string" &&
                            Array.isArray(data.patterns) && data.patterns.length && data.patterns.every(pattern => typeof pattern === "string")) {
                     const command = data.metadata?.command;
                     const detail = [data.permission, ...data.patterns, typeof command === "string" ? command : ""]
                         .filter(Boolean).join("\n");
-                    if (detail.length <= 2000) request.detail = detail;
+                    if (detail.length <= 2000) {
+                        request.detail = detail;
+                        if (Array.isArray(data.always) && data.always.length &&
+                            data.always.every(pattern => typeof pattern === "string" && pattern.trim()) &&
+                            data.always.join("\n").length <= 1000)
+                            request.alwaysScope = data.always.join("\n");
+                    }
                 }
-                if ((request.detail || request.questions) && watchReplies()) {
+                const previous = pending.get(request.id);
+                if (previous?.session === request.session && previous.state === request.state &&
+                    previous.detail === request.detail && previous.alwaysScope === request.alwaysScope &&
+                    JSON.stringify(previous.questions) === JSON.stringify(request.questions) && previous.token) {
+                    break;
+                }
+                const canRespond = client.permission?.reply || client.postSessionIdPermissionsPermissionId || client._client?.post;
+                if (((request.detail && canRespond) || request.questions) && replyDirectoryReady()) {
                     request.token = randomBytes(16).toString("hex");
                 }
                 pending.set(data.id, request);
@@ -194,6 +239,7 @@ export async function WinLookAgentStatus({ client, directory }) {
             default:
                 return;
             }
+            updateReplyPoll();
             write(id);
         },
     };

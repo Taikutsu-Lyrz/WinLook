@@ -25,3 +25,7 @@ WinLook's license applies to its original code. Bundled components retain their 
 Thanks to [Faridoon Yoldash](https://github.com/FYoldash) for the downloader engine and filter and sort features in [PR #2](https://github.com/Taikutsu-Lyrz/WinLook/pull/2). External tools are provided by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg Builds](https://github.com/yt-dlp/FFmpeg-Builds).
 
 WinLook downloads the command-line tools only on request. Their upstream licenses apply to the downloaded binaries.
+
+## Inter
+
+[Inter](https://github.com/rsms/inter) by the Inter Project Authors is distributed under the [SIL Open Font License 1.1](assets/Inter-OFL.txt).

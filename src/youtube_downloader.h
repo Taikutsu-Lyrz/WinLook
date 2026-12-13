@@ -54,6 +54,26 @@ public:
     int toolProgress() const override;
     void installYtDlp() override;
     void installFfmpeg() override;
+    // Host-side setup only; keep DownloadEngine's published vtable unchanged.
+    enum class Tool { YtDlp, Ffmpeg, Deno };
+    enum class ToolSource { Missing, Managed, Custom, System };
+    struct ToolInfo {
+        Tool tool = Tool::YtDlp;
+        ToolSource source = ToolSource::Missing;
+        QString path;
+        QString version;
+        QString runtimeName;
+        bool incomplete = false;
+    };
+    static constexpr Tool allTools[] = {Tool::YtDlp, Tool::Ffmpeg, Tool::Deno};
+    QList<Tool> missingTools() const;
+    ToolInfo toolInfo(Tool tool) const;
+    void installTool(Tool tool);
+    bool removeManagedTool(Tool tool);
+    void installDeno();
+    static bool hasFfprobe(const QString &ffmpegExecutable);
+    static QStringList managedFiles(Tool tool);
+    static void removeStaleTempFiles();
     void cancelToolInstall() override;
     bool removeManagedTools() override;
 
@@ -73,6 +93,7 @@ signals:
     void progressChanged(const MediaDownloadProgress &progress);
     void downloadFinished(bool ok, const MediaDownloadRecord &record, const QString &error);
     void toolInstallFinished(bool ok, const QString &toolName, const QString &message);
+    void toolInfoChanged();
 
 private:
     struct State;

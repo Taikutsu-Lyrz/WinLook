@@ -5,7 +5,7 @@ const crypto = require("node:crypto");
 const folder = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "WinLook", "AgentStatus");
 const sessionKey = (client, session) => crypto.createHash("sha256").update(client + "\0" + session).digest("hex");
 const clientIds = new Map([["Codex", "codex"], ["Claude Code", "claude"],
-    ["OpenCode", "opencode"], ["DeepSeek Harness", "deepseek"]]);
+    ["OpenCode", "opencode"], ["Cursor", "cursor"], ["DeepSeek Harness", "deepseek"]]);
 
 function connected(client) {
     const id = clientIds.get(client);
@@ -57,4 +57,18 @@ function toolActivity(name) {
     return "Using a tool";
 }
 
-module.exports = { folder, publish, connected, sessionKey, previousStatus, toolActivity };
+// Only call this with structured error events, never tool output or assistant text.
+function terminalError(error) {
+    const items = [error, error?.data, error?.cause, error?.data?.error, error?.data?.cause];
+    for (const value of items) {
+        if (!value || typeof value !== "object") continue;
+        const code = String(value.code ?? value.type ?? value.codex_error_info ?? "");
+        const msg = typeof value.message === "string" ? value.message.slice(0, 2048) : "";
+        if (/^(usage_limit_(?:exceeded|reached)|insufficient_quota|quota_exceeded|quota_exhausted|billing_hard_limit_reached)$/i.test(code) ||
+            /(?:(?:hit|reached|exceeded) your usage limit|usage limit (?:has been )?(?:hit|reached|exceeded)|insufficient quota|exceeded your current quota|quota (?:is )?(?:exceeded|exhausted))/i.test(msg))
+            return "usage_limit";
+    }
+    return items.some(value => value?.name === "MessageAbortedError") ? "interrupted" : "error";
+}
+
+module.exports = { folder, publish, connected, sessionKey, previousStatus, toolActivity, terminalError };

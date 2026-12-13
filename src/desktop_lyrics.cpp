@@ -1127,7 +1127,10 @@ QVector<DesktopLyrics::Line> DesktopLyrics::parseTtml(const QByteArray &contents
                 while (last > word.start && line.text[last - 1].isSpace())
                     --last;
                 word.length = int(last - word.start);
-                if (word.length > 0)
+                // Inner spans close first. A phrase enclosing timed syllables must
+                // not paint a second, slower highlight over those same glyphs.
+                const bool hasTimedChild = !line.words.isEmpty() && line.words.last().start >= word.start;
+                if (word.length > 0 && !hasTimedChild)
                     line.words.push_back(word);
             }
             if (depth == paragraph) {
@@ -1346,6 +1349,31 @@ QVector<DesktopLyrics::Line> DesktopLyrics::prepareTimeline(QVector<Line> lines)
     std::stable_sort(lines.begin(), lines.end(), [](const Line &a, const Line &b) {
         return a.time == b.time ? a.text.isEmpty() && !b.text.isEmpty() : a.time < b.time;
     });
+    // Backing vocals can have earlier timestamps than the words before them.
+    // Keep the sweep in reading order and reserve a short finish for late tails
+    // that would otherwise still be grey when the next cue replaces this row.
+    for (qsizetype i = 0; i < lines.size(); ++i) {
+        auto &line = lines[i];
+        if (line.words.isEmpty())
+            continue;
+        const auto next = i + 1 < lines.size() ? lines[i + 1].time : qint64(-1);
+        auto deadline = next > line.time ? next : line.end;
+        if (deadline > line.time) {
+            const auto slot = qMin<qint64>(80, (deadline - line.time) / (line.words.size() * 2 + 1));
+            for (auto it = line.words.rbegin(); it != line.words.rend(); ++it) {
+                it->end = qMin(it->end, deadline);
+                if (it->begin >= deadline)
+                    it->begin = deadline - slot;
+                deadline -= slot;
+            }
+        }
+        auto earliest = line.time;
+        for (auto &word : line.words) {
+            word.begin = qMax(word.begin, earliest);
+            word.end = qMax(word.begin, word.end);
+            earliest = word.begin;
+        }
+    }
     return lines;
 }
 
@@ -2286,6 +2314,34 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         const auto hue = wallpaperColor.hsvHueF();
         const QColor glowInk = QColor::fromHsvF(hue < 0 ? .71f : hue, lightWallpaper ? .48f : .34f,
                                                  lightWallpaper ? .48f : 1.0f);
+        // QTextLayout selection clips can leak the base ink into a later row
+        // at fractional Windows scaling. Paint the already-shaped character
+        // ranges directly, keeping the layout's positions and bidi ordering.
+        const auto drawRanges = [&](QPainter &target, QPointF at, const QList<QTextLayout::FormatRange> &ranges) {
+            if (ranges.isEmpty() || layout.lineCount() == 1) {
+                layout.draw(&target, at, ranges);
+                return;
+            }
+            const auto base = target.pen().brush();
+            const auto drawSpan = [&](int start, int end, const QBrush &brush) {
+                if (start >= end || (brush.style() == Qt::SolidPattern && !brush.color().alpha()))
+                    return;
+                target.setPen(QPen(brush, 1));
+                const auto runs = layout.glyphRuns(start, end - start);
+                for (const auto &run : runs)
+                    target.drawGlyphRun(at, run);
+            };
+            target.save();
+            int cursor = 0;
+            for (const auto &range : ranges) {
+                drawSpan(cursor, range.start, base);
+                const int end = range.start + range.length;
+                drawSpan(qMax(cursor, range.start), end, range.format.foreground());
+                cursor = qMax(cursor, end);
+            }
+            drawSpan(cursor, int(line.text.size()), base);
+            target.restore();
+        };
         const auto drawGlow = [&](const QRectF &lit, qreal intensity, const QList<QTextLayout::FormatRange> &selection) {
             if (intensity <= .02 || lit.isEmpty())
                 return;
@@ -2298,7 +2354,7 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
             maskPainter.translate(-area.topLeft());
             maskPainter.setClipRect(lit);
             maskPainter.setPen(selection.isEmpty() ? Qt::white : Qt::transparent);
-            layout.draw(&maskPainter, origin, selection);
+            drawRanges(maskPainter, origin, selection);
             maskPainter.end();
             painter.setOpacity(opacity * intensity);
             painter.drawImage(area, tintBlurredMask(mask, glowInk));
@@ -2320,13 +2376,24 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         };
         QVector<Emphasis> emphasis;
         if (timed) {
+            // Completed text uses the normal ink on every visual row. Only future
+            // words and the moving edge need an override, even after a line wraps.
+            QTextCharFormat upcoming;
+            upcoming.setForeground(dim);
+            const auto nextCue = currentLine + 1 < lines.size() ? lines[currentLine + 1].time : qint64(-1);
             for (const auto &word : line.words) {
-                if (position < word.begin)
+                auto endTime = word.end;
+                if (nextCue > word.begin)
+                    endTime = qMin(endTime, nextCue);
+                const auto duration = qMax<qint64>(0, endTime - word.begin);
+                if (position < word.begin || (position == word.begin && duration > 0)) {
+                    styles.append({word.start, word.length, upcoming});
                     continue;
-                const auto duration = word.end - word.begin;
-                const qreal fill = duration > 0 ? qBound<qreal>(0, qreal(position - word.begin) / duration, 1) : 1;
-                if (fill == 0)
-                    continue;
+                }
+                // A held note can run up to the very next line. Finish the sweep
+                // slightly early while keeping the lift and glow on the vocal clock.
+                const auto sweep = duration - qMin<qint64>(120, duration / 5);
+                const qreal fill = sweep > 0 ? qBound<qreal>(0, qreal(position - word.begin) / sweep, 1) : 1;
                 const auto elapsed = position - word.begin;
                 const bool lighting = wordLighting && animationsEnabled;
                 const qreal strength = lighting ? easeLighting(elapsed / 125.0)
@@ -2334,6 +2401,8 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
                 const qreal sustained = easeLighting((duration - 215) / 420.0);
                 const qreal lift = strength * ((hold ? 4.2 : 2.8) + (hold ? 3.0 : 1.6) * sustained);
                 const qreal glow = strength * (hold ? .93 : .70) * (.4 + .6 * sustained) * easeLighting(fill * 3);
+                if (fill >= 1 && lift <= .15)
+                    continue;
                 qreal totalWidth = 0;
                 for (int i = 0; i < layout.lineCount(); ++i) {
                     const auto part = layout.lineAt(i);
@@ -2386,9 +2455,9 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
             }
         }
         painter.setPen(shadow);
-        layout.draw(&painter, origin + QPointF(0, 2), liftedStyles);
-        painter.setPen(timed ? dim : ink);
-        layout.draw(&painter, origin, styles);
+        drawRanges(painter, origin + QPointF(0, 2), liftedStyles);
+        painter.setPen(ink);
+        drawRanges(painter, origin, styles);
 
         for (const auto &word : emphasis) {
             painter.save();
@@ -2400,8 +2469,8 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
             painter.setOpacity(opacity);
             auto liftedShadow = word.selection;
             liftedShadow.format.setForeground(shadow);
-            layout.draw(&painter, origin + QPointF(0, 2), {liftedShadow});
-            layout.draw(&painter, origin, {word.selection});
+            drawRanges(painter, origin + QPointF(0, 2), {liftedShadow});
+            drawRanges(painter, origin, {word.selection});
             painter.restore();
         }
         painter.restore();
@@ -2422,8 +2491,15 @@ void DesktopLyrics::paintEvent(QPaintEvent *event)
         const qreal delay = motion == Motion::Staggered ? std::pow(1 - lag, 3) : 1 - ease;
         drawContext(currentLine - 1, previousRow.translated(0, springScroll ? 20 * delay : 0),
                     .48 + .18 * ease, softFocus);
+        qreal preview = 0;
+        if (currentLine + 1 < lines.size()) {
+            const auto &next = lines[currentLine + 1];
+            const auto lead = qMin<qint64>(320, (next.time - lines[currentLine].time) / 3);
+            if (!next.text.isEmpty() && lead > 0 && position > next.time - lead)
+                preview = easeLighting(1 - qreal(next.time - position) / lead);
+        }
         drawContext(currentLine + 1, nextRow.translated(0, springScroll ? 21 * delay : 0),
-                    .44 + .27 * ease, softFocus);
+                    .44 + .27 * ease + .29 * preview, softFocus);
     }
     if (compact && inMotion && outgoingLine >= 0)
         drawMain(lines[outgoingLine], activeRow, activeSize, 1 - ease, 1, 0, false, false, 0);

@@ -24,6 +24,10 @@ Press **Ctrl+Alt+Space** from any app to reveal the compact pill on the displays
 
 Enable **Open Control center directly** in **Pill shortcut** to open the expanded panel in one keypress. Press the shortcut again to collapse it.
 
+Choose **System**, **Light**, **Dark**, or **True Black** under **All settings → Window and sound → Appearance** or from the tray menu. **Hide idle pill** is independent of the color theme.
+
+When an agent and music are active together, the agent appears on the left and music on the right. Click the small agent pill to focus its window, or the small waveform to toggle playback. Drag the smaller pill toward the larger one past halfway and release to swap their sizes. Both stay on the same side. A transfer takes the leftmost slot when present.
+
 In click-to-open mode, tap the compact pill to expand Control center. Hold it to open the app or folder behind an agent update, notification, or completed transfer.
 
 | Pill visibility | Behavior |
@@ -48,6 +52,12 @@ In the same settings card, **Show when the pill is hidden** allows banners in sh
 
 To silence the bottom-right banners, choose **Set up Do not disturb** and turn it on in Windows. Alarms, calls, reminders, and priority apps follow your Windows notification settings.
 
+Turn on **Keep notification history** under **All settings → More settings → Alerts**. **View history** opens the latest saved notifications (up to 100) on this PC. Entries are shown in two columns when there’s room. Select an entry to read or delete it. The separate **Save notification message text** option is off by default and only affects future Windows notifications. Turning history off stops recording; clear history to erase existing records.
+
+## Clipboard history
+
+Open **All settings → More settings → Clipboard history** and turn on **Keep clipboard history**. The pill briefly shows the type of copy and, when Windows can identify it, the source app. The Settings page shows recent text, links, file references, and image previews in two columns when there’s room. **Details** opens within Settings, with full text or a bounded, rounded image preview. Use **Copy again**, individual deletion, or **Clear clipboard history** from the history controls. Unsupported clipboard formats are identified without storing their contents, and large images are downscaled. History is off by default and stored on this PC only. Apps can mark private copies to exclude them, but unmarked copies can still be private. Disabling history stops recording without deleting existing entries.
+
 ## Plugins
 
 In **All settings**, select **Plugins** under **More settings** to view installed and available add-ons. WinLook reads the public catalog without a GitHub sign-in. Open a plugin’s details to manage it, download an available package, or restore a bundled component. [WinLook Plugins catalog](https://github.com/Taikutsu-Lyrz/WinLook-Plugins)
@@ -57,9 +67,9 @@ In **All settings**, select **Plugins** under **More settings** to view installe
 | **LanDrop** | Shares files with LanDrop, LocalSend, and compatible Quick Share devices. Its details page includes transfer history. |
 | **Desktop Lyrics** | Displays synced lyrics and lets you adjust their appearance, placement, and timing. |
 | **Chrome companion** | Adds YouTube and YouTube Music playback data and controls after pairing. |
-| **YouTube Downloader** | Download public videos with optional yt-dlp and FFmpeg tools. |
+| **YouTube Downloader** | Download permitted public videos with guided tool setup. |
 | **File Converter** | Converts dropped files offline through a separate executable. |
-| **Agent Status** | Shows coding agent activity in the pill. Optional OpenCode replies are available from the expanded Control center. [Adapter setup](agent-status/README.md) |
+| **Agent Status** | Shows Codex, OpenCode, Claude Code, Cursor, and DeepSeek Harness activity in the pill and reports detected usage limits or interrupted runs. Review OpenCode permissions in the pill and optionally reply to Codex and Claude Code permission hooks. Answer OpenCode questions from Control center. [Adapter setup](agent-status/README.md) |
 | **Video Bookmarks** | Save your spot in videos, articles, and PDFs from the pill. |
 | **Network Meter** | Show live download and upload rates for one Windows network adapter. |
 | **Screen Tools** | Copy a pixel color with Eyedropper or select a region for offline Windows OCR. |
@@ -72,17 +82,19 @@ The default Plugins view separates **Installed** and **Available**. Choose **All
 
 ### YouTube Downloader
 
-Open **All settings → Plugins**, choose **Not installed**, and install **YouTube Downloader**. The DLL, yt-dlp and FFmpeg are separate downloads. Install yt-dlp from the downloader card, then paste a public YouTube link or select **Current video** with the paired Chrome companion. Check the link, choose an MP4 quality or MP3 bitrate, and select **Download**. Use **Cancel** to stop a job. FFmpeg is required for MP3 and for merging separate audio and video tracks.
+Open **All settings → Plugins**, choose **Not installed**, and install **YouTube Downloader**. Review the setup prompt before any missing tools are downloaded. WinLook reuses tools it finds and can install the official yt-dlp executable, FFmpeg with ffprobe, and Deno when it finds no JavaScript runtime. The official yt-dlp executable already includes its JavaScript helper scripts. WinLook checks SHA-256 and uses a per-user folder without changing PATH. The plugin page has a **Dependencies** card that lists yt-dlp, FFmpeg with ffprobe, and the JavaScript runtime. For each one it shows what it does, whether it's installed, its version, and whether WinLook manages it. Use **Install all missing** to set everything up in one step, or install, update, remove, or show each tool individually. Tools installed by other apps are detected and left alone. If setup is canceled or interrupted, completed tools are kept and the rest can be installed later. Until setup is finished, the downloader's main button reads **Set up downloader**. Paste a public YouTube link or select **Current video** with the paired Chrome companion. Check the link, choose an MP4 quality or MP3 bitrate, and select **Download**. Use **Cancel** to stop a job. FFmpeg is required for MP3 and for merging separate audio and video tracks.
+
+Collapse the panel to follow a video download in the pill. WinLook shows the connection status, download percentage when available, and processing stage. Select **Cancel** to stop the download. Click **Download complete** to open the saved media file.
 
 The plugin checks tool downloads against upstream SHA-256 checksums. A supported JavaScript runtime such as Node.js or Deno can make additional formats available. The companion supplies a video ID. WinLook never requests browser cookies. YouTube may require sign-in or restrict a format. In those cases, use YouTube’s own playback or download options. Only save media you have permission to download.
 
 In plugin details, choose a folder, opt into playlists, manage metadata, clear local download history or remove managed tools. Removing the plugin leaves saved media alone. The default folder is **Downloads → WinLook Media**.
 
-Thanks to [Faridoon Yoldash](https://github.com/FYoldash) for the downloader engine and filter and sort features in [PR #2](https://github.com/Taikutsu-Lyrz/WinLook/pull/2). External tools are provided by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg Builds](https://github.com/yt-dlp/FFmpeg-Builds).
+Thanks to [Faridoon Yoldash](https://github.com/FYoldash) for the downloader engine and filter and sort features in [PR #2](https://github.com/Taikutsu-Lyrz/WinLook/pull/2). External tools are provided by [yt-dlp](https://github.com/yt-dlp/yt-dlp) [FFmpeg Builds](https://github.com/yt-dlp/FFmpeg-Builds), and [Deno](https://github.com/denoland/deno).
 
 ## Video Bookmarks
 
-1. In **All settings → Plugins**, select **Install** on Video Bookmarks. For an offline install, download `WinLookVideoBookmarks.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases) and select **Install from file**. Load or reload Chrome Companion 1.6.2 and pair it with WinLook.
+1. In **All settings → Plugins**, select **Install** on Video Bookmarks. For an offline install, download `WinLookVideoBookmarks.dll` from the [WinLook release matching your installer](https://github.com/Taikutsu-Lyrz/WinLook/releases) and select **Install from file**. Load or reload Chrome Companion 1.6.3 and pair it with WinLook.
 2. Select **Bookmark** in the pill’s **Quick Actions**. It captures a video’s current time or an article’s scroll position. When multiple background videos qualify, choose one to capture its current time. Drag or hide the tile under **All settings → Quick actions**.
 3. Open **Plugins → Video Bookmarks → View bookmarks** to reopen an item, copy its link, or edit its title, position, and note. **Undo deletion** restores the last deleted bookmark while WinLook is running.
 
@@ -145,6 +157,8 @@ Compact rates appear when the pill is idle. Sampling continues while the pill sh
 
 The extension shares playback state with WinLook over a local connection after pairing.
 
+For YouTube playback controls, use Companion 1.6.3 or later. After updating an unpacked extension, reload it in `chrome://extensions` and refresh the player tabs. **Next** uses the player or playlist. **Previous** restarts the video after five seconds of playback. Press it again near the beginning to return to the previous video when available.
+
 ## Build from source
 
 The Video Bookmarks and Network Meter plugin files are produced in the build tree under `optional-plugins/Release`. Ship them separately from the base installer. WinLook accepts plugin files produced with the same build and checks their SHA-256 before installation and loading.
@@ -181,7 +195,7 @@ WinLook and LanDrop are developed by Taikutsu Lyrz. Taikutsu Lyrz also designed 
 - **Sound.** The long slider swipe uses an original synthesized cue. Chisper’s *UI Picker Wheel Ticks* was an audio reference and appeared in earlier development builds. [Original sound on Pixabay](https://pixabay.com/sound-effects/film-special-effects-ui-picker-wheel-ticks-634806/) · [Pixabay Content License](https://pixabay.com/service/terms/#license)
 - **Quick Share.** The runtime includes digitaldanis’s MultiDrop, distributed by its authors under GPL-3.0-or-later. [MultiDrop](https://github.com/digitaldanis/multidrop)
 - **Desktop lyrics.** BetterLyrics by jayfunc and contributors served as a reference. Optional online lookups use LRCLIB, LyricsPlus, Apple’s catalog, and Zarz-LRC. [BetterLyrics](https://github.com/jayfunc/BetterLyrics) · [LRCLIB](https://lrclib.net/docs) · [LyricsPlus](https://github.com/ibratabian17/lyricsplus) · [Zarz-LRC](https://lyrics.zarz.moe/)
-- **Weather and typography.** Open-Meteo provides the weather data. The Nunito Project Authors distribute Nunito under the SIL Open Font License. [Open-Meteo](https://open-meteo.com/) · [Nunito](https://github.com/googlefonts/nunito) · [Font license](assets/Nunito-OFL.txt)
+- **Weather and typography.** Open-Meteo provides the weather data. WinLook uses [Inter](https://github.com/rsms/inter) for interface text and Nunito for additional display styles. Both use the SIL Open Font License. [Inter license](assets/Inter-OFL.txt) · [Open-Meteo](https://open-meteo.com/) · [Nunito](https://github.com/googlefonts/nunito) · [Font license](assets/Nunito-OFL.txt)
 
 Third-party components retain their own licenses. See [third-party notices and source links](THIRD_PARTY.md) and the [release checklist](RELEASING.md).
 

@@ -59,9 +59,9 @@ $helper = Join-Path $PWD 'build/deps/LanDrop'
 
 $publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
 New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
-$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.9'
+$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.10'
 $digests = [ordered]@{
-    'WinLookDownloader.dll' = '357c818d2c99c84f3e7e5cf6d419625dc9faeabcb34090df7bd6473b5c44e759'
+    'WinLookDownloader.dll' = 'e364c7573ed21529de38c4727224845e5f85f33828e465a224f7b7654cf72acf'
     'WinLookVideoBookmarks.dll' = '962a1593c7fce72044e4f04221286f00639e5d2edb397b0570cded5a94c9e6b8'
     'WinLookNetworkMeter.dll' = '3314194c874831bb5c2fcac30272feaf162c79c386a25a84b6a02befff618b15'
     'WinLookScreenTools.dll' = '979ad300c182d9087ced0e8ad23777671f8346fbffad65770f1144a1b4d61d7b'

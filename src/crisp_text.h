@@ -26,7 +26,7 @@ inline void setCrispFontRendering(QFont &font)
 
 inline QFont uiFont(int pixels, QFont::Weight weight = QFont::Normal)
 {
-    QFont font(QStringLiteral("Nunito"));
+    QFont font(QStringLiteral("Inter"));
     font.setPixelSize(qMax(13, pixels));
     font.setWeight(pixels <= 11 && weight == QFont::Normal ? QFont::DemiBold : weight);
     setCrispFontRendering(font);
@@ -53,6 +53,8 @@ inline void drawCrispText(QPainter &painter, const QRectF &area, Qt::Alignment a
         const auto &font = key.first;
         const QFontMetricsF metrics(font);
         uncached = {{}, metrics.horizontalAdvance(text), (metrics.ascent() - metrics.descent()) / 2};
+        // Inter variable glyphs can contain overlapping contours.
+        uncached.path.setFillRule(Qt::WindingFill);
         uncached.path.addText(QPointF(), font, text);
         const auto cost = 128 + uncached.path.elementCount() * qsizetype(sizeof(QPainterPath::Element));
         if (cost <= runs.maxCost()) {
@@ -67,6 +69,9 @@ inline void drawCrispText(QPainter &painter, const QRectF &area, Qt::Alignment a
                    : alignment.testFlag(Qt::AlignRight) ? area.right() - run->width : area.left();
     const auto origin = pixelAligned(painter, QPointF(x, area.center().y() + run->baseline));
     painter.save();
+    // Effect painters can arrive with antialiasing disabled. These glyphs are
+    // vector paths, so TextAntialiasing alone does not smooth their edges.
+    painter.setRenderHint(QPainter::Antialiasing);
     painter.translate(origin);
     painter.fillPath(run->path, ink);
     painter.restore();
@@ -75,6 +80,8 @@ inline void drawCrispText(QPainter &painter, const QRectF &area, Qt::Alignment a
 class CrispLabel : public QLabel {
 public:
     CrispLabel(const QString &text, QColor ink) : QLabel(text), ink(std::move(ink)) {}
+
+    void elideWhenNarrow() { elide = true; }
 
     void wrapToWidth()
     {
@@ -102,7 +109,9 @@ protected:
         p.setFont(font());
         const auto area = contentsRect();
         if (!wordWrap()) {
-            drawCrispText(p, area, alignment(), text(), ink);
+            if (elide && area.width() < fontMetrics().horizontalAdvance(QStringLiteral("…")))
+                return;
+            drawCrispText(p, area, alignment(), elide ? fontMetrics().elidedText(text(), Qt::ElideRight, area.width()) : text(), ink);
             return;
         }
 
@@ -145,6 +154,7 @@ private:
 
     QColor ink;
     bool breakLongWords = false;
+    bool elide = false;
 };
 
 class CrispToolButton : public QToolButton {

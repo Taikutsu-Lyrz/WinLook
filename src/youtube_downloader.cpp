@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,6 +18,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -29,6 +31,25 @@ namespace {
 constexpr auto pluginPrefix = "Plugins/youtube-downloader/";
 constexpr qint64 maxYtDlpBytes = 128 * 1024 * 1024;
 constexpr qint64 maxFfmpegZipBytes = 320 * 1024 * 1024;
+constexpr qint64 maxDenoZipBytes = 160 * 1024 * 1024;
+
+// Keep each installed binary intact on copy or disk failure.
+bool saveExtractedExecutable(const QString &source, const QString &destination)
+{
+    const QFileInfo info(source);
+    if (source.isEmpty() || !info.isFile() || info.isSymLink() || info.size() <= 0 || info.size() > maxFfmpegZipBytes)
+        return false;
+    QFile input(source);
+    QSaveFile output(destination);
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
+        return false;
+    while (!input.atEnd()) {
+        const auto chunk = input.read(64 * 1024);
+        if (chunk.isEmpty() || output.write(chunk) != chunk.size())
+            return false;
+    }
+    return output.commit();
+}
 constexpr int maxHistoryItems = 20;
 
 QString prefKey(const QString &field)
@@ -71,15 +92,15 @@ QString friendlyYtDlpError(const QString &stderrText, int exitCode)
                 return QStringLiteral("YouTube requires sign-in. Open the video in your browser to continue.");
             if (line.contains(QStringLiteral("ffmpeg"), Qt::CaseInsensitive) ||
                 line.contains(QStringLiteral("ffprobe"), Qt::CaseInsensitive))
-                return QStringLiteral("ffmpeg is required for this format. Install ffmpeg in Plugin details.");
+                return QStringLiteral("FFmpeg is required for this format. Install it under Plugins › YouTube Downloader › Dependencies.");
             if (line.contains(QStringLiteral("Requested format is not available"), Qt::CaseInsensitive)) {
                 return YouTubeDownloader::findJsRuntime().isEmpty()
-                    ? QStringLiteral("YouTube formats couldn’t be unlocked because Node.js or Deno wasn’t found. Install Node.js or Deno and try again.")
-                    : QStringLiteral("Requested format isn’t available for this video. Try ‘Best MP4’ or update yt-dlp in Settings.");
+                    ? QStringLiteral("YouTube formats couldn’t be unlocked without a JavaScript runtime. Install Deno under Plugins › YouTube Downloader › Dependencies.")
+                    : QStringLiteral("Requested format isn’t available for this video. Try ‘Best MP4’ or update yt-dlp under Dependencies.");
             }
             if (line.contains(QStringLiteral("JavaScript runtime"), Qt::CaseInsensitive) ||
                 line.contains(QStringLiteral("n challenge"), Qt::CaseInsensitive))
-                return QStringLiteral("Install Node.js or Deno so yt-dlp can decode YouTube formats.");
+                return QStringLiteral("Install a JavaScript runtime (Deno) under Dependencies so yt-dlp can decode YouTube formats.");
             if (line.contains(QStringLiteral("Private video"), Qt::CaseInsensitive))
                 return QStringLiteral("This video is private and cannot be downloaded.");
             if (line.contains(QStringLiteral("Video unavailable"), Qt::CaseInsensitive))
@@ -118,7 +139,65 @@ struct YouTubeDownloader::State {
     bool downloadActive = false;
     bool canceledByUser = false;
 
+    // Keyed by path, size, and modification time so reinstalls are probed again.
+    QHash<QString, QString> versions;
+    QSet<QString> versionProbes;
+
     State(YouTubeDownloader *owner, QSettings &settings) : owner(owner), settings(settings) {}
+
+    static QString versionKey(const QString &path)
+    {
+        const QFileInfo info(path);
+        return path.toLower() + u'|' + QString::number(info.size()) + u'|' +
+            QString::number(info.lastModified().toMSecsSinceEpoch());
+    }
+
+    QString cachedVersion(const QString &path)
+    {
+        if (path.isEmpty())
+            return {};
+        const auto key = versionKey(path);
+        if (const auto found = versions.constFind(key); found != versions.constEnd())
+            return *found;
+        if (versionProbes.contains(key))
+            return {};
+        const auto name = QFileInfo(path).completeBaseName().toLower();
+        if (name == QStringLiteral("qjs"))
+            return {};
+        versionProbes.insert(key);
+        auto *proc = new QProcess(owner);
+        QTimer::singleShot(15000, proc, [proc] { proc->kill(); });
+        QObject::connect(proc, &QProcess::finished, owner, [this, proc, key, name] {
+            versionProbes.remove(key);
+            const auto first = decodeProcessText(proc->readAllStandardOutput()).section(u'\n', 0, 0).trimmed();
+            proc->deleteLater();
+            QString version = first;
+            if (name == QStringLiteral("ffmpeg") || name == QStringLiteral("ffprobe")) {
+                version = first.section(u' ', 2, 2);
+                static const QRegularExpression release(QStringLiteral("^\\d+(\\.\\d+)*"));
+                const auto numbered = release.match(version);
+                version = numbered.hasMatch() ? numbered.captured() : version.section(u'-', 0, 1);
+            }
+            else if (name == QStringLiteral("deno"))
+                version = first.section(u' ', 1, 1);
+            if (version.startsWith(u'v'))
+                version.remove(0, 1);
+            if (version.size() > 28)
+                version = version.left(27) + QStringLiteral("…");
+            versions.insert(key, version);
+            emit owner->toolInfoChanged();
+        });
+        QObject::connect(proc, &QProcess::errorOccurred, owner, [this, proc, key](QProcess::ProcessError err) {
+            if (err != QProcess::FailedToStart)
+                return;
+            versionProbes.remove(key);
+            versions.insert(key, {});
+            proc->deleteLater();
+        });
+        proc->start(path, {name == QStringLiteral("ffmpeg") || name == QStringLiteral("ffprobe")
+            ? QStringLiteral("-version") : QStringLiteral("--version")});
+        return {};
+    }
 
     QList<MediaDownloadRecord> loadHistory() const
     {
@@ -489,12 +568,120 @@ QString YouTubeDownloader::findFfmpeg(const QString &customPath)
     return {};
 }
 
+bool YouTubeDownloader::hasFfprobe(const QString &ffmpegExecutable)
+{
+    if (ffmpegExecutable.isEmpty())
+        return false;
+    const auto probe = QDir(QFileInfo(ffmpegExecutable).absolutePath()).filePath(QStringLiteral("ffprobe.exe"));
+    return !validateExecutable(probe, QStringLiteral("ffprobe.exe")).isEmpty();
+}
+
+QList<YouTubeDownloader::Tool> YouTubeDownloader::missingTools() const
+{
+    QList<Tool> result;
+    if (ytDlpExecutable().isEmpty())
+        result.append(Tool::YtDlp);
+    if (!hasFfprobe(ffmpegExecutable()))
+        result.append(Tool::Ffmpeg);
+    if (findJsRuntime().isEmpty())
+        result.append(Tool::Deno);
+    return result;
+}
+
+QStringList YouTubeDownloader::managedFiles(Tool tool)
+{
+    switch (tool) {
+    case Tool::YtDlp: return {QStringLiteral("yt-dlp.exe")};
+    case Tool::Ffmpeg: return {QStringLiteral("ffmpeg.exe"), QStringLiteral("ffprobe.exe")};
+    case Tool::Deno: return {QStringLiteral("deno.exe")};
+    }
+    return {};
+}
+
+void YouTubeDownloader::removeStaleTempFiles()
+{
+    const QString folder = managedFolder();
+    if (folder.isEmpty() || !QDir(folder).exists())
+        return;
+    // QSaveFile leaves "<name>.XXXXXX" behind when WinLook exits mid-download.
+    static const QRegularExpression pattern(
+        QStringLiteral("^(yt-dlp|ffmpeg|ffprobe|deno)\\.exe\\.[A-Za-z0-9]{6}$"), QRegularExpression::CaseInsensitiveOption);
+    const QDir dir(folder);
+    for (const auto &name : dir.entryList(QDir::Files | QDir::Hidden | QDir::System)) {
+        if (pattern.match(name).hasMatch())
+            QFile::remove(dir.filePath(name));
+    }
+}
+
+YouTubeDownloader::ToolInfo YouTubeDownloader::toolInfo(Tool tool) const
+{
+    ToolInfo info;
+    info.tool = tool;
+    QString custom;
+    switch (tool) {
+    case Tool::YtDlp:
+        info.path = ytDlpExecutable();
+        custom = validateExecutable(customYtDlpPath(), QStringLiteral("yt-dlp.exe"));
+        break;
+    case Tool::Ffmpeg:
+        info.path = ffmpegExecutable();
+        custom = validateExecutable(customFfmpegPath(), QStringLiteral("ffmpeg.exe"));
+        info.incomplete = !info.path.isEmpty() && !hasFfprobe(info.path);
+        break;
+    case Tool::Deno: {
+        const auto spec = findJsRuntime();
+        info.path = spec.section(u':', 1, -1);
+        info.runtimeName = jsRuntimeDisplayName(spec);
+        break;
+    }
+    }
+    if (info.path.isEmpty() || info.incomplete)
+        return info;
+    const auto folder = managedFolder();
+    if (!folder.isEmpty() &&
+        QFileInfo(info.path).absolutePath().compare(QFileInfo(folder).absoluteFilePath(), Qt::CaseInsensitive) == 0)
+        info.source = ToolSource::Managed;
+    else if (!custom.isEmpty() && custom.compare(info.path, Qt::CaseInsensitive) == 0)
+        info.source = ToolSource::Custom;
+    else
+        info.source = ToolSource::System;
+    info.version = state->cachedVersion(info.path);
+    return info;
+}
+
+void YouTubeDownloader::installTool(Tool tool)
+{
+    switch (tool) {
+    case Tool::YtDlp: installYtDlp(); break;
+    case Tool::Ffmpeg: installFfmpeg(); break;
+    case Tool::Deno: installDeno(); break;
+    }
+}
+
+bool YouTubeDownloader::removeManagedTool(Tool tool)
+{
+    if (state->toolInstalling || downloading())
+        return false;
+    const QString folder = managedFolder();
+    if (folder.isEmpty() || !QDir(folder).exists())
+        return true;
+    removeStaleTempFiles();
+    bool ok = true;
+    for (const auto &file : managedFiles(tool)) {
+        const auto path = QDir(folder).filePath(file);
+        if (QFile::exists(path) && !QFile::remove(path))
+            ok = false;
+    }
+    emit stateChanged();
+    return ok;
+}
+
 QString YouTubeDownloader::findJsRuntime()
 {
     static QString cachedSpec;
     static QElapsedTimer cacheAge;
     if (!cachedSpec.isEmpty() && cacheAge.isValid() && cacheAge.elapsed() < 60'000 &&
-        QFileInfo::exists(cachedSpec.section(u':', 1))) {
+        QFileInfo::exists(cachedSpec.section(u':', 1, -1))) {
         return cachedSpec;
     }
     const auto checkCandidate = [](const QString &runtime, const QString &exeName, const QStringList &fallbacks) -> QString {
@@ -659,8 +846,8 @@ QStringList YouTubeDownloader::buildArguments(const MediaDownloadRequest &reques
                  << QStringLiteral("--merge-output-format") << QStringLiteral("mp4");
         } else {
             formatExpr = maxHeight > 0
-                ? QStringLiteral("b[height<=%1][ext=mp4]").arg(maxHeight)
-                : QStringLiteral("b[ext=mp4]");
+                ? QStringLiteral("b[height<=%1][ext=mp4]/b[height<=%1]/b").arg(maxHeight)
+                : QStringLiteral("b[ext=mp4]/b");
             args << QStringLiteral("-f") << formatExpr;
         }
         if (request.embedMetadata && hasFfmpeg)
@@ -909,6 +1096,7 @@ void YouTubeDownloader::installYtDlp()
         state->finishToolInstall(false, QStringLiteral("LOCALAPPDATA is unavailable."));
         return;
     }
+    removeStaleTempFiles();
     state->toolInstalling = true;
     state->toolName = QStringLiteral("yt-dlp");
     state->toolPercent = -1;
@@ -972,6 +1160,7 @@ void YouTubeDownloader::installFfmpeg()
         state->finishToolInstall(false, QStringLiteral("LOCALAPPDATA is unavailable."));
         return;
     }
+    removeStaleTempFiles();
     state->toolInstalling = true;
     state->toolName = QStringLiteral("ffmpeg");
     state->toolPercent = -1;
@@ -1035,8 +1224,9 @@ void YouTubeDownloader::installFfmpeg()
                 auto *tar = new QProcess(this);
                 state->extractProcess = tar;
                 connect(tar, &QProcess::finished, this, [this, tar, folder, staging, extractDir](int code, QProcess::ExitStatus exit) {
-                    if (state->extractProcess == tar)
-                        state->extractProcess.clear();
+                    if (state->extractProcess != tar)
+                        return;
+                    state->extractProcess.clear();
                     tar->deleteLater();
                     if (!state->toolInstalling)
                         return;
@@ -1045,28 +1235,32 @@ void YouTubeDownloader::installFfmpeg()
                         return;
                     }
                     QDir().mkpath(folder);
-                    bool copiedFfmpeg = false;
+                    QString ffmpeg, ffprobe;
                     QDirIterator it(extractDir, QStringList{QStringLiteral("ffmpeg.exe"), QStringLiteral("ffprobe.exe")},
-                                    QDir::Files, QDirIterator::Subdirectories);
+                                    QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
                     while (it.hasNext()) {
-                        const QString src = it.next();
-                        const QString name = QFileInfo(src).fileName();
-                        const QString dst = QDir(folder).filePath(name);
-                        QFile::remove(dst);
-                        if (QFile::copy(src, dst) && name.compare(QStringLiteral("ffmpeg.exe"), Qt::CaseInsensitive) == 0)
-                            copiedFfmpeg = true;
+                        const auto candidate = it.next();
+                        const auto name = QFileInfo(candidate).fileName();
+                        if (name.compare(QStringLiteral("ffmpeg.exe"), Qt::CaseInsensitive) == 0)
+                            ffmpeg = candidate;
+                        else if (name.compare(QStringLiteral("ffprobe.exe"), Qt::CaseInsensitive) == 0)
+                            ffprobe = candidate;
                     }
-                    if (!copiedFfmpeg) {
-                        state->finishToolInstall(false, QStringLiteral("ffmpeg.exe wasn’t found inside the archive."));
+                    if (ffmpeg.isEmpty() || ffprobe.isEmpty()) {
+                        state->finishToolInstall(false, QStringLiteral("The FFmpeg archive must contain ffmpeg.exe and ffprobe.exe."));
                         return;
                     }
-                    state->finishToolInstall(true, QStringLiteral("ffmpeg is installed and verified."));
+                    if (!saveExtractedExecutable(ffmpeg, QDir(folder).filePath(QStringLiteral("ffmpeg.exe"))) ||
+                        !saveExtractedExecutable(ffprobe, QDir(folder).filePath(QStringLiteral("ffprobe.exe")))) {
+                        state->finishToolInstall(false, QStringLiteral("Could not save FFmpeg and ffprobe. Check free disk space and retry."));
+                        return;
+                    }
+                    state->finishToolInstall(true, QStringLiteral("FFmpeg and ffprobe are installed and verified."));
                 });
                 connect(tar, &QProcess::errorOccurred, this, [this, tar](QProcess::ProcessError err) {
-                    if (err != QProcess::FailedToStart)
+                    if (err != QProcess::FailedToStart || state->extractProcess != tar)
                         return;
-                    if (state->extractProcess == tar)
-                        state->extractProcess.clear();
+                    state->extractProcess.clear();
                     tar->deleteLater();
                     if (state->toolInstalling)
                         state->finishToolInstall(false, QStringLiteral("Windows tar.exe couldn’t start to extract ffmpeg."));
@@ -1074,6 +1268,98 @@ void YouTubeDownloader::installFfmpeg()
                 tar->start(QDir(qEnvironmentVariable("SystemRoot")).filePath(QStringLiteral("System32/tar.exe")), {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), extractDir});
             });
         });
+    });
+}
+
+void YouTubeDownloader::installDeno()
+{
+    if (state->toolInstalling || downloading())
+        return;
+    state->errorText.clear();
+    state->toolName = QStringLiteral("Deno");
+    const auto folder = managedFolder();
+    if (folder.isEmpty()) {
+        state->finishToolInstall(false, QStringLiteral("LOCALAPPDATA is unavailable."));
+        return;
+    }
+    removeStaleTempFiles();
+    state->toolInstalling = true;
+    state->toolPercent = -1;
+    state->toolMessage = QStringLiteral("Checking Deno's official GitHub release.");
+    emit stateChanged();
+    // This WinLook build targets Windows x64.
+    state->fetchJson(QUrl(QStringLiteral("https://api.github.com/repos/denoland/deno/releases/latest")),
+                     [this, folder](QJsonObject release, const QString &error) {
+        if (!error.isEmpty()) {
+            state->finishToolInstall(false, error);
+            return;
+        }
+        const auto assetName = QStringLiteral("deno-x86_64-pc-windows-msvc.zip");
+        for (const auto &value : release.value(QStringLiteral("assets")).toArray()) {
+            const auto asset = value.toObject();
+            if (asset.value(QStringLiteral("name")).toString() != assetName)
+                continue;
+            const auto digest = asset.value(QStringLiteral("digest")).toString();
+            static const QRegularExpression sha256(QStringLiteral("^sha256:([a-fA-F0-9]{64})$"));
+            const auto match = sha256.match(digest);
+            const auto url = QUrl(asset.value(QStringLiteral("browser_download_url")).toString());
+            if (!match.hasMatch() || !url.isValid() || url.scheme() != QStringLiteral("https") ||
+                url.host() != QStringLiteral("github.com") || !url.userInfo().isEmpty() ||
+                !url.path().startsWith(QStringLiteral("/denoland/deno/releases/download/")) ||
+                !url.path().endsWith(u'/' + assetName)) {
+                state->finishToolInstall(false, QStringLiteral("The official Deno download or its SHA-256 is missing."));
+                return;
+            }
+            auto staging = std::make_shared<QTemporaryDir>();
+            if (!staging->isValid()) {
+                state->finishToolInstall(false, QStringLiteral("Could not create a temporary Deno folder."));
+                return;
+            }
+            const auto zip = staging->filePath(assetName);
+            state->toolPercent = 0;
+            state->toolMessage = QStringLiteral("Downloading Deno.");
+            emit stateChanged();
+            state->downloadVerifiedFile(url, zip, match.captured(1).toLatin1(), maxDenoZipBytes,
+                [this, folder, staging, zip](const QString &downloadError) {
+                    if (!downloadError.isEmpty()) {
+                        state->finishToolInstall(false, downloadError);
+                        return;
+                    }
+                    state->toolPercent = -1;
+                    state->toolMessage = QStringLiteral("Extracting verified Deno archive.");
+                    emit stateChanged();
+                    auto *tar = new QProcess(this);
+                    state->extractProcess = tar;
+                    connect(tar, &QProcess::finished, this, [this, tar, folder, staging](int code, QProcess::ExitStatus exit) {
+                        if (state->extractProcess != tar)
+                            return;
+                        state->extractProcess.clear();
+                        tar->deleteLater();
+                        if (!state->toolInstalling)
+                            return;
+                        const auto deno = QStringLiteral("deno.exe");
+                        if (exit != QProcess::NormalExit || code != 0 ||
+                            !QDir().mkpath(folder) ||
+                            !saveExtractedExecutable(staging->filePath(deno), QDir(folder).filePath(deno))) {
+                            state->finishToolInstall(false, QStringLiteral("Could not extract or save deno.exe."));
+                            return;
+                        }
+                        state->finishToolInstall(true, QStringLiteral("Deno is installed and verified."));
+                    });
+                    connect(tar, &QProcess::errorOccurred, this, [this, tar](QProcess::ProcessError e) {
+                        if (e != QProcess::FailedToStart || state->extractProcess != tar)
+                            return;
+                        state->extractProcess.clear();
+                        tar->deleteLater();
+                        if (state->toolInstalling)
+                            state->finishToolInstall(false, QStringLiteral("Windows tar.exe could not start to extract Deno."));
+                    });
+                    tar->start(QDir(qEnvironmentVariable("SystemRoot")).filePath(QStringLiteral("System32/tar.exe")),
+                               {QStringLiteral("-xf"), zip, QStringLiteral("-C"), staging->path(), QStringLiteral("deno.exe")});
+                });
+            return;
+        }
+        state->finishToolInstall(false, QStringLiteral("The latest Deno release does not provide a Windows x64 ZIP."));
     });
 }
 
@@ -1100,11 +1386,14 @@ bool YouTubeDownloader::removeManagedTools()
     const QString folder = managedFolder();
     if (folder.isEmpty() || !QDir(folder).exists())
         return true;
+    removeStaleTempFiles();
     bool ok = true;
-    for (const auto &file : {QStringLiteral("yt-dlp.exe"), QStringLiteral("ffmpeg.exe"), QStringLiteral("ffprobe.exe")}) {
-        const auto path = QDir(folder).filePath(file);
-        if (QFile::exists(path) && !QFile::remove(path))
-            ok = false;
+    for (const auto tool : allTools) {
+        for (const auto &file : managedFiles(tool)) {
+            const auto path = QDir(folder).filePath(file);
+            if (QFile::exists(path) && !QFile::remove(path))
+                ok = false;
+        }
     }
     emit stateChanged();
     return ok;
@@ -1139,13 +1428,13 @@ bool YouTubeDownloader::startDownload(const MediaDownloadRequest &request)
     }
     const QString ytDlp = ytDlpExecutable();
     if (ytDlp.isEmpty()) {
-        state->errorText = QStringLiteral("yt-dlp isn’t installed yet. Select Install yt-dlp first.");
+        state->errorText = QStringLiteral("yt-dlp isn’t installed yet. Select Set up downloader first.");
         emit stateChanged();
         return false;
     }
     const QString ffmpeg = ffmpegExecutable();
     if (request.format == MediaDownloadFormat::AudioMp3 && ffmpeg.isEmpty()) {
-        state->errorText = QStringLiteral("ffmpeg is required for MP3 downloads. Select Install ffmpeg.");
+        state->errorText = QStringLiteral("FFmpeg is required for MP3 downloads. Select Set up downloader first.");
         emit stateChanged();
         return false;
     }
@@ -1286,7 +1575,7 @@ void YouTubeDownloader::observe(QObject *client, std::function<void()> refresh)
     connect(this, &YouTubeDownloader::toolInstallFinished, client, refresh);
 }
 
-#ifndef WINLOOK_TEST_FIXTURE
+#if !defined(WINLOOK_TEST_FIXTURE) && !defined(WINLOOK_DOWNLOADER_HOST)
 extern "C" __declspec(dllexport) DownloadEngine *createWinLookDownloaderV1(QSettings *settings)
 {
     return new YouTubeDownloader(*settings);

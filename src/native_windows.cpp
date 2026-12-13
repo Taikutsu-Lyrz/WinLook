@@ -93,6 +93,9 @@ HWND findAgentWindow(const QString &client, quint32 processId, bool windowsTermi
     } else if (client == QStringLiteral("Claude Code")) {
         caption = QStringLiteral("Claude");
         executables = {QStringLiteral("claude.exe")};
+    } else if (client == QStringLiteral("Cursor")) {
+        caption = client;
+        executables = {QStringLiteral("cursor.exe")};
     } else if (client == QStringLiteral("DeepSeek Harness")) {
         caption = QStringLiteral("DeepSeek");
         executables = {QStringLiteral("dsh.exe"), QStringLiteral("deepseek-harness.exe"), QStringLiteral("deepseek harness.exe")};

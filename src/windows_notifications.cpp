@@ -3,6 +3,7 @@
 #include <QBuffer>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QCache>
 #include <QHash>
 #include <QImageReader>
 #include <QPromise>
@@ -138,7 +139,8 @@ struct WindowsNotifications::State {
     {
         while (!waitingIcons.isEmpty() && !loadingIcons.value(waitingIcons.front().first)) {
             auto [key, toast] = waitingIcons.takeFirst();
-            toast.icon = icons.value(key);
+            if (const auto *icon = icons.object(key))
+                toast.icon = *icon;
             if (owner.received)
                 owner.received(std::move(toast));
         }
@@ -160,9 +162,8 @@ struct WindowsNotifications::State {
                 loadingIcons.remove(key);
                 auto image = watcher->result();
                 if (!image.isNull()) {
-                    if (icons.size() >= 48)
-                        icons.erase(icons.constBegin());
-                    icons.insert(key, std::move(image));
+                    const auto bytes = image.sizeInBytes();
+                    icons.insert(key, new QImage(std::move(image)), bytes);
                 }
                 showQueued();
             });
@@ -223,7 +224,7 @@ struct WindowsNotifications::State {
                 if (lines.isEmpty())
                     continue;
                 const auto title = lines.takeFirst();
-                queueToast(appId, display, {name, title, lines.join(u' ').left(1024), {}, key});
+                queueToast(appId, display, {name, title, lines.join(u'\n'), {}, key});
             } catch (const winrt::hresult_error &) {
                 // A sender can be uninstalled while Windows still retains its toast.
             }
@@ -287,7 +288,7 @@ struct WindowsNotifications::State {
     IAsyncOperation<NotificationList> listing{nullptr};
     QSet<quint32> seen;
     QList<quint32> recent;
-    QHash<QString, QImage> icons;
+    QCache<QString, QImage> icons{2 * 1024 * 1024};
     quint64 iconGeneration = 0;
     QList<std::pair<QString, WindowsNotification>> waitingIcons;
     QHash<QString, bool> loadingIcons;

@@ -48,6 +48,8 @@ public:
     void showSources(const QVector<MediaSource> &sources);
     void tick();
     bool isExpanded() const;
+    void releaseIdlePanel();
+    bool releaseIdleResources();
     bool isEditingBrightness() const;
     bool hasPinnedVolume() const;
     bool hasPinnedBrightness() const;
@@ -56,6 +58,8 @@ public:
     void showAudioInputs(const QVector<AudioEndpoint> &inputs);
     void showStatus(const QString &message);
 #ifdef WINLOOK_TEST_FIXTURE
+    void simulateVideoDownloadForTest(const QString &path);
+    void setDownloaderSetupForTest(int percent);
     void showWindowsNotificationForTest(WindowsNotification item);
     void triggerColorPickedForTest(const QColor &color);
     void triggerOcrResultForTest(const QString &text, int lineCount, const QString &error = {});
@@ -77,6 +81,7 @@ public:
     void showUpdateStatus(const QString &message, bool inProgress = false, bool offerInstall = false);
     void updateAlerts(const SystemStatus &sample);
 signals:
+    void themeChanged(const QString &theme);
     void chromeCompanionFolderRequested();
     void chromeCompanionKeyRequested();
     void panelOpened();

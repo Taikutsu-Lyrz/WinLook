@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.13 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.14 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -98,7 +98,7 @@ add_custom_command(OUTPUT "${plugin_digests}"
     VERBATIM)
 set(winlook_entry src/main.cpp)
 if(WINLOOK_TEST_FIXTURE)
-    set(winlook_entry src/youtube_check.cpp src/youtube_downloader.cpp src/youtube_downloader.h)
+    set(winlook_entry src/youtube_check.cpp)
 endif()
 qt_add_executable(WinLook WIN32
     ${winlook_entry}
@@ -106,7 +106,11 @@ qt_add_executable(WinLook WIN32
     src/startup.cpp
     src/startup.h
     src/control_center.cpp
+    src/clipboard_history.cpp
+    src/clipboard_history.h
     src/download_engine.h
+    src/youtube_downloader.cpp
+    src/youtube_downloader.h
     src/agent_status.cpp
     src/agent_status.h
     src/video_bookmarks.cpp
@@ -155,6 +159,7 @@ qt_add_executable(WinLook WIN32
     src/windows_notifications.h
 )
 target_compile_options(WinLook PRIVATE /utf-8 /W4)
+target_compile_definitions(WinLook PRIVATE WINLOOK_DOWNLOADER_HOST)
 target_include_directories(WinLook PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
 if(WINLOOK_TEST_FIXTURE)
     target_compile_definitions(WinLook PRIVATE WINLOOK_TEST_FIXTURE)
@@ -167,7 +172,7 @@ target_link_libraries(WinLook PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network winlook
     mfuuid)
 file(GLOB_RECURSE DESIGN_ASSETS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/*.svg")
-qt_add_resources(WinLook "island_design" PREFIX "/" FILES ${DESIGN_ASSETS} assets/Nunito.ttf assets/WinLook.ico)
+qt_add_resources(WinLook "island_design" PREFIX "/" FILES ${DESIGN_ASSETS} assets/Inter.ttf assets/Phone.svg assets/FileTransferArrows.svg assets/MidnightCityRecordArtwork.svg assets/MidnightCityRecordArtwork1.svg assets/Nunito.ttf assets/WinLook.ico)
 qt_add_resources(WinLook "slider_sounds" PREFIX "/" OPTIONS -no-compress
     FILES assets/slider-tock.wav assets/slider-swipe.wav assets/button-click.wav assets/toggle-on.wav assets/toggle-off.wav
         assets/transfer-complete.wav assets/transfer-failed.wav assets/transfer-incoming.wav
@@ -197,7 +202,7 @@ if(QUICK_SHARE_RUNTIME)
     install(DIRECTORY "${QUICK_SHARE_RUNTIME}/" DESTINATION LanDrop/quick-share
         PATTERN "__pycache__" EXCLUDE)
 endif()
-install(FILES assets/Nunito-OFL.txt DESTINATION .)
+install(FILES assets/Inter-OFL.txt assets/Nunito-OFL.txt DESTINATION .)
 install(FILES LICENSE THIRD_PARTY.md DESTINATION .)
 install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION . RENAME libyaml-LICENSE.txt)
 install(DIRECTORY chrome-extension agent-status DESTINATION .)

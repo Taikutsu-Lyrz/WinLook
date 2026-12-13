@@ -1,5 +1,7 @@
 #include "control_center.h"
+#include "clipboard_history.h"
 #include "download_engine.h"
+#include "youtube_downloader.h"
 #include "agent_status.h"
 #include "crisp_text.h"
 #include "desktop_lyrics.h"
@@ -59,6 +61,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLinearGradient>
+#include <QLocale>
 #include <QMimeData>
 #include <QHideEvent>
 #include <QMessageBox>
@@ -92,6 +95,7 @@
 #include <QStylePainter>
 #include <QSvgRenderer>
 #include <QTextLayout>
+#include <QTextEdit>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolButton>
@@ -120,15 +124,15 @@
 namespace {
 constexpr int padding = 15;
 constexpr QSize idlePill(132, 34);
-constexpr QSize networkPill(248, 40);
+constexpr QSize networkPill(200, 32);
 constexpr QSize welcomePill(218, 54);
 constexpr QSize wakePill(268, 54);
-constexpr QSize playingPill(328, 64);
+constexpr QSize playingPill(288, 52);
 constexpr int lyricsStatusHeight = 26;
 constexpr QSize lyricsStatusPill(playingPill.width(), playingPill.height() + lyricsStatusHeight);
-constexpr QSize focusPill(210, 54);
+constexpr QSize focusPill(200, 54);
 constexpr QSize alertPill(388, 74);
-constexpr QSize agentPill(432, 82);
+constexpr QSize agentPill = playingPill;
 const auto agentStatusPluginId = QStringLiteral("agent-status");
 const auto videoBookmarksPluginId = QStringLiteral("video-bookmarks");
 const auto networkMeterPluginId = QStringLiteral("network-meter");
@@ -136,7 +140,8 @@ const auto screenToolsPluginId = QStringLiteral("screen-tools");
 const auto peripheralBatteryPluginId = QStringLiteral("peripheral-battery");
 const auto desktopWidgetsPluginId = QStringLiteral("desktop-widgets");
 constexpr QSize incomingPill(400, 116);
-constexpr int shareWidth = 392;
+constexpr int shareWidth = 324;
+constexpr int converterWidth = 392;
 constexpr int quickColumns = 3;
 constexpr qreal shellRadius = 30.0;
 constexpr int panelWidth = 448;
@@ -150,7 +155,7 @@ enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
 const auto downloadId = QStringLiteral("youtube-downloader");
 const auto converterPluginId = QStringLiteral("file-converter");
-enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails };
+enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails, ClipboardHistory, ClipboardDetail, NotificationHistory, NotificationDetail };
 enum class PanelCloseMode { MinimizeButton, ClickOutside, LeaveWindow };
 struct SettingsDestination {
     SettingsPage page;
@@ -160,6 +165,7 @@ struct SettingsDestination {
 constexpr std::array settingsDestinations{
     SettingsDestination{SettingsPage::Displays, "Displays", "DeviceDesktop"},
     SettingsDestination{SettingsPage::Alerts, "Alerts", "Battery"},
+    SettingsDestination{SettingsPage::ClipboardHistory, "Clipboard history", "Bookmark"},
     SettingsDestination{SettingsPage::Devices, "Devices", "UsbDevice"},
     SettingsDestination{SettingsPage::Updates, "Updates", "Repeat"}
 };
@@ -271,6 +277,38 @@ Theme paletteFor(bool dark)
             "#fafaf8", "#a5a59f", "#c0c0c0"};
 }
 
+const QStringList appearanceModes{QStringLiteral("System"), QStringLiteral("Light"),
+                                  QStringLiteral("Dark"), QStringLiteral("True Black")};
+
+Theme appearancePalette(bool dark, const QString &mode)
+{
+    auto theme = paletteFor(dark);
+    if (mode == QStringLiteral("True Black")) {
+        theme.shell = theme.card = theme.quick = Qt::black;
+        theme.outline = theme.cardOutline = QColor("#262629");
+        theme.hover = QColor("#242426");
+        theme.foreground = QColor("#fafafa");
+        theme.subtle = QColor("#aeaeb2");
+    }
+    return theme;
+}
+
+Theme islandTheme(Theme theme)
+{
+    if (theme.shell == Qt::black) {
+        theme.quick = QColor("#242426");
+        theme.card = QColor("#161618");
+    }
+    return theme;
+}
+
+QFont islandFont(int pixels, QFont::Weight weight = QFont::Normal)
+{
+    auto font = uiFont(14, weight);
+    font.setPixelSize(pixels);
+    return font;
+}
+
 class CrispLineEdit final : public QLineEdit {
 public:
     CrispLineEdit(const QString &text, const QColor &ink, const QColor &muted)
@@ -364,6 +402,13 @@ QString timeText(qint64 milliseconds)
     return QStringLiteral("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, zero);
 }
 
+QString focusCountdown(qint64 remainingMs)
+{
+    const auto seconds = (qMax<qint64>(0, remainingMs) + 999) / 1000;
+    const auto text = timeText(seconds * 1000);
+    return seconds < 600 ? u'0' + text : text;
+}
+
 QString windowsAccountName()
 {
     wchar_t username[UNLEN + 1]{};
@@ -402,11 +447,11 @@ QString asset(const Theme &theme, const QString &name, bool settings = false)
 
 QPixmap designPixmap(const QString &path, qreal dpr, QSize logicalSize = {})
 {
-    static QHash<QString, QPixmap> cache;
+    static QCache<QString, QPixmap> cache(2048); // KiB across all themes and display scales
     if (path.isEmpty())
         return {};
     const auto key = QStringLiteral("%1|%2|%3x%4").arg(path).arg(dpr).arg(logicalSize.width()).arg(logicalSize.height());
-    if (const auto found = cache.constFind(key); found != cache.cend())
+    if (const auto *found = cache.object(key))
         return *found;
     QSvgRenderer renderer(path);
     if (!renderer.isValid())
@@ -417,7 +462,7 @@ QPixmap designPixmap(const QString &path, qreal dpr, QSize logicalSize = {})
     QPainter painter(&image);
     renderer.render(&painter, QRectF(QPointF(), image.deviceIndependentSize()));
     painter.end();
-    cache.insert(key, image);
+    cache.insert(key, new QPixmap(image), 1 + image.width() * image.height() / 256);
     return image;
 }
 
@@ -461,14 +506,146 @@ void roundRect(QPainter &p, QRectF rect, const QColor &fill, qreal radius, const
     p.drawRoundedRect(rect, radius, radius);
 }
 
+enum class Activity { Automatic, Transfer, Agent, Music, Focus, Notice };
+constexpr int satelliteWidth = 56;
+constexpr int satelliteStride = satelliteWidth + 8;
+
+// Captured only while the compact shell is splitting or joining. The large
+// activity stays live and interactive; the moving icons use their native DPI.
+struct IslandMotion {
+    struct Side {
+        QList<QPixmap> left, right;
+        bool empty() const { return left.isEmpty() && right.isEmpty(); }
+    };
+    Side before, after;
+    QPixmap previousContent;
+    qreal previousOpacity = 0;
+    QRectF body;
+    qreal progress = 0;
+
+    bool active() const { return !before.empty() || !after.empty(); }
+
+    void advance(const QRectF &box, qreal time)
+    {
+        const bool joining = before.left.size() + before.right.size() > after.left.size() + after.right.size();
+        // Reserve the end of the join for a small horizontal recoil after contact.
+        const qreal phase = qBound(0., time / (joining ? .76 : .9), 1.);
+        progress = phase * phase * (3 - 2 * phase);
+        previousOpacity = 1 - springCloseEase(time * 2);
+        const auto inset = [&](int a, int b) { return satelliteStride * std::lerp(qreal(a), qreal(b), progress); };
+        body = box.adjusted(inset(before.left.size(), after.left.size()), 0,
+                            -inset(before.right.size(), after.right.size()), 0);
+        if (joining) {
+            const qreal impact = qBound(0., (time - .48) / .52, 1.);
+            const qreal ripple = 7 * std::sin(3 * std::numbers::pi * impact) * std::pow(1 - impact, 2);
+            if (before.left.size() > after.left.size())
+                body.adjust(-ripple, 0, .3 * ripple, 0);
+            if (before.right.size() > after.right.size())
+                body.adjust(-.3 * ripple, 0, ripple, 0);
+        }
+    }
+
+    void paint(QPainter &p, const Theme &theme) const
+    {
+        QPainterPath shape;
+        const auto radius = qMin(shellRadius, body.height() / 2);
+        shape.addRoundedRect(body.adjusted(.5, .5, -.5, -.5), radius, radius);
+        struct Icon { QPointF center; QPixmap image; qreal opacity; };
+        QList<Icon> icons;
+        const auto side = [&](const QList<QPixmap> &from, const QList<QPixmap> &to, int direction) {
+            qreal edge = direction < 0 ? body.left() : body.right();
+            for (int i = 0; i < qMax(from.size(), to.size()); ++i) {
+                const bool stays = i < from.size() && i < to.size();
+                const qreal amount = stays ? 1. : i < to.size() ? progress : 1 - progress;
+                if (amount <= 0)
+                    continue;
+                // Pin the top and bottom. Only the sides compress as the drop pulls free.
+                const auto w = satelliteWidth - 15 * std::sin(std::numbers::pi * amount);
+                const auto h = qMin(body.height(), 52.);
+                const auto anchor = edge;
+                edge += direction * satelliteStride * amount;
+                const QPointF center(edge - direction * w / 2, body.center().y());
+                const QRectF bubble(center.x() - w / 2, center.y() - h / 2, w, h);
+                QPainterPath cap;
+                cap.addRoundedRect(bubble.adjusted(.5, .5, -.5, -.5), h / 2, h / 2);
+                shape = shape.united(cap);
+                const qreal gap = direction * (edge - anchor) - w;
+                if (gap > -24 && gap < 7.99) {
+                    // Blend the facing curves into a narrowing neck, mirrored for a left badge.
+                    const auto neck = qBound(0., (8 - gap) / 32, 1.);
+                    const auto half = h * .49;
+                    const auto rx = qMin(w, h) * .5;
+                    const auto waist = half * std::sqrt(neck) * .85;
+                    const auto reach = qMax(2., radius * (.27 + .58 * neck));
+                    const auto extent = waist + (half - waist) * (.25 + .5 * neck);
+                    const auto point = [&](qreal x, qreal y) {
+                        return QPointF(anchor + direction * x, body.center().y() + y);
+                    };
+                    QPainterPath bridge;
+                    bridge.moveTo(point(-reach, -extent));
+                    bridge.cubicTo(point(-reach * .45, -extent), point(gap / 2 - 4, -waist), point(gap / 2, -waist));
+                    bridge.cubicTo(point(gap / 2 + 4, -waist), point(gap + rx * .45, -extent), point(gap + rx, -extent));
+                    bridge.lineTo(point(gap + rx, extent));
+                    bridge.cubicTo(point(gap + rx * .45, extent), point(gap / 2 + 4, waist), point(gap / 2, waist));
+                    bridge.cubicTo(point(gap / 2 - 4, waist), point(-reach * .45, extent), point(-reach, extent));
+                    bridge.closeSubpath();
+                    shape = shape.united(bridge);
+                }
+                icons.append({center, i < to.size() ? to[i] : from[i], qBound(0., (amount - .5) * 2, 1.)});
+            }
+        };
+        side(before.left, after.left, -1);
+        side(before.right, after.right, 1);
+        p.setPen(QPen(theme.outline, 1));
+        p.setBrush(theme.shell);
+        p.drawPath(shape);
+        p.save();
+        p.setClipPath(shape, Qt::IntersectClip);
+        if (!previousContent.isNull() && previousOpacity > 0) {
+            p.save();
+            p.setClipRect(body, Qt::IntersectClip);
+            p.setOpacity(previousOpacity);
+            const auto size = previousContent.deviceIndependentSize();
+            p.drawPixmap(pixelAligned(p, body.center() - QPointF(size.width(), size.height()) / 2), previousContent);
+            p.restore();
+        }
+        for (const auto &icon : icons) {
+            p.setOpacity(icon.opacity);
+            const auto size = icon.image.deviceIndependentSize();
+            p.drawPixmap(pixelAligned(p, icon.center - QPointF(size.width(), size.height()) / 2), icon.image);
+        }
+        p.restore();
+    }
+};
+
 void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Theme &theme,
                  qreal hover, qreal elevation, bool shadow,
-                 const QPainterPath *silhouette = nullptr, qreal shadowOpacity = 1)
+                 const QPainterPath *silhouette = nullptr, qreal shadowOpacity = 1, const QLayout *parts = nullptr,
+                 const IslandMotion *motion = nullptr)
 {
     p.setCompositionMode(QPainter::CompositionMode_Source);
     p.fillRect(damage, Qt::transparent);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
     p.setRenderHint(QPainter::Antialiasing);
+    if (motion && motion->active()) {
+        motion->paint(p, theme);
+        return;
+    }
+    if (parts && parts->parentWidget()->width() == qRound(box.width())) {
+        // A pending LayoutRequest invalidates QLayout::geometry() for a frame.
+        // The child bounds remain valid, so never fill the gap with a single shell.
+        // The layout and the paint pass share the same pixel boundaries throughout a drag.
+        for (int i = 0; i < parts->count(); ++i) {
+            auto *item = parts->itemAt(i);
+            if (item->isEmpty())
+                continue;
+            const auto slot = item->widget()->geometry();
+            const auto height = slot.width() == satelliteWidth ? qMin(52., box.height()) : box.height();
+            const QRectF part(box.left() + slot.left(), box.center().y() - height / 2, slot.width(), height);
+            roundRect(p, part, theme.shell, qMin(shellRadius, qMin(part.height(), part.width()) / 2), theme.outline);
+        }
+        return;
+    }
     const qreal radius = qMin(shellRadius, box.height() / 2.0);
     if (shadow) {
         // The opaque shell covers the shadows inside it. Blend only near its edges.
@@ -674,6 +851,40 @@ private:
     int radius;
     bool interactive = false;
     Spring hover;
+};
+
+class ClipboardImagePreview final : public QWidget {
+public:
+    ClipboardImagePreview(QImage image, QColor background)
+        : image(std::move(image)), background(std::move(background))
+    {
+        setObjectName(QStringLiteral("ClipboardHistoryDetailImage"));
+        setAccessibleName(QStringLiteral("Saved clipboard image"));
+        setMaximumWidth(320);
+        setFixedHeight(216);
+    }
+
+    QSize sizeHint() const override { return QSize(320, 216); }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        const QRectF area(rect());
+        roundRect(painter, area, background, 14);
+        const QSizeF fitted = QSizeF(image.size()).scaled(area.size(), Qt::KeepAspectRatio);
+        const QRectF target(area.center() - QPointF(fitted.width() / 2, fitted.height() / 2), fitted);
+        QPainterPath mask;
+        mask.addRoundedRect(target, 14, 14);
+        painter.setClipPath(mask);
+        painter.drawImage(target, image);
+    }
+
+private:
+    const QImage image;
+    const QColor background;
 };
 
 bool uiSoundsEnabled = true;
@@ -931,12 +1142,12 @@ private:
 class SelectorRow : public QAbstractButton {
 public:
     SelectorRow(const Theme &theme, const QString &label, bool selected, const QString &number,
-                const QString &icon) : theme(theme), selected(selected), number(number), icon(icon)
+                const QString &icon, bool device = false) : theme(theme), selected(selected), number(number), icon(icon), device(device)
     {
         setText(label);
         setAccessibleName(label);
         setToolTip(label);
-        setFixedHeight(38);
+        setFixedHeight(device ? 34 : 38);
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_Hover);
@@ -952,6 +1163,16 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF area(rect());
+        if (device) {
+            roundRect(p, area, underMouse() || hasFocus() ? theme.quick : theme.card, 12,
+                      hasFocus() ? theme.subtle : QColor());
+            drawAsset(p, icon, QPointF(19, area.center().y()));
+            p.setFont(islandFont(12, QFont::DemiBold));
+            const auto available = area.adjusted(37, 0, -10, 0);
+            drawCrispText(p, available, Qt::AlignLeft, p.fontMetrics().elidedText(text(), Qt::ElideRight,
+                          int(available.width())), isEnabled() ? theme.foreground : theme.subtle);
+            return;
+        }
         if (selected || (isEnabled() && (underMouse() || hasFocus())))
             roundRect(p, area, selected ? theme.hover : theme.quick, 9, hasFocus() ? theme.subtle : QColor());
 
@@ -992,6 +1213,7 @@ private:
     Theme theme;
     bool selected;
     QString number, icon;
+    bool device;
 };
 
 class SelectorPopup : public Surface {
@@ -1240,6 +1462,7 @@ public:
     void setLayoutRow() { layoutRow = true; }
     void setHoverFeedback(bool enabled) { hoverFeedback = enabled; }
     void setPressFeedback(bool enabled) { pressFeedback = enabled; }
+    void useCompactCaption() { compactCaption = true; }
 
 protected:
     void enterEvent(QEnterEvent *event) override
@@ -1301,7 +1524,7 @@ protected:
         } else if (switchOff) {
             drawOffSwitch(p, area, theme);
         } else if (!caption.isEmpty()) {
-            p.setFont(uiFont(fontSize, QFont::DemiBold));
+            p.setFont(compactCaption ? islandFont(fontSize, QFont::DemiBold) : uiFont(fontSize, QFont::DemiBold));
             p.setPen(foreground);
             if (!icon.isEmpty()) {
                 const qreal textWidth = p.fontMetrics().horizontalAdvance(caption);
@@ -1339,6 +1562,7 @@ private:
     QString icon, caption, subcaption;
     QColor fill, ink, stroke;
     int radius, fontSize = 11;
+    bool compactCaption = false;
     bool selected = false;
     bool playGlyph = false;
     bool switchOff = false;
@@ -1369,14 +1593,22 @@ protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
+        drawContent(p);
+    }
+public:
+    void drawContent(QPainter &p) const
+    {
         p.setRenderHint(QPainter::Antialiasing);
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         if (artwork.isNull()) {
-            drawAsset(p, fallback, QRectF(rect()).center());
+            if (width() == 28)
+                drawAsset(p, QStringLiteral(":/assets/MidnightCityRecordArtwork1.svg"), QRectF(rect()).center());
+            else
+                drawAsset(p, fallback, QRectF(rect()).center());
             return;
         }
         QPainterPath clip;
-        const qreal radius = width() == 36 ? 9 : 14;
+        const qreal radius = width() <= 36 ? width() * .30 : 14;
         clip.addRoundedRect(QRectF(rect()), radius, radius);
         p.setClipPath(clip);
         const int side = qMin(artwork.width(), artwork.height());
@@ -1499,9 +1731,14 @@ struct PillNotification : WindowsNotification {
     UsbIcon usbIcon = UsbIcon::Generic;
     QColor swatchColor;
     QString iconAssetPath;
+    bool agentNotice = false;
+    bool clipboardNotice = false;
     bool isBattery() const { return batteryPercent >= 0; }
     bool isColorSwatch() const { return swatchColor.isValid(); }
-    bool isWindows() const { return !isBattery() && !isColorSwatch() && usbPath.isEmpty() && iconAssetPath.isEmpty(); }
+    bool isWindows() const
+    {
+        return !agentNotice && !isBattery() && !isColorSwatch() && usbPath.isEmpty() && iconAssetPath.isEmpty();
+    }
 };
 
 class NotificationBanner : public QWidget {
@@ -1598,7 +1835,7 @@ public:
         }
         batteryNotice = {};
         batterySweep.stop();
-        setAccessibleName({});
+        setAccessibleName(item.agentNotice ? item.app + QStringLiteral(": ") + item.title : QString());
         constexpr int horizontalSpace = leftMargin + rightMargin + iconGap + iconSide;
         constexpr int maximumLines = 5;
         const int desired = std::max({app->fontMetrics().horizontalAdvance(item.app),
@@ -1968,6 +2205,17 @@ public:
     Meter(const Theme &theme, bool mini) : theme(theme), mini(mini)
     {
         setFixedSize(mini ? QSize(34, 24) : QSize(20, 14));
+        if (mini) {
+            fallback.setSingleShot(true);
+            connect(&fallback, &QTimer::timeout, this, [this] {
+                if (!active || !isVisible() || window()->windowOpacity() <= 0 || !windowsAnimationsEnabled())
+                    return;
+                // Playback can be active before Windows finds the player's audio session.
+                // This motion belongs only to the icon, never to the recorded track data.
+                advanceBars(0);
+                fallback.start(60);
+            });
+        }
     }
     void setArtworkPalette(const ArtworkPalette &colors)
     {
@@ -1981,13 +2229,28 @@ public:
         if (active == playing)
             return;
         active = playing;
+        if (!active)
+            fallback.stop();
         history.fill(0);
         update();
+    }
+    void watchCompactWave(bool visible)
+    {
+        if (!visible || !active)
+            fallback.stop();
+        else if (!fallback.isActive())
+            fallback.start(60);
     }
     void setPeak(float peak)
     {
         if (!active)
             return;
+        if (mini) {
+            // Live samples normally arrive every 50 ms. Only run the fallback clock if they stop.
+            fallback.start(200);
+            advanceBars(peak);
+            return;
+        }
         const auto previous = history;
         std::rotate(history.begin(), history.begin() + 1, history.end());
         history.back() = qMax(qRound(std::sqrt(qBound(0.f, peak, 1.f)) * 20), previous.back() - 4);
@@ -1998,9 +2261,16 @@ protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
+        drawContent(p);
+    }
+public:
+    void drawContent(QPainter &p) const
+    {
         p.setRenderHint(QPainter::Antialiasing);
-        if (active)
-            p.setBrush(albumGradient(rect(), palette, mini ? theme.shell : theme.card, theme.foreground));
+        if (mini)
+            p.setBrush(theme.foreground);
+        else if (active)
+            p.setBrush(albumGradient(rect(), palette, theme.card, theme.foreground));
         else
             p.setBrush(theme.subtle);
         p.setPen(Qt::NoPen);
@@ -2017,6 +2287,22 @@ protected:
         }
     }
 private:
+    void advanceBars(float peak)
+    {
+        const auto previous = history;
+        phase = std::fmod(phase + .39, 2 * std::numbers::pi);
+        const double level = 20 * std::sqrt(qBound(0.f, peak, 1.f));
+        for (size_t i = 0; i < history.size(); ++i) {
+            const double wave = .5 + .5 * std::sin(phase * 2 - i * 1.25 + .6 * std::sin(phase + i));
+            const double target = level > .1 ? level * (.38 + .62 * wave) : 2 + 9 * wave;
+            history[i] = qRound(std::lerp(double(history[i]), target, target > history[i] ? .85 : .55));
+        }
+        if (previous != history)
+            update();
+    }
+
+    QTimer fallback;
+    double phase = 0;
     Theme theme;
     ArtworkPalette palette;
     bool mini, active = false;
@@ -2977,6 +3263,180 @@ struct CompactPillContext {
     QString prompt;
 };
 
+// Blend the real control with its other presentation using the same width
+// that drives the strip. Reversing a drag therefore reverses the fade exactly.
+class ActivityBlend final : public QGraphicsEffect {
+public:
+    std::function<void(QPainter &, const QRectF &)> alternate;
+    qreal mix = 0;
+    void setMix(qreal amount) { mix = amount; update(); }
+protected:
+    void draw(QPainter *p) override
+    {
+        const auto bounds = sourceBoundingRect(Qt::LogicalCoordinates);
+        p->save();
+        p->setClipRect(bounds, Qt::IntersectClip);
+        const auto opacity = p->opacity();
+        if (mix < .68) {
+            QPoint offset;
+            const auto image = sourcePixmap(Qt::LogicalCoordinates, &offset, NoPad);
+            p->setOpacity(opacity * (1 - mix / .68));
+            p->setRenderHint(QPainter::SmoothPixmapTransform, false);
+            p->drawPixmap(pixelAligned(*p, offset), image);
+        }
+        if (mix > .32) {
+            p->setOpacity(opacity * ((mix - .32) / .68));
+            alternate(*p, bounds);
+        }
+        p->restore();
+    }
+};
+
+class ActivityBadge final : public MotionButton {
+public:
+    ActivityBadge(const Theme &theme, const QString &name, const QString &asset)
+        : MotionButton(theme, name, QSize(satelliteWidth, 0), asset, Qt::transparent, {}, 28)
+    {
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        setHoverFeedback(false);
+        setPressFeedback(false);
+        resizeSpring.onChange([this] { setSpan(qRound(resizeSpring.value())); });
+    }
+
+    std::function<void()> promote;
+    std::function<void(QPainter &, const QRectF &, bool)> drawAlternate;
+    QWidget *mainSlot = nullptr;
+    bool canPromote = true;
+    void settle(int from)
+    {
+        availableSpan = parentWidget()->width() - parentWidget()->layout()->spacing();
+        for (int i = 0; i < parentWidget()->layout()->count(); ++i) {
+            auto *other = parentWidget()->layout()->itemAt(i)->widget();
+            if (other != this && other != mainSlot && !other->isHidden())
+                availableSpan -= satelliteStride;
+        }
+        resizeSpring.jumpTo(from);
+        animateTo(resizeSpring, satelliteWidth, 240);
+    }
+    void resetSpan()
+    {
+        resizeSpring.jumpTo(satelliteWidth);
+        setSpan(satelliteWidth);
+        dragging = false;
+    }
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        resizeSpring.stop();
+        start = event->globalPosition().x();
+        startSpan = width();
+        availableSpan = startSpan + mainSlot->width();
+        direction = x() < mainSlot->x() ? 1 : -1;
+        dragging = false;
+        MotionButton::mousePressEvent(event);
+    }
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (canPromote && (event->buttons() & Qt::LeftButton)) {
+            const int delta = qRound(direction * (event->globalPosition().x() - start));
+            if (dragging || delta >= QApplication::startDragDistance()) {
+                dragging = true;
+                resizeSpring.stop();
+                setSpan(qBound(satelliteWidth, startSpan + delta, availableSpan - satelliteWidth));
+                return;
+            }
+        }
+        MotionButton::mouseMoveEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (dragging && event->button() == Qt::LeftButton) {
+            dragging = false;
+            setDown(false);
+            emit released();
+            if (2 * width() > availableSpan)
+                promote();
+            else
+                settle(width());
+            event->accept();
+            return;
+        }
+        if (width() != satelliteWidth)
+            settle(width());
+        MotionButton::mouseReleaseEvent(event);
+    }
+private:
+    QPointer<ActivityBlend> badgeFade, mainFade;
+    void blend(int span)
+    {
+        if (span <= satelliteWidth) {
+            if (badgeFade) setGraphicsEffect(nullptr);
+            if (mainFade) mainSlot->setGraphicsEffect(nullptr);
+            return;
+        }
+        if (!badgeFade || !mainFade) {
+            badgeFade = new ActivityBlend;
+            mainFade = new ActivityBlend;
+            badgeFade->alternate = [this](auto &p, auto area) { drawAlternate(p, area, true); };
+            mainFade->alternate = [this](auto &p, auto area) { drawAlternate(p, area, false); };
+            setGraphicsEffect(badgeFade);
+            mainSlot->setGraphicsEffect(mainFade);
+        }
+        const auto t = qBound(0., double(span - satelliteWidth) / qMax(1, availableSpan - 2 * satelliteWidth), 1.);
+        const auto fade = [](double width) {
+            const auto x = qBound(0., width / .43, 1.);
+            return x * x * (3 - 2 * x);
+        };
+        badgeFade->setMix(fade(t));
+        mainFade->setMix(1 - fade(1 - t));
+    }
+    int startSpan = satelliteWidth;
+    int availableSpan = 2 * satelliteWidth;
+    void setSpan(int span)
+    {
+        const int nextWidth = qMax(satelliteWidth, span);
+        blend(nextWidth);
+        if (width() == nextWidth)
+            return;
+        setFixedWidth(nextWidth);
+        if (auto *strip = parentWidget()) {
+            strip->layout()->activate();
+            strip->layout()->setGeometry(strip->rect());
+            window()->update(strip->geometry());
+        }
+    }
+    Spring resizeSpring{satelliteWidth};
+    qreal start = 0;
+    int direction = 1;
+    bool dragging = false;
+};
+
+class ActivityDetail final : public CrispLabel {
+public:
+    explicit ActivityDetail(QColor color) : CrispLabel({}, color), color(color) {}
+    void highlightWorking(bool enabled)
+    {
+        if (std::exchange(highlight, enabled) != enabled)
+            update();
+    }
+protected:
+    void paintEvent(QPaintEvent *event) override
+    {
+        const auto prefix = QStringLiteral("Working");
+        if (!highlight || !text().startsWith(prefix) || wordWrap() || fontMetrics().horizontalAdvance(text()) > width())
+            return CrispLabel::paintEvent(event);
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setFont(font());
+        drawCrispText(p, rect(), Qt::AlignLeft, prefix, QColor("#30d158"));
+        drawCrispText(p, QRectF(rect()).adjusted(QFontMetricsF(font()).horizontalAdvance(prefix), 0, 0, 0),
+                      Qt::AlignLeft, text().mid(prefix.size()), color);
+    }
+private:
+    QColor color;
+    bool highlight = false;
+};
+
 class PillHoldProgress : public QWidget {
 public:
     PillHoldProgress(QWidget *parent, const Theme &theme) : QWidget(parent), theme(theme)
@@ -2989,7 +3449,7 @@ public:
     void setProgress(qreal value)
     {
         progress = value;
-        setGeometry(parentWidget()->rect());
+        setGeometry(parentWidget()->property("primaryRect").toRect());
         raise();
         show();
         update();
@@ -3106,6 +3566,7 @@ public:
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         for (auto **slot : {&download, &upload, &disconnected}) {
             auto *label = textLabel({}, 11, theme.foreground, QFont::DemiBold);
+            label->setFont(islandFont(11));
             *slot = label;
             label->setAlignment(Qt::AlignCenter);
             label->setParent(this);
@@ -3161,7 +3622,7 @@ private:
         }
     }
 
-    static constexpr int margin = 22;
+    static constexpr int margin = 12;
     static constexpr int gutter = 8;
     bool stacked = false;
     QLabel *download = nullptr, *upload = nullptr, *disconnected = nullptr;
@@ -3262,6 +3723,60 @@ private:
 
 struct PillWidgets {
     QWidget *compact = nullptr;
+    QWidget *mainSlot = nullptr;
+    ActivityBadge *agentBadge = nullptr;
+    ActivityBadge *transferBadge = nullptr;
+    ActivityBadge *musicBadge = nullptr;
+    ActivityBadge *focusBadge = nullptr;
+    Meter *musicBars = nullptr;
+    Activity primary = Activity::Automatic;
+    int satellites = 0;
+    IslandMotion motion;
+
+    static QPixmap captureContent(QWidget *widget)
+    {
+        QPixmap image((QSizeF(widget->size()) * widget->devicePixelRatioF()).toSize());
+        image.setDevicePixelRatio(widget->devicePixelRatioF());
+        image.fill(Qt::transparent);
+        widget->render(&image, {}, {}, QWidget::DrawChildren);
+        return image;
+    }
+
+    IslandMotion::Side captureBadges()
+    {
+        IslandMotion::Side result;
+        compact->layout()->activate();
+        for (auto *badge : {transferBadge, agentBadge, musicBadge, focusBadge}) {
+            if (badge->isHidden())
+                continue;
+            const auto image = captureContent(badge);
+            if (badge->x() < mainSlot->x())
+                result.left.prepend(image);
+            else
+                result.right.append(image);
+        }
+        return result;
+    }
+
+    void advanceSplit(const QRectF &box, qreal time)
+    {
+        if (!motion.active())
+            return;
+        motion.advance(box, time);
+        const auto clip = motion.body.toAlignedRect().translated(-compact->pos()).intersected(mainSlot->geometry());
+        compact->setMask(clip.isEmpty() ? QRegion(-1, -1, 1, 1) : QRegion(clip));
+        compact->window()->update(box.toAlignedRect().adjusted(-padding, -padding, padding, padding));
+    }
+
+    void resetSplit()
+    {
+        if (motion.active()) {
+            motion = {};
+            compact->clearMask();
+            compact->window()->update();
+        }
+    }
+
     QWidget *incomingCard = nullptr;
     QLabel *incomingHeading = nullptr;
     QLabel *incomingFile = nullptr;
@@ -3271,13 +3786,20 @@ struct PillWidgets {
     AlbumArt *miniArt = nullptr;
     Meter *miniMeter = nullptr;
     QLabel *miniTitle = nullptr;
-    QLabel *miniArtist = nullptr;
+    ActivityDetail *miniArtist = nullptr;
     CompactNetworkRates *miniNetwork = nullptr;
     CompactPeripheralBattery *miniPeripherals = nullptr;
     QLabel *miniTransferIcon = nullptr;
     QProgressBar *miniProgress = nullptr;
     QWidget *miniHeader = nullptr;
     NotificationBanner *miniNotification = nullptr;
+    QWidget *permission = nullptr;
+    QLabel *permissionTitle = nullptr, *permissionAction = nullptr;
+    CrispLabel *permissionText = nullptr;
+    QScrollArea *permissionScroll = nullptr;
+    QToolButton *back = nullptr, *confirm = nullptr;
+    QToolButton *once = nullptr, *always = nullptr, *deny = nullptr, *review = nullptr;
+    AgentSession request;
     QWidget *miniLyrics = nullptr;
     QLabel *miniLyricsStatus = nullptr;
     QProgressBar *miniLyricsProgress = nullptr;
@@ -3288,7 +3810,11 @@ struct PillWidgets {
     bool protectingCompactAction() const
     {
         const auto cursor = QCursor::pos();
-        for (const auto *button : {static_cast<QAbstractButton *>(miniCancelTransfer),
+        for (const auto *button : {static_cast<QAbstractButton *>(agentBadge),
+                                   static_cast<QAbstractButton *>(musicBadge),
+                                   static_cast<QAbstractButton *>(focusBadge),
+                                   static_cast<QAbstractButton *>(transferBadge),
+                                   static_cast<QAbstractButton *>(miniCancelTransfer),
                                    static_cast<QAbstractButton *>(miniInstallUpdate),
                                    static_cast<QAbstractButton *>(miniCancelUpdate)}) {
             if (button && button->isVisible() &&
@@ -3555,7 +4081,8 @@ protected:
             paintIdleHotspot(painter, event->rect(), box);
             return;
         }
-        paintIsland(painter, event->rect(), box, theme, dragOver ? 1 : 0, 0, true);
+        paintIsland(painter, event->rect(), box, islandTheme(theme), dragOver ? 1 : 0, 0, true, nullptr, 1, !dragOver && controls.satellites ? controls.compact->layout() : nullptr,
+                    dragOver ? nullptr : &controls.motion);
         if (!closingNotification.isNull()) {
             QPainterPath clip;
             const auto radius = qMin(shellRadius, box.height() / 2.0);
@@ -3563,7 +4090,9 @@ protected:
             painter.setClipPath(clip, Qt::IntersectClip);
             painter.setOpacity(closingOpacity);
             const auto width = closingNotification.deviceIndependentSize().width();
-            painter.drawPixmap(QPointF(QRectF(box).center().x() - width / 2, box.top()), closingNotification);
+            const auto body = controls.motion.active() ? controls.motion.body : QRectF(box);
+            painter.setClipRect(body, Qt::IntersectClip);
+            painter.drawPixmap(pixelAligned(painter, QPointF(body.center().x() - width / 2, box.top())), closingNotification);
         }
     }
 
@@ -3653,6 +4182,22 @@ struct ControlCenter::State {
     ControlCenter *window;
     QSettings &settings;
     std::unique_ptr<DownloadEngine> engine;
+    std::unique_ptr<YouTubeDownloader> downloaderInstaller;
+    QList<YouTubeDownloader::Tool> downloaderSetupQueue;
+    bool downloaderSetupActive = false;
+    int downloaderSetupTotal = 0;
+    QString downloaderPillTitle, downloaderPillDetail;
+    int downloaderPillPercent = -1;
+    bool mediaDownloading = false, mediaReceiptVisible = false, mediaBanner = false;
+    QString mediaTitle, mediaDetail, mediaPath;
+    int mediaPercent = -1;
+    qint64 mediaStarted = 0;
+    QTimer mediaReceiptTimer;
+    bool downloaderSetupReinstall = false;
+    QPointer<QLabel> downloaderToolLabels[3];
+    QString downloaderSetupStatus;
+    QPointer<QLabel> downloaderSetupLabel;
+    QPointer<QProgressBar> downloaderSetupProgress;
     QString downloadLink;
     QPointer<QLineEdit> panelDownloadLink;
     NetworkMeter networkMeter;
@@ -3770,6 +4315,15 @@ struct ControlCenter::State {
     QPointer<QLabel> notificationPermission;
     QPointer<QToolButton> notificationPrivacy;
     QPointer<QToolButton> notificationBanners;
+    QPointer<QToolButton> notificationHistoryLink, historyClear, notificationHistoryMore;
+    QPointer<QWidget> notificationHistoryRows;
+    QJsonObject selectedNotification;
+    int historyVisibleLimit = 10, notificationHistoryScroll = 0;
+    ClipboardHistory clipboardHistory{settings};
+    QPointer<QGridLayout> clipboardRows;
+    std::optional<ClipboardHistory::Entry> selectedClipboardEntry;
+    int clipboardHistoryScroll = 0;
+    QPointer<QToolButton> clipboardClear;
     quint64 notificationRevision = 0;
     bool notificationShowing = false;
     QTimer updateStatusTimer;
@@ -3793,7 +4347,10 @@ struct ControlCenter::State {
     };
     UpdateCard panelUpdate, settingsUpdate;
     AgentStatus agentStatus{window};
-    std::optional<AgentSession> compactAgent;
+    QHash<QString, qint64> notifiedAgentEndStates;
+    bool agentEndNotificationsReady = false;
+    std::optional<AgentSession> compactAgent, reviewedRequest;
+    bool confirmingScope = false;
     QTimer agentClock;
     QList<QPair<QPointer<QLabel>, AgentSession>> agentTimes;
     QPointer<QWidget> agentCard;
@@ -3802,6 +4359,7 @@ struct ControlCenter::State {
     QString offeredNotes, installedNotes;
     int updateDownloadPercent = -1;
     QQueue<QString> queuedStatuses;
+    Activity preferredActivity = Activity::Automatic;
     QSize compactSize = idlePill;
     QVariantAnimation compactResize;
     bool notificationResize = false;
@@ -3960,6 +4518,43 @@ struct ControlCenter::State {
     QRect revealDamage;
     QRect previousRevealBounds;
     View revealContent = View::Panel;
+    QPixmap panelFrame, revealEdges;
+    int edgeLevel = -1;
+
+    // The shadow and corners are independent of the panel dimensions. Rasterize
+    // them on a small surface and stretch only the straight runs during reveal.
+    void drawPanelShell(QPainter &p, QRectF box, const QRect &damage)
+    {
+        constexpr int side = 112, edge = 48;
+        const auto ratio = p.device()->devicePixelRatioF();
+        const int level = qBound(0, qRound(shellElevation.value() * 8), 8);
+        if (level != edgeLevel || revealEdges.isNull() || revealEdges.devicePixelRatio() != ratio) {
+            edgeLevel = level;
+            revealEdges = QPixmap(qRound(side * ratio), qRound(side * ratio));
+            revealEdges.setDevicePixelRatio(ratio);
+            QPainter tile(&revealEdges);
+            paintIsland(tile, QRect(0, 0, side, side),
+                QRectF(padding, padding, side - 2 * padding, side - 2 * padding), theme, 0, level / 8., true);
+        }
+        p.save();
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(damage, Qt::transparent);
+        const auto frame = box.adjusted(-padding, -padding, padding, padding);
+        const qreal x[] = {frame.left(), frame.left() + edge, frame.right() - edge, frame.right()};
+        const qreal y[] = {frame.top(), frame.top() + edge, frame.bottom() - edge, frame.bottom()};
+        const qreal cut = qRound(edge * ratio);
+        const qreal src[] = {0., cut, revealEdges.width() - cut, qreal(revealEdges.width())};
+        for (int j = 0; j < 3; ++j) {
+            for (int i = 0; i < 3; ++i) {
+                const QRectF dest(x[i], y[j], x[i+1] - x[i], y[j+1] - y[j]);
+                if (i == 1 && j == 1)
+                    p.fillRect(dest, theme.shell);
+                else
+                    p.drawPixmap(dest, revealEdges, QRectF(src[i], src[j], src[i+1] - src[i], src[j+1] - src[j]));
+            }
+        }
+        p.restore();
+    }
     bool revealClosing = false;
     qreal revealStartOpacity = 0;
     QString meterSource;
@@ -3985,7 +4580,7 @@ struct ControlCenter::State {
             dismissedQuickShareTransfers.removeFirst();
         oledMode = option(QStringLiteral("OledMode"), false).toBool();
         themeMode = option(QStringLiteral("Theme"), QStringLiteral("System")).toString();
-        theme = paletteFor(wantsDark());
+        theme = appearancePalette(wantsDark(), themeMode);
         openDelay.setSingleShot(true);
         openDelay.setInterval(280);
         welcomeDrop.setStartValue(0.0);
@@ -4043,6 +4638,12 @@ struct ControlCenter::State {
                 clearWindowsNotifications();
             syncNotificationSettings();
         };
+        mediaReceiptTimer.setSingleShot(true);
+        QObject::connect(&mediaReceiptTimer, &QTimer::timeout, window, [this] {
+            mediaTitle.clear();
+            mediaPath.clear();
+            updateCompactStatus();
+        });
         transferReceiptTimer.setSingleShot(true);
         transferReceiptTimer.setInterval(10000);
         QObject::connect(&transferReceiptTimer, &QTimer::timeout, window, [this] {
@@ -4074,8 +4675,9 @@ struct ControlCenter::State {
         compactResize.setEasingCurve(QEasingCurve::OutCubic);
         QObject::connect(&compactResize, &QVariantAnimation::valueChanged, window, [this] {
             clipCompact();
-            if (notificationResize) {
+            if (notificationResize)
                 applyNotificationOpacity();
+            if (notificationResize || primaryPill.motion.active()) {
                 for (auto *mirror : std::as_const(monitorPills))
                     mirror->place(paintedShell().size().toSize(), compactSize);
             }
@@ -4084,7 +4686,10 @@ struct ControlCenter::State {
                                            notificationResizeFrom.height()}) + 3 * padding));
         });
         QObject::connect(&compactResize, &QVariantAnimation::finished, window, [this] {
+            forEachPill([](PillWidgets &pill) { pill.resetSplit(); });
             finishNotificationResize();
+            if (view == View::Compact && reveal.state() != QAbstractAnimation::Running)
+                sizeWindow(false);
             clipCompact();
         });
         shareDiscovery.setInterval(650);
@@ -4225,7 +4830,10 @@ struct ControlCenter::State {
             window->update(paintedShell().toAlignedRect().adjusted(-padding, -padding, padding, padding));
         };
         QObject::connect(&dropHighlight, &QVariantAnimation::valueChanged, window, repaintShell);
-        shellElevation.onChange(repaintShell);
+        shellElevation.onChange([this, repaintShell] {
+            if (reveal.state() != QAbstractAnimation::Running)
+                repaintShell();
+        });
         layoutResize.setDuration(250);
         layoutResize.setStartValue(0.0);
         layoutResize.setEndValue(1.0);
@@ -4272,6 +4880,9 @@ struct ControlCenter::State {
         });
         QObject::connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, window,
                          [this] { applyTheme(); });
+        clipboardHistory.copied = [this](const ClipboardHistory::Entry &entry) { showClipboardCopied(entry); };
+        clipboardHistory.changed = [this] { refreshClipboardHistory(); };
+        clipboardHistory.setEnabled(clipboardCaptureEnabled());
     }
 
     QVariant option(const QString &name, const QVariant &fallback) const
@@ -4474,21 +5085,246 @@ struct ControlCenter::State {
         });
     }
 
+    static constexpr int notificationHistoryLimit = 100;
+    static constexpr int notificationHistoryBytes = 768 * 1024;
+    static constexpr int notificationPageSize = 10;
+
+    bool notificationHistoryEnabled() const
+    {
+        return option(QStringLiteral("KeepNotificationHistory"), false).toBool();
+    }
+
+    QJsonArray notificationHistory() const
+    {
+        const auto payload = option(QStringLiteral("NotificationHistory"), {}).toByteArray();
+        if (payload.size() > notificationHistoryBytes)
+            return {};
+        return QJsonDocument::fromJson(payload).array();
+    }
+
+    static QString notificationHistoryMeta(const QJsonObject &record)
+    {
+        const auto date = QDateTime::fromString(record.value(QStringLiteral("time")).toString(), Qt::ISODate);
+        const auto app = record.value(QStringLiteral("app")).toString();
+        return date.isValid() ? app + QStringLiteral(" · ") +
+            QLocale().toString(date.toLocalTime(), QLocale::ShortFormat) : app;
+    }
+
+    QLabel *notificationHistoryText(const QString &value, int size, const QColor &color, bool wrap = false)
+    {
+        auto *label = static_cast<CrispLabel *>(textLabel(value, size, color));
+        label->setTextFormat(Qt::PlainText);
+        if (wrap) {
+            label->wrapToWidth();
+            label->setWordWrap(true);
+        } else {
+            label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            label->elideWhenNarrow();
+        }
+        return label;
+    }
+
+    void refreshNotificationHistory()
+    {
+        const auto records = notificationHistory();
+        if (notificationHistoryLink)
+            notificationHistoryLink->setText(records.isEmpty() ? QStringLiteral("View history") :
+                QStringLiteral("View history · %1").arg(records.size()));
+        if (historyClear)
+            historyClear->setVisible(!records.isEmpty());
+        if (notificationHistoryMore) {
+            notificationHistoryMore->setVisible(records.size() > historyVisibleLimit);
+            notificationHistoryMore->setText(QStringLiteral("Show %1 more").arg(
+                qMin(qsizetype(notificationPageSize), qMax(qsizetype(0), records.size() - historyVisibleLimit))));
+        }
+        if (!notificationHistoryRows || settingsPage != SettingsPage::NotificationHistory)
+            return;
+        auto *rows = static_cast<QGridLayout *>(notificationHistoryRows->layout());
+        clearLayout(rows);
+        const int columns = settingsPageColumns();
+        rows->setColumnStretch(0, 1);
+        rows->setColumnStretch(1, columns == 2 ? 1 : 0);
+        const auto count = qMin(records.size(), qsizetype(historyVisibleLimit));
+        for (qsizetype i = 0; i < count; ++i) {
+            const auto record = records.at(i).toObject();
+            auto *entry = new SelectorRow(theme, {}, false, {}, {});
+            entry->setFixedHeight(62);
+            const auto title = record.value(QStringLiteral("title")).toString();
+            const auto bodyPreview = record.value(QStringLiteral("body")).toString().simplified();
+            const auto preview = title + (bodyPreview.isEmpty() ? QString() : QStringLiteral(" · ") + bodyPreview);
+            entry->setAccessibleName(QStringLiteral("Open notification: %1").arg(title));
+            entry->setToolTip(QStringLiteral("Open full notification"));
+            entry->setObjectName(QStringLiteral("NotificationHistoryEntry"));
+            auto *line = row(entry, 12);
+            line->setContentsMargins(11, 5, 11, 5);
+            auto *labels = column(nullptr, {}, 3);
+            labels->addWidget(notificationHistoryText(notificationHistoryMeta(record), 11, theme.subtle));
+            labels->addWidget(notificationHistoryText(preview, 13, theme.foreground));
+            line->addLayout(labels, 1);
+            auto *dots = textLabel(QStringLiteral("\u2026"), 13, theme.subtle);
+            dots->setObjectName(QStringLiteral("NotificationHistoryDisclosure"));
+            // Keep room for the full glyph and fractional-DPI pixel snapping.
+            dots->setFixedWidth(qMax(22, qCeil(QFontMetricsF(dots->font()).horizontalAdvance(dots->text())) + 4));
+            dots->setAlignment(Qt::AlignCenter);
+            line->addWidget(dots);
+            for (auto *label : entry->findChildren<QLabel *>())
+                label->setAttribute(Qt::WA_TransparentForMouseEvents);
+            rows->addWidget(entry, int(i / columns), int(i % columns));
+            QObject::connect(entry, &QAbstractButton::clicked, window, [this, record] {
+                selectedNotification = record;
+                notificationHistoryScroll = preferences->verticalScrollBar()->value();
+                openSettingsPage(SettingsPage::NotificationDetail, 0);
+            });
+        }
+        notificationHistoryRows->setVisible(count > 0);
+    }
+
+    void rememberNotification(const PillNotification &notice)
+    {
+        if (!notificationHistoryEnabled())
+            return;
+        const auto app = notice.app.simplified().left(100);
+        const auto title = notice.title.simplified().left(512);
+        if (app.isEmpty() || title.isEmpty())
+            return;
+        auto records = notificationHistory();
+        QJsonObject record{{QStringLiteral("time"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                          {QStringLiteral("app"), app}, {QStringLiteral("title"), title}};
+        // Existing title-only users must choose whether to retain Windows message text.
+        if (notice.isWindows() && !notice.body.isEmpty() &&
+            option(QStringLiteral("SaveNotificationMessageText"), false).toBool())
+            record.insert(QStringLiteral("body"), notice.body.left(4096));
+        records.prepend(record);
+        while (records.size() > notificationHistoryLimit)
+            records.removeLast();
+        auto payload = QJsonDocument(records).toJson(QJsonDocument::Compact);
+        while (payload.size() > notificationHistoryBytes && records.size() > 1) {
+            records.removeLast();
+            payload = QJsonDocument(records).toJson(QJsonDocument::Compact);
+        }
+        store(QStringLiteral("NotificationHistory"), payload);
+        refreshNotificationHistory();
+    }
+
+    void addNotificationHistorySettings(QVBoxLayout &cards)
+    {
+        auto *group = settingsGroup(&cards, QStringLiteral("Notification history"),
+            QStringLiteral("Keep up to 100 recent alerts on this PC."), true);
+        group->addWidget(settingsToggle(QStringLiteral("Keep notification history"), {}, {},
+            QStringLiteral("EnabledSwitch"), notificationHistoryEnabled(), [this](bool enabled) {
+                store(QStringLiteral("KeepNotificationHistory"), enabled);
+                return true;
+            }));
+        notificationHistoryLink = actionButton(QStringLiteral("View history"));
+        notificationHistoryLink->setAccessibleName(QStringLiteral("View notification history"));
+        group->addWidget(notificationHistoryLink, 0, Qt::AlignLeft);
+        QObject::connect(notificationHistoryLink, &QToolButton::clicked, window, [this] {
+            historyVisibleLimit = notificationPageSize;
+            this->openSettingsPage(SettingsPage::NotificationHistory, 0);
+        });
+        refreshNotificationHistory();
+    }
+
+    void addNotificationHistoryPage(QVBoxLayout &cards)
+    {
+        auto *group = settingsGroup(&cards, QStringLiteral("History options"), {}, true);
+        group->addWidget(settingsToggle(QStringLiteral("Save notification message text"),
+            QStringLiteral("Save future Windows notification text on this PC. Off by default."), {},
+            QStringLiteral("EnabledSwitch"),
+            option(QStringLiteral("SaveNotificationMessageText"), false).toBool(), [this](bool enabled) {
+                store(QStringLiteral("SaveNotificationMessageText"), enabled);
+                return true;
+            }, true));
+        historyClear = actionButton(QStringLiteral("Clear notification history"));
+        historyClear->setAccessibleName(QStringLiteral("Clear notification history"));
+        group->addWidget(historyClear, 0, Qt::AlignLeft);
+        QObject::connect(historyClear, &QToolButton::clicked, window, [this] {
+            settings.remove(QStringLiteral("Island/NotificationHistory"));
+            refreshNotificationHistory();
+        });
+
+        notificationHistoryRows = new QWidget;
+        notificationHistoryRows->setObjectName(QStringLiteral("NotificationHistoryEntries"));
+        auto *entries = new QGridLayout(notificationHistoryRows);
+        entries->setContentsMargins(0, 0, 0, 0);
+        entries->setHorizontalSpacing(10);
+        entries->setVerticalSpacing(4);
+        group->addWidget(notificationHistoryRows);
+        notificationHistoryMore = actionButton(QStringLiteral("Show more"));
+        notificationHistoryMore->setAccessibleName(QStringLiteral("Show older notifications"));
+        group->addWidget(notificationHistoryMore, 0, Qt::AlignLeft);
+        QObject::connect(notificationHistoryMore, &QToolButton::clicked, window, [this] {
+            historyVisibleLimit += notificationPageSize;
+            refreshNotificationHistory();
+            if (notificationHistoryMore->isVisible())
+                notificationHistoryMore->setFocus();
+        });
+        refreshNotificationHistory();
+    }
+
+    void addNotificationHistoryDetail(QVBoxLayout &cards)
+    {
+        if (selectedNotification.isEmpty())
+            return;
+        auto *content = settingsGroup(&cards, {}, {}, true);
+        content->addWidget(notificationHistoryText(notificationHistoryMeta(selectedNotification), 11, theme.subtle));
+        auto *fullTitle = notificationHistoryText(selectedNotification.value(QStringLiteral("title")).toString(),
+                                                  17, theme.foreground, true);
+        fullTitle->setObjectName(QStringLiteral("NotificationHistoryFullTitle"));
+        content->addWidget(fullTitle);
+        const auto body = selectedNotification.value(QStringLiteral("body")).toString();
+        if (!body.isEmpty()) {
+            auto *fullText = notificationHistoryText(body, 13, theme.foreground, true);
+            fullText->setObjectName(QStringLiteral("NotificationHistoryFullText"));
+            content->addWidget(fullText);
+        }
+        auto *remove = actionButton(QStringLiteral("Delete notification"));
+        remove->setAccessibleName(QStringLiteral("Delete notification"));
+        content->addWidget(remove, 0, Qt::AlignLeft);
+        QObject::connect(remove, &QToolButton::clicked, window, [this] {
+            auto records = notificationHistory();
+            for (qsizetype i = 0; i < records.size(); ++i) {
+                if (records.at(i).toObject() != selectedNotification)
+                    continue;
+                records.removeAt(i);
+                if (records.isEmpty())
+                    settings.remove(QStringLiteral("Island/NotificationHistory"));
+                else
+                    store(QStringLiteral("NotificationHistory"), QJsonDocument(records).toJson(QJsonDocument::Compact));
+                break;
+            }
+            selectedNotification = {};
+            returnToParentSettingsPage();
+        });
+    }
+
     void enqueueNotification(PillNotification notification)
     {
         if (sessionLocked)
             return;
+        if (notification.clipboardNotice) {
+            notificationQueue.removeIf([](const PendingNotification &item) { return item.content.clipboardNotice; });
+            if (currentNotification.clipboardNotice) {
+                currentNotification = {};
+                notificationDuration.stop();
+            }
+        } else {
+            rememberNotification(notification);
+            if (notification.isWindows())
+                notification.body = notification.body.simplified().left(1024);
+        }
         if (notification.isBattery()) {
             notificationQueue.removeIf([](const PendingNotification &item) { return item.content.isBattery(); });
             if (currentNotification.isBattery()) {
                 currentNotification = {};
                 notificationDuration.stop();
             }
-        } else if (notification.isColorSwatch() || !notification.iconAssetPath.isEmpty()) {
+        } else if (!notification.clipboardNotice && (notification.isColorSwatch() || !notification.iconAssetPath.isEmpty())) {
             notificationQueue.removeIf([](const PendingNotification &item) {
-                return item.content.isColorSwatch() || !item.content.iconAssetPath.isEmpty();
+                return !item.content.clipboardNotice && (item.content.isColorSwatch() || !item.content.iconAssetPath.isEmpty());
             });
-            if (currentNotification.isColorSwatch() || !currentNotification.iconAssetPath.isEmpty()) {
+            if (!currentNotification.clipboardNotice &&
+                (currentNotification.isColorSwatch() || !currentNotification.iconAssetPath.isEmpty())) {
                 currentNotification = {};
                 notificationDuration.stop();
             }
@@ -4744,7 +5580,7 @@ struct ControlCenter::State {
             pill->setAttribute(Qt::WA_TransparentForMouseEvents, hidden);
             pill->setWindowOpacity(opacity);
         };
-        const bool banner = notificationShowing || notificationClosing;
+        const bool banner = notificationShowing || notificationClosing || mediaBanner;
         setHidden(window, screenCapturePending || pillHidden(display, false, banner));
         for (auto it = monitorPills.cbegin(); it != monitorPills.cend(); ++it)
             setHidden(it.value(), screenCapturePending || pillHidden(it.key(), true, banner));
@@ -4900,8 +5736,9 @@ struct ControlCenter::State {
 
     bool shouldOpenOnHover() const
     {
-        return !(notificationShowing && !currentNotification.appId.isEmpty()) &&
-            !showTransferReceipt() && onboarding != Onboarding::Falling && (hoverEnabled() ||
+        return (!primaryPill.permission || primaryPill.permission->isHidden()) &&
+            !(notificationShowing && !currentNotification.appId.isEmpty()) &&
+            !mediaBanner && !showTransferReceipt() && onboarding != Onboarding::Falling && (hoverEnabled() ||
             (onboarding == Onboarding::Welcome && welcomeUnobstructed()));
     }
 
@@ -5043,7 +5880,7 @@ struct ControlCenter::State {
 
     bool wantsDark() const
     {
-        if (themeMode == QStringLiteral("Dark"))
+        if (themeMode == QStringLiteral("Dark") || themeMode == QStringLiteral("True Black"))
             return true;
         if (themeMode == QStringLiteral("Light"))
             return false;
@@ -5059,12 +5896,15 @@ struct ControlCenter::State {
     void applyTheme()
     {
         const bool dark = wantsDark();
-        if (theme.dark == dark)
+        const auto colors = appearancePalette(dark, themeMode);
+        if (theme.shell == colors.shell)
             return;
-        theme = paletteFor(dark);
+        theme = colors;
         desktopWidgets.setTheme(desktopWidgetTheme());
         build();
         place();
+        updateTrack();
+        updateCompactStatus();
     }
 
     QScrollArea *scroller(bool smoothWheel = false)
@@ -5083,26 +5923,42 @@ struct ControlCenter::State {
 
     void buildCompact(PillWidgets &pill, QWidget *host, QScreen *screen = nullptr)
     {
-        auto *target = new CompactPillButton(theme);
+        const auto compactTheme = islandTheme(theme);
+        auto *target = new CompactPillButton(compactTheme);
         target->setParent(host);
         pill.compact = target;
-        auto *body = column(target, {}, 0);
+        auto *strip = row(target, 8);
+        strip->setDirection(QBoxLayout::LeftToRight);
+        strip->setSizeConstraint(QLayout::SetNoConstraint);
+        pill.primary = Activity::Automatic;
+        pill.satellites = 0;
+        pill.motion = {};
+        pill.mainSlot = new QWidget(target);
+        pill.mainSlot->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+        auto *body = column(pill.mainSlot, {}, 0);
+        body->setSizeConstraint(QLayout::SetNoConstraint);
+        strip->addWidget(pill.mainSlot, 1);
         body->setAlignment(Qt::AlignTop);
         pill.miniHeader = new QWidget(target);
         auto *layout = row(pill.miniHeader, 10);
+        layout->setSizeConstraint(QLayout::SetNoConstraint);
         layout->setContentsMargins(16, 0, 15, 0);
         body->addWidget(pill.miniHeader, 1);
         pill.miniArt = new AlbumArt(theme.dark
-            ? QStringLiteral(":/assets/compactDark/imgMidnightCityRecordArtwork1.svg")
+            ? QStringLiteral(":/assets/MidnightCityRecordArtwork.svg")
             : QStringLiteral(":/assets/compactLight/imgMidnightCityRecordArtwork1.svg"), 36);
         layout->addWidget(pill.miniArt);
-        pill.miniTransferIcon = assetLabel(asset(theme, QStringLiteral("LanDrop")));
+        pill.miniTransferIcon = assetLabel(theme.dark ? QStringLiteral(":/assets/FileTransferArrows.svg") : asset(theme, QStringLiteral("LanDrop")));
         layout->addWidget(pill.miniTransferIcon);
         auto *information = new QVBoxLayout;
         information->setAlignment(Qt::AlignVCenter);
         information->setSpacing(0);
-        pill.miniTitle = textLabel({}, 13, theme.foreground, QFont::Bold);
-        pill.miniArtist = textLabel({}, 10, theme.subtle);
+        pill.miniTitle = textLabel({}, 14, compactTheme.foreground, QFont::DemiBold);
+        pill.miniArtist = new ActivityDetail(compactTheme.subtle);
+        static_cast<CrispLabel *>(pill.miniTitle)->elideWhenNarrow();
+        pill.miniArtist->elideWhenNarrow();
+        pill.miniArtist->setTextFormat(Qt::PlainText);
+        information->setSpacing(2);
         pill.miniTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         pill.miniArtist->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         information->addWidget(pill.miniTitle);
@@ -5138,23 +5994,82 @@ struct ControlCenter::State {
         pill.miniLyrics->setFixedHeight(lyricsStatusHeight);
         pill.miniLyrics->hide();
         body->addWidget(pill.miniLyrics);
-        pill.miniNetwork = new CompactNetworkRates(theme);
+        pill.miniNetwork = new CompactNetworkRates(compactTheme);
         pill.miniNetwork->hide();
         body->addWidget(pill.miniNetwork);
         pill.miniPeripherals = new CompactPeripheralBattery(theme);
         pill.miniPeripherals->hide();
         body->addWidget(pill.miniPeripherals);
-        pill.miniNotification = new NotificationBanner(theme, target);
+        pill.miniNotification = new NotificationBanner(compactTheme, target);
         auto *notificationEffect = new QGraphicsOpacityEffect(pill.miniNotification);
         notificationEffect->setOpacity(1);
+        notificationEffect->setEnabled(false);
         pill.miniNotification->setGraphicsEffect(notificationEffect);
         pill.miniNotification->hide();
         body->addWidget(pill.miniNotification, 1);
         for (auto *child : target->findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        pill.permission = new QWidget;
+        pill.permission->setObjectName(QStringLiteral("AgentPermission"));
+        auto *prompt = column(pill.permission, QMargins(22, 12, 22, 12), 6);
+        pill.permissionTitle = textLabel({}, 12, compactTheme.foreground, QFont::DemiBold);
+        pill.permissionAction = textLabel({}, 13, compactTheme.foreground, QFont::DemiBold);
+        for (auto *label : {pill.permissionTitle, pill.permissionAction}) {
+            label->setTextFormat(Qt::PlainText);
+            label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            prompt->addWidget(label);
+        }
+        pill.permissionScroll = scroller();
+        pill.permissionScroll->setWidgetResizable(false);
+        pill.permissionScroll->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        pill.permissionScroll->setFocusPolicy(Qt::StrongFocus);
+        pill.permissionText = new CrispLabel({}, compactTheme.subtle);
+        pill.permissionText->setFont(islandFont(12));
+        pill.permissionText->setTextFormat(Qt::PlainText);
+        pill.permissionText->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        pill.permissionText->wrapToWidth();
+        pill.permissionScroll->setWidget(pill.permissionText);
+        pill.permissionText->setAutoFillBackground(false);
+        prompt->addWidget(pill.permissionScroll);
+        pill.permissionScroll->show();
+        auto *actions = new QHBoxLayout;
+        actions->setSpacing(8);
+        prompt->addLayout(actions);
+        pill.deny = actionButton(QStringLiteral("Deny"));
+        pill.review = actionButton(QStringLiteral("Review"));
+        pill.always = actionButton(QStringLiteral("Allow always"));
+        pill.once = actionButton(QStringLiteral("Allow once"), true);
+        pill.back = actionButton(QStringLiteral("Back"));
+        pill.confirm = actionButton(QStringLiteral("Confirm always"), true);
+        actions->addWidget(pill.back);
+        actions->addStretch();
+        for (auto *button : {pill.deny, pill.review, pill.always, pill.once, pill.confirm}) {
+            actions->addWidget(button);
+        }
+        for (auto *button : {pill.review, pill.always, pill.once, pill.deny, pill.back, pill.confirm}) {
+            QObject::connect(button, &QAbstractButton::clicked, button, [this, &pill, button] {
+                const auto session = pill.request;
+                if (!button->isVisible() || sessionLocked) return;
+                if (button == pill.review || button == pill.always || button == pill.back) {
+                    if (button == pill.back && !confirmingScope)
+                        reviewedRequest.reset();
+                    else
+                        reviewedRequest = session;
+                    confirmingScope = button == pill.always;
+                    updateCompactStatus();
+                    return;
+                }
+                if (!repliesAllowed(session)) return;
+                sendAgentDecision(session, button == pill.once ? QStringLiteral("once") :
+                    button == pill.confirm ? QStringLiteral("always") : QStringLiteral("reject"));
+            });
+        }
+        pill.permission->hide();
+        body->addWidget(pill.permission);
+        pill.mainSlot->setAttribute(Qt::WA_TransparentForMouseEvents, false);
         pill.miniHeader->setAttribute(Qt::WA_TransparentForMouseEvents, false);
         pill.miniCancelTransfer = new MotionButton(theme, QStringLiteral("Cancel transfer"),
-                                              QSize(60, 28), {}, theme.quick, {}, 10);
+                                              QSize(60, 26), {}, compactTheme.quick, {}, 13);
         pill.miniCancelTransfer->setCaption(QStringLiteral("Cancel"));
         pill.miniCancelTransfer->hide();
         layout->addWidget(pill.miniCancelTransfer);
@@ -5190,14 +6105,144 @@ struct ControlCenter::State {
             openDelay.stop();
             for (auto *mirror : std::as_const(monitorPills))
                 mirror->stopHoverOpen();
+            if (mediaDownloading && engine && !downloaderSetupActive && updateStatus.isEmpty())
+                return engine->cancelDownload();
+            if (downloaderSetupActive && updateStatus.isEmpty())
+                return cancelDownloaderSetup();
             if (cancelUpdateDownload && cancelUpdateDownload->isVisible() && cancelUpdateDownload->isEnabled())
                 cancelUpdateDownload->trigger();
         });
-        target->contextForHold = [this] {
+        const auto badge = [&](Activity activity, const QString &name, const QString &icon = {}) {
+            auto *button = new ActivityBadge(compactTheme, name, icon);
+            button->mainSlot = pill.mainSlot;
+            button->drawAlternate = [this, &pill, activity, compactTheme](QPainter &p, QRectF area, bool big) {
+                const auto kind = big ? activity : pill.primary;
+                const auto &sessions = agentStatus.sessions();
+                QString title, subtitle;
+                if (kind == Activity::Agent && !sessions.isEmpty()) {
+                    const auto &session = sessions.front();
+                    const auto client = session.client == QStringLiteral("DeepSeek Harness") ? QStringLiteral("DeepSeek") : session.client;
+                    if (!big) {
+                        p.setFont(islandFont(client.size() > 6 ? 9 : 11, QFont::DemiBold));
+                        drawCrispText(p, area, Qt::AlignCenter, client, compactTheme.foreground);
+                        return;
+                    }
+                    title = session.title.isEmpty() ? session.project : session.title;
+                    subtitle = agentSessionStatus(session);
+                    if (title.isEmpty()) title = client;
+                    else subtitle.prepend(client + QStringLiteral(" \u00b7 "));
+                } else if (kind == Activity::Music) {
+                    if (!big) {
+                        p.translate(area.center() - QPointF(17, 12));
+                        pill.musicBars->drawContent(p);
+                        return;
+                    }
+                    const auto track = browser ? browser->matching(playback) : BrowserTrack{};
+                    title = track.songTitle.isEmpty() ? playback.title : track.songTitle;
+                    subtitle = trackDetail(track);
+                    p.save();
+                    p.translate(area.left() + 16, area.center().y() - 14);
+                    pill.miniArt->drawContent(p);
+                    p.restore();
+                    area.adjust(38, 0, 0, 0);
+                } else if (kind == Activity::Focus) {
+                    title = focusCountdown(focusRemaining());
+                    if (!big) {
+                        p.setFont(islandFont(title.size() > 5 ? 10 : 12, QFont::DemiBold));
+                        drawCrispText(p, area, Qt::AlignCenter, title, compactTheme.foreground);
+                        return;
+                    }
+                    subtitle = QStringLiteral("Focus timer");
+                } else if (kind == Activity::Transfer) {
+                    if (!big) {
+                        drawAsset(p, theme.dark ? QStringLiteral(":/assets/FileTransferArrows.svg") : asset(theme, QStringLiteral("LanDrop")), area.center());
+                        return;
+                    }
+                    title = activeTransfer.value(QStringLiteral("displayName")).toString();
+                    subtitle = activeTransfer.value(QStringLiteral("detail")).toString();
+                    if (subtitle.isEmpty())
+                        subtitle = activeTransfer.value(QStringLiteral("status")).toString() == QStringLiteral("awaiting_accept")
+                            ? QStringLiteral("Waiting for acceptance") : QString::number(int(activeTransfer.value(QStringLiteral("progressPct")).toDouble())) + u'%';
+                }
+                area.adjust(16, 0, -16, 0);
+                if (area.width() < 16) return;
+                const auto line = [&](const QString &text, int y, QColor ink) {
+                    drawCrispText(p, QRectF(area.x(), area.center().y() + y, area.width(), 18), Qt::AlignLeft,
+                                  p.fontMetrics().elidedText(text, Qt::ElideRight, int(area.width())), ink);
+                };
+                p.setFont(islandFont(12, QFont::DemiBold));
+                line(title, -17, compactTheme.foreground);
+                p.setFont(islandFont(11));
+                line(subtitle, 0, compactTheme.subtle);
+            };
+            button->hide();
+            strip->addWidget(button);
+            button->promote = [this, activity] {
+                openDelay.stop();
+                for (auto *mirror : std::as_const(monitorPills))
+                    mirror->stopHoverOpen();
+                preferredActivity = activity;
+                updateCompactStatus();
+            };
+            QObject::connect(button, &QAbstractButton::clicked, window, [this, activity, screen = QPointer<QScreen>(screen)] {
+                openDelay.stop();
+                for (auto *mirror : std::as_const(monitorPills))
+                    mirror->stopHoverOpen();
+                if (activity == Activity::Agent) {
+                    const auto &agents = agentStatus.sessions();
+                    if (!agents.isEmpty())
+                        openAgent(agents.front());
+                } else if (activity == Activity::Music) {
+                    musicCommand(MediaCommand::Toggle);
+                } else {
+                    if (screen)
+                        activatePillDisplay(screen);
+                    clickOpened = true;
+                    changeView(View::Panel);
+                }
+            });
+            return button;
+        };
+        pill.transferBadge = badge(Activity::Transfer, QStringLiteral("Show transfer"),
+            theme.dark ? QStringLiteral(":/assets/FileTransferArrows.svg") : asset(theme, QStringLiteral("LanDrop")));
+        pill.agentBadge = badge(Activity::Agent, QStringLiteral("Show agent"));
+        pill.agentBadge->useCompactCaption();
+        pill.musicBadge = badge(Activity::Music, QStringLiteral("Show music"));
+        pill.focusBadge = badge(Activity::Focus, QStringLiteral("Show focus timer"));
+        pill.focusBadge->useCompactCaption();
+        pill.focusBadge->setToolTip(QStringLiteral("Open focus controls"));
+        pill.focusBadge->setAccessibleDescription(QStringLiteral("Click to open Control center. Drag toward the larger pill to show the timer."));
+        pill.musicBadge->setToolTip(QStringLiteral("Play or pause music"));
+        pill.musicBadge->setAccessibleDescription(QStringLiteral("Click to toggle playback. Drag toward the larger pill to show music."));
+        pill.agentBadge->setAccessibleDescription(QStringLiteral("Click to focus the agent. Drag toward the larger pill to show details."));
+        auto *musicGlyph = pill.musicBars = new Meter(compactTheme, true);
+        musicGlyph->setAttribute(Qt::WA_TransparentForMouseEvents);
+        row(pill.musicBadge, 0)->addWidget(musicGlyph, 0, Qt::AlignCenter);
+        target->contextForHold = [this, &pill] {
+            pill.compact->setProperty("primaryRect", pill.mainSlot->geometry());
             return view == View::Compact && !hoverEnabled() ? compactContext() : CompactPillContext{};
         };
         target->openContext = [this] { openCompactContext(); };
         QObject::connect(target, &QAbstractButton::clicked, window, [this, target, targetScreen = QPointer<QScreen>(screen)] {
+            if (mediaReceiptVisible && !mediaPath.isEmpty()) {
+                const QFileInfo file(mediaPath);
+                mediaReceiptTimer.stop();
+                mediaTitle.clear();
+                mediaPath.clear();
+                updateCompactStatus();
+                const auto ext = file.suffix().toLower();
+                if (!file.isFile())
+                    window->showStatus(QStringLiteral("Downloaded file no longer available"));
+                else if (ext == QStringLiteral("mp4") || ext == QStringLiteral("mp3") ||
+                         ext == QStringLiteral("webm") || ext == QStringLiteral("mkv")) {
+                    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.absoluteFilePath())))
+                        window->showStatus(QStringLiteral("Could not open the download"));
+                } else {
+                    QProcess::startDetached(QStringLiteral("explorer.exe"),
+                        {QStringLiteral("/select,"), QDir::toNativeSeparators(file.absoluteFilePath())});
+                }
+                return;
+            }
             if (target->tookHoldAction() || (hoverEnabled() && openCompactContext()))
                 return;
             if (targetScreen)
@@ -5404,7 +6449,12 @@ struct ControlCenter::State {
     void musicCommand(MediaCommand command, qint64 position = 0)
     {
         const auto track = browser ? browser->matching(playback) : BrowserTrack{};
-        if ((command == MediaCommand::Toggle && track.canSetPlaying) ||
+        if (command == MediaCommand::Next && !track.next && !track.queue.isEmpty()) {
+            browser->play(track, track.queue.first().id);
+            return;
+        }
+        if ((command == MediaCommand::Next && track.next) ||
+            (command == MediaCommand::Toggle && track.canSetPlaying) ||
             (command == MediaCommand::Previous && (track.seek || track.previous)) ||
             (command == MediaCommand::Shuffle && track.shuffle >= 0) ||
             (command == MediaCommand::Repeat && track.repeatMode >= 0)) {
@@ -5463,7 +6513,7 @@ struct ControlCenter::State {
 
         auto *transport = row(nullptr, 15);
         transport->addStretch();
-        const auto round = theme.dark ? QColor("#353537") : QColor("#efefed");
+        const auto round = theme.shell == Qt::black ? theme.quick : theme.dark ? QColor("#353537") : QColor("#efefed");
         previous = iconButton(QStringLiteral("Previous track"), QStringLiteral("PreviousTrack"), 36, round);
         play = iconButton(QStringLiteral("Play"), QStringLiteral("PauseIcon"), 52, theme.inverse, theme.inverseInk);
         next = iconButton(QStringLiteral("Next track"), QStringLiteral("NextTrack"), 36, round);
@@ -5699,6 +6749,8 @@ struct ControlCenter::State {
     {
         if (!panel)
             return;
+        if (!sections[DownloadSection] && sectionVisible(DownloadSection) && pluginEnabled(downloadId))
+            sections[DownloadSection] = downloadCard();
         int shownCount = 0;
         for (auto *button : connections)
             quickLayout->removeWidget(button);
@@ -5837,16 +6889,28 @@ struct ControlCenter::State {
         sharePanel = new QWidget(window);
         sharePanel->installEventFilter(window);
         sharePanel->hide();
-        auto *body = column(sharePanel, QMargins(19, 14, 19, 16), 8);
+        const auto colors = islandTheme(theme);
+        auto *body = column(sharePanel, QMargins(16, 11, 16, 11), 6);
+        const auto capsule = [&](const QString &caption) {
+            auto *button = actionButton(caption);
+            button->setFont(islandFont(11, QFont::DemiBold));
+            button->setFixedHeight(26);
+            button->setStyleSheet(QStringLiteral(
+                "QToolButton { background: %1; border: none; border-radius: 13px; padding: 0 10px; }"
+                "QToolButton:hover, QToolButton:focus { background: %2; }")
+                .arg(colors.quick.name(), colors.hover.name()));
+            return button;
+        };
         auto *heading = row(nullptr, 8);
-        heading->addWidget(textLabel(QStringLiteral("Share with LanDrop"), 18, theme.foreground, QFont::Bold));
+        heading->addWidget(textLabel(QStringLiteral("Share with LanDrop"), 14, colors.foreground, QFont::DemiBold));
         heading->addStretch();
-        auto *cancel = actionButton(QStringLiteral("Close"));
+        auto *cancel = capsule(QStringLiteral("Close"));
         cancel->setFocusPolicy(Qt::StrongFocus);
         QObject::connect(cancel, &QAbstractButton::clicked, window, [this] { changeView(View::Compact); });
         heading->addWidget(cancel);
         body->addLayout(heading);
-        shareFiles = textLabel({}, 11, theme.subtle);
+        shareFiles = textLabel({}, 12, colors.subtle);
+        shareFiles->setFont(islandFont(12));
         shareFiles->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         body->addWidget(shareFiles);
 
@@ -5888,10 +6952,11 @@ struct ControlCenter::State {
         body->addWidget(sharePairForm);
 
         auto *bottom = row(nullptr, 8);
-        shareStatus = textLabel({}, 11, theme.subtle);
+        shareStatus = textLabel({}, 12, colors.subtle);
+        shareStatus->setFont(islandFont(12));
         shareStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         bottom->addWidget(shareStatus, 1);
-        shareRefresh = actionButton(QStringLiteral("Refresh"));
+        shareRefresh = capsule(QStringLiteral("Refresh"));
         shareRefresh->setFocusPolicy(Qt::StrongFocus);
         QObject::connect(shareRefresh, &QAbstractButton::clicked, window, [this] {
             shareSearch.restart();
@@ -5927,7 +6992,9 @@ struct ControlCenter::State {
             else if (kind == QStringLiteral("phone") || kind == QStringLiteral("android") ||
                      id.startsWith(QStringLiteral("android-")))
                 type = QStringLiteral("Phone");
-            auto *choice = new SelectorRow(theme, name, false, {}, asset(theme, QStringLiteral("Device") + type));
+            auto *choice = new SelectorRow(islandTheme(theme), name, false, {},
+                theme.dark && type == QStringLiteral("Phone") ? QStringLiteral(":/assets/Phone.svg")
+                                                             : asset(theme, QStringLiteral("Device") + type), true);
             choice->setAccessibleDescription(needsCode ? type + QStringLiteral(" · Pair code required") : type);
             shareDeviceRows->addWidget(choice);
             QObject::connect(choice, &QAbstractButton::clicked, window, [this, device, needsCode] {
@@ -5941,7 +7008,7 @@ struct ControlCenter::State {
                 }
             });
         }
-        shareDevices->setFixedHeight(qBound(1, int(sharePeers.size()), 5) * 41 - 3);
+        shareDevices->setFixedHeight(qBound(1, int(sharePeers.size()), 5) * 37 - 3);
     }
 
     void updateShare()
@@ -5970,7 +7037,7 @@ struct ControlCenter::State {
             else
                 message = QStringLiteral("Looking for nearby devices…");
         }
-        fitText(shareStatus, message, shareWidth - 119);
+        fitText(shareStatus, message, shareWidth - 40 - shareRefresh->sizeHint().width());
         if (view == View::Share) {
             sharePanel->layout()->activate();
             positionChildren();
@@ -6033,7 +7100,7 @@ struct ControlCenter::State {
         auto *summary = textLabel({}, 11, theme.subtle);
         summary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         fitText(summary, paths.size() == 1 ? QFileInfo(paths.first()).fileName()
-                                          : QStringLiteral("%1 files").arg(paths.size()), shareWidth - 38);
+                                          : QStringLiteral("%1 files").arg(paths.size()), converterWidth - 38);
         body->addWidget(summary);
         if (action == FileDropAction::Ask) {
             auto *buttons = row(nullptr, 8);
@@ -6917,8 +7984,63 @@ struct ControlCenter::State {
                 LocalPlugin::downloader().resolve("createWinLookDownloaderV1"));
             if (create)
                 engine.reset(create(&settings));
+            if (engine)
+                watchMediaDownloads();
         }
         return engine.get();
+    }
+
+    void showMediaProgress(const MediaDownloadProgress &progress)
+    {
+        mediaReceiptTimer.stop();
+        mediaPath.clear();
+        mediaDownloading = true;
+        const auto title = progress.title.isEmpty() ? QStringLiteral("YouTube Downloader") : progress.title;
+        // WLPROG already includes speed, ETA and percentage in the phase.
+        auto detail = progress.phase.isEmpty() ? QStringLiteral("Connecting…") : progress.phase;
+        if (!progress.postProcessing && progress.percent >= 0 && !detail.contains(u'%'))
+            detail += QStringLiteral(" · %1%").arg(progress.percent);
+        if (mediaTitle == title && mediaDetail == detail && mediaPercent == progress.percent)
+            return;
+        mediaTitle = title;
+        mediaDetail = detail;
+        mediaPercent = progress.postProcessing ? -1 : progress.percent;
+        updateCompactStatus();
+    }
+
+    void watchMediaDownloads()
+    {
+        // The card may be discarded while yt-dlp is running. Observe the engine
+        // once per instance and let the main window own the notification.
+        engine->observe(window, [this] {
+            if (!engine)
+                return;
+            if (engine->downloading()) {
+                showMediaProgress(engine->progress());
+                return;
+            }
+            if (!mediaDownloading)
+                return;
+            // The engine clears progress immediately before updating history.
+            QTimer::singleShot(0, window, [this] {
+                if (!engine || !mediaDownloading || engine->downloading())
+                    return;
+                mediaDownloading = false;
+                const auto history = engine->history();
+                const auto error = engine->lastError();
+                if (error.isEmpty() && !history.isEmpty() && history.first().completedAtMs >= mediaStarted &&
+                    QFileInfo(history.first().filePath).isFile()) {
+                    mediaPath = history.first().filePath;
+                    mediaTitle = QStringLiteral("Download complete");
+                    mediaDetail = QStringLiteral("Click to open · %1").arg(history.first().title);
+                } else {
+                    mediaTitle = QStringLiteral("YouTube Downloader");
+                    mediaDetail = error.isEmpty() ? QStringLiteral("Download ended without a saved file") : error;
+                }
+                mediaReceiptTimer.start(9000);
+                updateCompactStatus();
+            });
+        });
     }
 
     void fillDownloadLink(QLineEdit *field)
@@ -6931,6 +8053,430 @@ struct ControlCenter::State {
             }
         }
         window->showStatus(QStringLiteral("No matching YouTube video. Paste a link instead."));
+    }
+
+    using DownloaderTool = YouTubeDownloader::Tool;
+    using DownloaderPlan = QList<DownloaderTool>;
+
+    void addDownloaderProgress(QVBoxLayout *card)
+    {
+        auto *label = static_cast<CrispLabel *>(textLabel(downloaderPillDetail, 11, theme.subtle));
+        label->wrapToWidth();
+        downloaderSetupLabel = label;
+        card->addWidget(label);
+        auto *bar = new QProgressBar;
+        bar->setAccessibleName(QStringLiteral("YouTube Downloader setup progress"));
+        bar->setFixedHeight(4);
+        bar->setTextVisible(false);
+        bar->setRange(0, downloaderPillPercent < 0 ? 0 : 100);
+        bar->setValue(qMax(0, downloaderPillPercent));
+        bar->setStyleSheet(primaryPill.miniProgress->styleSheet());
+        downloaderSetupProgress = bar;
+        card->addWidget(bar);
+    }
+
+    void setDownloaderProgress(const QString &title, const QString &detail, int percent)
+    {
+        downloaderPillTitle = title;
+        downloaderPillDetail = detail;
+        downloaderPillPercent = percent;
+        updateCompactStatus();
+    }
+
+    void updateDownloaderStep(const QString &status, int percent)
+    {
+        if (!downloaderSetupActive || downloaderSetupQueue.isEmpty())
+            return;
+        const auto step = downloaderSetupTotal - downloaderSetupQueue.size() + 1;
+        const auto name = downloaderToolName(downloaderSetupQueue.first());
+        const auto detail = percent < 0 ? status :
+            QStringLiteral("Downloading %1 · %2%").arg(name).arg(percent);
+        setDownloaderProgress(QStringLiteral("YouTube Downloader · %1 of %2").arg(step).arg(downloaderSetupTotal),
+                              detail, percent);
+    }
+
+    void cancelDownloaderSetup()
+    {
+        if (!downloaderSetupActive)
+            return;
+        downloaderSetupActive = false;
+        if (downloaderInstaller)
+            downloaderInstaller->cancelToolInstall();
+        finishDownloaderSetup(QStringLiteral("Setup canceled. Completed tools are kept."));
+    }
+
+    YouTubeDownloader &downloadToolInstaller()
+    {
+        if (!downloaderInstaller) {
+            downloaderInstaller = std::make_unique<YouTubeDownloader>(settings);
+            QObject::connect(downloaderInstaller.get(), &YouTubeDownloader::stateChanged, window, [this] {
+                if (!downloaderSetupActive)
+                    return;
+                updateDownloaderStep(downloaderInstaller->toolStatus(), downloaderInstaller->toolProgress());
+                if (downloaderSetupLabel)
+                    downloaderSetupLabel->setText(downloaderPillDetail);
+                if (downloaderSetupProgress) {
+                    const int percent = downloaderInstaller->toolProgress();
+                    downloaderSetupProgress->setRange(0, percent < 0 ? 0 : 100);
+                    downloaderSetupProgress->setValue(qMax(0, percent));
+                }
+            });
+            QObject::connect(downloaderInstaller.get(), &YouTubeDownloader::toolInstallFinished, window,
+                [this](bool ok, const QString &, const QString &message) {
+                    if (!downloaderSetupActive || downloaderSetupQueue.isEmpty())
+                        return;
+                    const auto completed = downloaderSetupQueue.takeFirst();
+                    if (!ok) {
+                        finishDownloaderSetup(QStringLiteral("Setup stopped. %1").arg(message));
+                        return;
+                    }
+                    if (completed == DownloaderTool::Ffmpeg &&
+                        !YouTubeDownloader::hasFfprobe(downloaderInstaller->customFfmpegPath()) &&
+                        !downloaderInstaller->customFfmpegPath().isEmpty()) {
+                        // The confirmation discloses use of the managed pair in place of an incomplete custom path.
+                        downloaderInstaller->setCustomFfmpegPath({});
+                    }
+                    QTimer::singleShot(0, window, [this] {
+                        advanceDownloaderSetup();
+                        if (downloaderSetupActive)
+                            refreshSettingsPage();
+                    });
+                });
+            QObject::connect(downloaderInstaller.get(), &YouTubeDownloader::toolInfoChanged, window, [this] {
+                if (downloaderSetupActive)
+                    return;
+                for (const auto tool : YouTubeDownloader::allTools) {
+                    if (auto *label = downloaderToolLabels[int(tool)].data()) {
+                        const auto info = downloaderInstaller->toolInfo(tool);
+                        label->setText(downloaderToolDetail(info));
+                        label->setToolTip(QDir::toNativeSeparators(info.path));
+                    }
+                }
+            });
+        }
+        return *downloaderInstaller;
+    }
+
+    static QString downloaderToolName(DownloaderTool tool)
+    {
+        switch (tool) {
+        case DownloaderTool::YtDlp: return QStringLiteral("yt-dlp");
+        case DownloaderTool::Ffmpeg: return QStringLiteral("FFmpeg");
+        case DownloaderTool::Deno: return QStringLiteral("JavaScript runtime");
+        }
+        return {};
+    }
+
+    static QString downloaderToolDetail(const YouTubeDownloader::ToolInfo &info)
+    {
+        using Source = YouTubeDownloader::ToolSource;
+        if (info.incomplete)
+            return QStringLiteral("Incomplete · ffprobe.exe is missing next to ffmpeg.exe");
+        if (info.source == Source::Missing)
+            return QStringLiteral("Not installed");
+        QStringList parts{info.runtimeName.isEmpty() ? QStringLiteral("Installed")
+                                                     : QStringLiteral("%1 installed").arg(info.runtimeName)};
+        if (!info.version.isEmpty())
+            parts << QStringLiteral("Version %1").arg(info.version);
+        parts << (info.source == Source::Managed ? QStringLiteral("Managed by WinLook")
+            : info.source == Source::Custom ? QStringLiteral("Custom location")
+            : QStringLiteral("Installed outside WinLook"));
+        return parts.join(QStringLiteral(" · "));
+    }
+
+    bool confirmDownloaderSetup(const DownloaderPlan &plan, bool includePlugin)
+    {
+        if (plan.isEmpty())
+            return true;
+        QDialog dialog(window);
+        dialog.setWindowTitle(QStringLiteral("YouTube Downloader setup"));
+        dialog.setFixedWidth(400);
+        dialog.setStyleSheet(QStringLiteral("QDialog { background: %1; }").arg(theme.shell.name()));
+        auto *layout = column(&dialog, QMargins(18, 18, 18, 18), 11);
+        layout->addWidget(textLabel(QStringLiteral("Download tools"), 17, theme.foreground, QFont::Bold));
+        addPluginDescription(layout, includePlugin
+            ? QStringLiteral("WinLook will install the YouTube Downloader plugin and download these missing tools:")
+            : QStringLiteral("WinLook will download these missing tools:"), true);
+        for (const auto tool : plan) {
+            QString description;
+            switch (tool) {
+            case DownloaderTool::YtDlp:
+                description = QStringLiteral("•  yt-dlp — downloads the video. From the yt-dlp GitHub project."); break;
+            case DownloaderTool::Ffmpeg:
+                description = QStringLiteral("•  FFmpeg and ffprobe — merge HD video with audio and make MP3s. From yt-dlp’s FFmpeg Builds."); break;
+            case DownloaderTool::Deno:
+                description = QStringLiteral("•  Deno — JavaScript runtime that unlocks YouTube formats. From its official GitHub project."); break;
+            }
+            addPluginDescription(layout, description, true);
+        }
+        if (plan.contains(DownloaderTool::Ffmpeg) && !downloadToolInstaller().customFfmpegPath().isEmpty())
+            addPluginDescription(layout, QStringLiteral("WinLook will use its managed FFmpeg pair instead of the incomplete custom selection."), true);
+        addPluginDescription(layout, QStringLiteral("Files are checked with SHA-256 and saved for your Windows account. No administrator access or PATH changes."), true);
+        auto *actions = row(nullptr, 8);
+        actions->addStretch();
+        auto *cancel = actionButton(QStringLiteral("Cancel"));
+        auto *install = actionButton(includePlugin ? QStringLiteral("Install plugin and tools") : QStringLiteral("Install tools"), true);
+        actions->addWidget(cancel);
+        actions->addWidget(install);
+        layout->addLayout(actions);
+        QObject::connect(cancel, &QToolButton::clicked, &dialog, &QDialog::reject);
+        QObject::connect(install, &QToolButton::clicked, &dialog, &QDialog::accept);
+        cancel->setFocus();
+        return dialog.exec() == QDialog::Accepted;
+    }
+
+    void refreshDownloaderCard()
+    {
+        // The installed module has its own DownloadEngine instance. Rebuild the
+        // visible download card so it discovers tools from the shared folder.
+        if (panel && sectionVisible(DownloadSection) && pluginEnabled(downloadId)) {
+            if (auto *old = sections[DownloadSection]) {
+                old->hide();
+                old->deleteLater();
+            }
+            sections[DownloadSection] = downloadCard();
+            arrangeModules();
+            place();
+        }
+    }
+
+    void finishDownloaderSetup(const QString &message)
+    {
+        downloaderSetupActive = false;
+        downloaderSetupReinstall = false;
+        downloaderSetupQueue.clear();
+        downloaderSetupStatus = message;
+        setDownloaderProgress({}, {}, -1);
+        if (view == View::Compact)
+            window->showStatus(message);
+        refreshSettingsPage();
+        refreshDownloaderCard();
+    }
+
+    void advanceDownloaderSetup()
+    {
+        if (!downloaderSetupActive || downloadToolInstaller().toolBusy())
+            return;
+        auto &installer = downloadToolInstaller();
+        // Recheck before each step; never install anything outside the approved list.
+        const auto missing = installer.missingTools();
+        if (!downloaderSetupReinstall) {
+            while (!downloaderSetupQueue.isEmpty() && !missing.contains(downloaderSetupQueue.first()))
+                downloaderSetupQueue.removeFirst();
+        }
+        if (downloaderSetupQueue.isEmpty()) {
+            finishDownloaderSetup(!missing.isEmpty()
+                ? QStringLiteral("Some tools are still missing. Review and retry setup.")
+                : downloaderSetupReinstall ? QStringLiteral("Dependencies are up to date.")
+                : QStringLiteral("All dependencies are installed. You’re ready to download."));
+            return;
+        }
+        installer.installTool(downloaderSetupQueue.first());
+    }
+
+    void startDownloaderSetup(DownloaderPlan plan, bool reinstall = false)
+    {
+        if (plan.isEmpty() || downloaderSetupActive)
+            return;
+        if (engine && (engine->downloading() || engine->toolBusy())) {
+            downloaderSetupStatus = QStringLiteral("Finish the current download or tool update, then retry setup.");
+            refreshSettingsPage();
+            return;
+        }
+        downloaderSetupTotal = int(plan.size());
+        downloaderSetupQueue = std::move(plan);
+        downloaderSetupReinstall = reinstall;
+        downloaderSetupActive = true;
+        downloaderSetupStatus.clear();
+        refreshSettingsPage();
+        refreshDownloaderCard();
+        advanceDownloaderSetup();
+    }
+
+    bool downloaderToolsBlocked() const
+    {
+        return pluginActionBusy() || (engine && (engine->downloading() || engine->toolBusy()));
+    }
+
+    QWidget *downloaderChip(const QString &text, bool attention)
+    {
+        auto *chip = new Surface(attention ? theme.foreground : theme.hover, 9);
+        auto *layout = row(chip, 0);
+        layout->setContentsMargins(8, 2, 8, 2);
+        layout->addWidget(textLabel(text, 10, attention ? theme.shell : theme.foreground, QFont::DemiBold));
+        chip->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        return chip;
+    }
+
+    void removeDownloaderTool(DownloaderTool tool)
+    {
+        if (downloaderToolsBlocked())
+            return;
+        downloaderSetupStatus = downloadToolInstaller().removeManagedTool(tool)
+            ? QStringLiteral("%1 removed.").arg(downloaderToolName(tool))
+            : QStringLiteral("Couldn’t remove %1. Close anything that’s using it and try again.").arg(downloaderToolName(tool));
+        refreshSettingsPage();
+        refreshDownloaderCard();
+    }
+
+    void addDownloaderToolRow(QVBoxLayout *group, DownloaderTool tool)
+    {
+        using Source = YouTubeDownloader::ToolSource;
+        auto &installer = downloadToolInstaller();
+        const auto info = installer.toolInfo(tool);
+        const bool installed = info.source != Source::Missing;
+        const bool blocked = downloaderToolsBlocked();
+
+        auto *item = new Surface(theme.card, 14, theme.cardOutline);
+        auto *layout = column(item, QMargins(12, 10, 12, 10), 5);
+        auto *heading = row(nullptr, 8);
+        QString title;
+        QString purpose;
+        switch (tool) {
+        case DownloaderTool::YtDlp:
+            title = QStringLiteral("yt-dlp");
+            purpose = QStringLiteral("Required. Downloads the video and audio from YouTube.");
+            break;
+        case DownloaderTool::Ffmpeg:
+            title = QStringLiteral("FFmpeg + ffprobe");
+            purpose = QStringLiteral("Required. Merges HD video with its audio and converts MP3s.");
+            break;
+        case DownloaderTool::Deno:
+            title = QStringLiteral("JavaScript runtime");
+            purpose = QStringLiteral("Required. Unlocks YouTube formats. WinLook installs Deno, or uses Node.js or Bun if you have them.");
+            break;
+        }
+        heading->addWidget(textLabel(title, 12, theme.foreground, QFont::DemiBold));
+        heading->addStretch();
+        const int queued = downloaderSetupActive ? int(downloaderSetupQueue.indexOf(tool)) : -1;
+        heading->addWidget(downloaderChip(queued == 0 ? QStringLiteral("Installing")
+            : queued > 0 ? QStringLiteral("Queued")
+            : installed ? QStringLiteral("Installed")
+            : info.incomplete ? QStringLiteral("Incomplete") : QStringLiteral("Missing"),
+            !installed && queued < 0));
+        layout->addLayout(heading);
+
+        auto *purposeLabel = static_cast<CrispLabel *>(textLabel(purpose, 10, theme.subtle));
+        purposeLabel->wrapToWidth();
+        layout->addWidget(purposeLabel);
+        auto *detail = static_cast<CrispLabel *>(textLabel(queued == 0 ? QStringLiteral("Installing now…")
+            : queued > 0 ? QStringLiteral("Waiting to install…") : downloaderToolDetail(info), 11, theme.foreground));
+        detail->wrapToWidth();
+        detail->setToolTip(QDir::toNativeSeparators(info.path));
+        downloaderToolLabels[int(tool)] = detail;
+        layout->addWidget(detail);
+
+        auto *actions = row(nullptr, 6);
+        const auto add = [&](const QString &label, bool primary, auto onClick) {
+            auto *button = actionButton(label, primary);
+            button->setEnabled(!blocked);
+            actions->addWidget(button);
+            QObject::connect(button, &QToolButton::clicked, window, onClick);
+        };
+        if (!installed) {
+            add(QStringLiteral("Install"), true, [this, tool] {
+                if (!downloaderToolsBlocked())
+                    startDownloaderSetup({tool}, true);
+            });
+        } else if (info.source == Source::Managed) {
+            add(tool == DownloaderTool::YtDlp ? QStringLiteral("Update") : QStringLiteral("Reinstall"), false, [this, tool] {
+                if (!downloaderToolsBlocked())
+                    startDownloaderSetup({tool}, true);
+            });
+            add(QStringLiteral("Remove"), false, [this, tool] { removeDownloaderTool(tool); });
+        }
+        if (installed) {
+            auto *show = actionButton(QStringLiteral("Show file"), false, true);
+            actions->addWidget(show);
+            QObject::connect(show, &QToolButton::clicked, window, [path = info.path] {
+                QProcess::startDetached(QStringLiteral("explorer.exe"),
+                    {QStringLiteral("/select,"), QDir::toNativeSeparators(path)});
+            });
+        }
+        actions->addStretch();
+        layout->addLayout(actions);
+        if (installed && info.source != Source::Managed)
+            detail->setToolTip(QStringLiteral("%1\nInstalled outside WinLook. Update or remove it with the app that installed it.")
+                .arg(QDir::toNativeSeparators(info.path)));
+        group->addWidget(item);
+    }
+
+    void addDownloaderDependencies(QVBoxLayout *cards)
+    {
+        auto &installer = downloadToolInstaller();
+        auto *group = settingsGroup(cards, QStringLiteral("Dependencies"),
+            QStringLiteral("Downloaded from official GitHub releases, verified with SHA-256, and kept in your user folder. "
+                           "No administrator access or PATH changes."), true);
+        const auto missing = installer.missingTools();
+        bool anyManaged = false;
+        for (const auto tool : YouTubeDownloader::allTools)
+            anyManaged = anyManaged || installer.toolInfo(tool).source == YouTubeDownloader::ToolSource::Managed;
+
+        if (downloaderSetupActive) {
+            addDownloaderProgress(group);
+            auto *cancel = actionButton(QStringLiteral("Cancel"));
+            group->addWidget(cancel, 0, Qt::AlignLeft);
+            QObject::connect(cancel, &QToolButton::clicked, window, [this] {
+                cancelDownloaderSetup();
+            });
+        } else {
+            const int toolCount = int(std::size(YouTubeDownloader::allTools));
+            auto *summary = static_cast<CrispLabel *>(textLabel(missing.isEmpty()
+                ? QStringLiteral("All %1 dependencies are installed. You’re ready to download.").arg(toolCount)
+                : QStringLiteral("%1 of %2 installed. Install the missing %3 to start downloading.")
+                    .arg(toolCount - missing.size()).arg(toolCount)
+                    .arg(missing.size() == 1 ? QStringLiteral("tool") : QStringLiteral("tools")),
+                12, theme.foreground, QFont::DemiBold));
+            summary->wrapToWidth();
+            group->addWidget(summary);
+            if (!downloaderSetupStatus.isEmpty())
+                addPluginDescription(group, downloaderSetupStatus, true);
+            auto *actions = row(nullptr, 6);
+            const bool blocked = downloaderToolsBlocked();
+            if (!missing.isEmpty()) {
+                auto *all = actionButton(QStringLiteral("Install all missing (%1)").arg(missing.size()), true);
+                all->setEnabled(!blocked);
+                actions->addWidget(all);
+                QObject::connect(all, &QToolButton::clicked, window, [this] {
+                    if (!downloaderToolsBlocked())
+                        startDownloaderSetup(downloadToolInstaller().missingTools());
+                });
+            }
+            if (anyManaged) {
+                auto *update = actionButton(QStringLiteral("Update all"));
+                update->setToolTip(QStringLiteral("Download the latest version of every tool WinLook manages."));
+                update->setEnabled(!blocked);
+                actions->addWidget(update);
+                QObject::connect(update, &QToolButton::clicked, window, [this] {
+                    if (downloaderToolsBlocked())
+                        return;
+                    DownloaderPlan plan;
+                    for (const auto tool : YouTubeDownloader::allTools) {
+                        const auto source = downloadToolInstaller().toolInfo(tool).source;
+                        if (source == YouTubeDownloader::ToolSource::Managed || source == YouTubeDownloader::ToolSource::Missing)
+                            plan.append(tool);
+                    }
+                    startDownloaderSetup(plan, true);
+                });
+                auto *removeAll = actionButton(QStringLiteral("Remove all"), false, true);
+                removeAll->setToolTip(QStringLiteral("Delete every tool WinLook installed. Tools installed by other apps are kept."));
+                removeAll->setEnabled(!blocked);
+                actions->addWidget(removeAll);
+                QObject::connect(removeAll, &QToolButton::clicked, window, [this] {
+                    if (downloaderToolsBlocked())
+                        return;
+                    downloaderSetupStatus = downloadToolInstaller().removeManagedTools()
+                        ? QStringLiteral("Removed every tool WinLook installed.")
+                        : QStringLiteral("Some tools couldn’t be removed. Close anything that’s using them and try again.");
+                    refreshSettingsPage();
+                    refreshDownloaderCard();
+                });
+            }
+            actions->addStretch();
+            group->addLayout(actions);
+        }
+        for (const auto tool : YouTubeDownloader::allTools)
+            addDownloaderToolRow(group, tool);
     }
 
     void addDownloadControls(QVBoxLayout *card, DownloadEngine *api)
@@ -6987,48 +8533,60 @@ struct ControlCenter::State {
                 QStringLiteral("MP3 %1").arg(api->defaultAudioBitrate()) :
                 quality == QStringLiteral("best") ? formats.first() : quality);
             const auto &p = api->progress();
-            const bool busy = api->downloading() || api->toolBusy();
+            const bool busy = api->downloading() || api->toolBusy() || downloaderSetupActive;
+            const auto missing = downloadToolInstaller().missingTools();
+            go->setEnabled(!downloaderSetupActive);
             format->setEnabled(!busy);
             current->setEnabled(!busy);
             link->setEnabled(!busy);
-            const int percent = api->toolBusy() ? api->toolProgress() : p.percent;
+            const int percent = downloaderSetupActive ? downloadToolInstaller().toolProgress()
+                : api->toolBusy() ? api->toolProgress() : p.percent;
             progress->setVisible(busy);
             progress->setRange(0, percent < 0 ? 0 : 100);
             progress->setValue(qMax(0, percent));
             QString message;
-            if (api->toolBusy())
+            if (downloaderSetupActive)
+                message = downloadToolInstaller().toolStatus();
+            else if (api->toolBusy())
                 message = api->toolStatus();
             else if (api->downloading())
                 message = QStringLiteral("%1  %2  %3  %4").arg(p.phase, percent < 0 ? QString{} :
                     QString::number(percent) + u'%', p.speed, p.eta.isEmpty() ? QString{} : QStringLiteral("ETA ") + p.eta);
-            else if (!api->lastError().isEmpty())
+            else if (!missing.isEmpty()) {
+                QStringList names;
+                for (const auto tool : missing)
+                    names << downloaderToolName(tool);
+                message = QStringLiteral("Missing %1. Select Set up downloader to install everything in one step.")
+                    .arg(names.join(QStringLiteral(", ")));
+            } else if (!api->lastError().isEmpty())
                 message = api->lastError();
-            else if (!api->toolStatus().isEmpty())
-                message = api->toolStatus();
             else if (const auto history = api->history(); !history.isEmpty())
                 message = QStringLiteral("Saved · ") + history.first().title.left(65);
             status->setVisible(!message.isEmpty());
             status->setText(message.left(180));
-            go->setText(busy ? QStringLiteral("Cancel") : api->ytDlpExecutable().isEmpty()
-                ? QStringLiteral("Install yt-dlp") : api->defaultFormat() == MediaDownloadFormat::AudioMp3 &&
-                api->ffmpegExecutable().isEmpty() ? QStringLiteral("Install FFmpeg") : QStringLiteral("Download"));
+            go->setText(downloaderSetupActive ? QStringLiteral("Setting up…") : busy ? QStringLiteral("Cancel")
+                : !missing.isEmpty() ? QStringLiteral("Set up downloader") : QStringLiteral("Download"));
             queuePageLayout();
         };
         api->observe(go, refresh);
+        QObject::connect(&downloadToolInstaller(), &YouTubeDownloader::stateChanged, go, refresh);
         refresh();
         QObject::connect(folder, &QToolButton::clicked, folder, [api] {
             if (QDir().mkpath(api->saveFolder()))
                 QDesktopServices::openUrl(QUrl::fromLocalFile(api->saveFolder()));
         });
-        QObject::connect(go, &QToolButton::clicked, go, [api, link] {
+        QObject::connect(go, &QToolButton::clicked, go, [this, api, link] {
+            if (downloaderSetupActive)
+                return;
             if (api->toolBusy())
                 return api->cancelToolInstall();
             if (api->downloading())
                 return api->cancelDownload();
-            if (api->ytDlpExecutable().isEmpty())
-                return api->installYtDlp();
-            if (api->defaultFormat() == MediaDownloadFormat::AudioMp3 && api->ffmpegExecutable().isEmpty())
-                return api->installFfmpeg();
+            if (const auto plan = downloadToolInstaller().missingTools(); !plan.isEmpty()) {
+                if (!downloaderToolsBlocked() && confirmDownloaderSetup(plan, false))
+                    startDownloaderSetup(plan);
+                return;
+            }
             MediaDownloadRequest request;
             request.url = link->text().trimmed();
             request.format = api->defaultFormat();
@@ -7037,7 +8595,9 @@ struct ControlCenter::State {
             request.outputFolder = api->saveFolder();
             request.embedMetadata = api->embedMetadata();
             request.allowPlaylist = api->allowPlaylist();
-            api->startDownload(request);
+            mediaStarted = QDateTime::currentMSecsSinceEpoch();
+            if (!api->startDownload(request) && !api->lastError().isEmpty())
+                window->showStatus(api->lastError());
         });
     }
 
@@ -7056,27 +8616,9 @@ struct ControlCenter::State {
 
     void downloadPreferences(QVBoxLayout *layout, DownloadEngine *api)
     {
-        auto *tools = settingsGroup(layout, QStringLiteral("Download tools"),
-            QStringLiteral("Public videos only. No browser cookies are read. Use only for content you have permission to save."));
+        auto *tools = settingsGroup(layout, QStringLiteral("Download"),
+            QStringLiteral("Public videos only. No browser cookies are read. Use only for content you have permission to save."), true);
         addDownloadControls(tools, api);
-        auto *line = row(nullptr, 6);
-        const auto tool = [&](const QString &name, auto fn) {
-            auto *button = actionButton(name);
-            line->addWidget(button);
-            QObject::connect(button, &QToolButton::clicked, button, [api, fn] { (api->*fn)(); });
-            const auto enable = [api, button] { button->setEnabled(!api->toolBusy() && !api->downloading()); };
-            api->observe(button, enable);
-            enable();
-        };
-        tool(QStringLiteral("Get yt-dlp"), &DownloadEngine::installYtDlp);
-        tool(QStringLiteral("Get FFmpeg"), &DownloadEngine::installFfmpeg);
-        line->addStretch();
-        tools->addLayout(line);
-        auto *runtimeInfo = textLabel(api->runtime().isEmpty() ?
-            QStringLiteral("Install Node.js or Deno for more YouTube formats.") :
-            QStringLiteral("JavaScript · ") + api->runtime(), 11, theme.subtle);
-        runtimeInfo->setWordWrap(true);
-        tools->addWidget(runtimeInfo);
         auto *folder = actionButton(QStringLiteral("Change save folder…"));
         folder->setToolTip(api->saveFolder());
         QObject::connect(folder, &QToolButton::clicked, folder, [this, api] {
@@ -7086,15 +8628,7 @@ struct ControlCenter::State {
                 refreshSettingsPage();
             }
         });
-        tools->addWidget(folder);
-        auto *clean = actionButton(QStringLiteral("Remove managed tools"));
-        tools->addWidget(clean);
-        QObject::connect(clean, &QToolButton::clicked, clean, [this, api] {
-            if (!api->removeManagedTools())
-                window->showStatus(QStringLiteral("Tools are busy or could not be removed."));
-            else
-                refreshSettingsPage();
-        });
+        tools->addWidget(folder, 0, Qt::AlignLeft);
         tools->addWidget(settingsToggle(QStringLiteral("Embed metadata"), {}, {}, QStringLiteral("EnabledSwitch"),
             api->embedMetadata(), [api](bool value) { api->setEmbedMetadata(value); return true; }));
         tools->addWidget(settingsToggle(QStringLiteral("Allow playlists"), QStringLiteral("May save multiple files"),
@@ -7367,7 +8901,7 @@ struct ControlCenter::State {
 
     void buildUpdateCard(QVBoxLayout *parent, UpdateCard &card)
     {
-        auto *surface = new Surface(theme.dark ? QColor("#272729") : theme.card, 20);
+        auto *surface = new Surface(theme.card, 20);
         card.root = surface;
         auto *layout = column(surface, QMargins(18, 14, 16, 14), 10);
         card.title = textLabel({}, 16, theme.foreground, QFont::Bold);
@@ -7558,43 +9092,64 @@ struct ControlCenter::State {
         return selection();
     }
 
+    bool repliesAllowed(const AgentSession &session) const
+    {
+        return !session.token.isEmpty() && option(session.client == QStringLiteral("OpenCode")
+            ? QStringLiteral("AgentStatusReplies") : QStringLiteral("AgentHookReplies"), false).toBool();
+    }
+
+    void sendAgentDecision(AgentSession session, const QString &decision, const QJsonArray &answers = {})
+    {
+        if (decision == QStringLiteral("always") && (!confirmingScope || !reviewedRequest ||
+            *reviewedRequest != session || session.alwaysScope.isEmpty() || session.client != QStringLiteral("OpenCode")))
+            return;
+        confirmingScope = false;
+        reviewedRequest.reset();
+        const bool sent = !sessionLocked && pluginEnabled(agentStatusPluginId) &&
+            repliesAllowed(session) && agentStatus.sendReply(session, decision, answers);
+        window->showStatus(sent ? QStringLiteral("Reply sent to %1").arg(session.client)
+                                : QStringLiteral("Request unavailable. Check %1").arg(session.client));
+    }
+
     void replyToAgent(const AgentSession &session)
     {
         if (!pluginEnabled(agentStatusPluginId) ||
-            !option(QStringLiteral("AgentStatusReplies"), false).toBool())
+            !repliesAllowed(session))
             return;
-        QString decision;
-        QJsonArray answers;
         if (session.state == QStringLiteral("approval")) {
-            QMessageBox prompt(QMessageBox::Question, QStringLiteral("OpenCode permission"), session.detail,
-                               QMessageBox::NoButton, window);
-            prompt.setTextFormat(Qt::PlainText);
-            auto *allow = prompt.addButton(QStringLiteral("Allow once"), QMessageBox::AcceptRole);
-            auto *deny = prompt.addButton(QStringLiteral("Deny"), QMessageBox::DestructiveRole);
-            prompt.setDefaultButton(prompt.addButton(QMessageBox::Cancel));
-            prompt.exec();
-            if (prompt.clickedButton() == allow)
-                decision = QStringLiteral("once");
-            else if (prompt.clickedButton() == deny)
-                decision = QStringLiteral("reject");
-        } else {
-            for (qsizetype index = 0; index < session.questions.size(); ++index) {
-                const auto answer = answerAgentQuestion(session.questions.at(index).toObject(),
-                                                        index + 1 == session.questions.size());
-                if (!answer || answer->isEmpty())
-                    return;
-                answers.append(*answer);
-            }
-            if (!answers.isEmpty())
-                decision = QStringLiteral("answer");
+            reviewedRequest = session;
+            confirmingScope = false;
+            if (view != View::Compact) changeView(View::Compact);
+            else updateCompactStatus();
+            return;
         }
-        if (!decision.isEmpty()) {
-            const bool sent = pluginEnabled(agentStatusPluginId) &&
-                option(QStringLiteral("AgentStatusReplies"), false).toBool() &&
-                agentStatus.sendReply(session, decision, answers);
-            window->showStatus(sent ? QStringLiteral("Reply sent to OpenCode")
-                                     : QStringLiteral("This OpenCode request is no longer available"));
+        QJsonArray answers;
+        for (qsizetype index = 0; index < session.questions.size(); ++index) {
+            const auto answer = answerAgentQuestion(session.questions.at(index).toObject(),
+                                                    index + 1 == session.questions.size());
+            if (!answer || answer->isEmpty()) return;
+            answers.append(*answer);
         }
+        if (!answers.isEmpty())
+            sendAgentDecision(session, QStringLiteral("answer"), answers);
+    }
+
+    static QString permissionActionName(const QString &kind)
+    {
+        const auto key = kind.trimmed().toLower();
+        if (key == "external_directory") return QStringLiteral("Access a folder outside the project");
+        if (key == "bash" || key == "shell" || key == "powershell") return QStringLiteral("Run a command");
+        if (key == "read") return QStringLiteral("Read a file");
+        if (key == "edit" || key == "apply_patch") return QStringLiteral("Edit files");
+        if (key == "write") return QStringLiteral("Write a file");
+        if (key == "glob" || key == "grep") return QStringLiteral("Search files");
+        if (key == "webfetch") return QStringLiteral("Read a web page");
+        if (key == "websearch") return QStringLiteral("Search the web");
+        if (key == "task") return QStringLiteral("Start a subtask");
+        if (key == "doom_loop") return QStringLiteral("Repeat a tool call");
+        auto name = kind.trimmed().replace(u'_', u' ');
+        if (!name.isEmpty()) name[0] = name.at(0).toUpper();
+        return name;
     }
 
     void connectAgentClients()
@@ -7613,14 +9168,18 @@ struct ControlCenter::State {
             {QStringLiteral("codex"), QStringLiteral("Codex")},
             {QStringLiteral("claude"), QStringLiteral("Claude Code")},
             {QStringLiteral("opencode"), QStringLiteral("OpenCode")},
+            {QStringLiteral("cursor"), QStringLiteral("Cursor")},
             {QStringLiteral("deepseek"), QStringLiteral("DeepSeek Harness")}};
         QList<QCheckBox *> picks;
+        QCheckBox *deepSeekPick = nullptr;
         const auto saved = option(QStringLiteral("AgentStatusClients"), {}).toStringList();
         for (const auto &[id, name] : clients) {
             auto *pick = new ThemedChoice<QCheckBox>(theme, name, &dialog);
             pick->setChecked(saved.contains(id));
             layout->addWidget(pick);
             picks.append(pick);
+            if (id == QStringLiteral("deepseek"))
+                deepSeekPick = pick;
         }
         auto *profile = settingsField(option(QStringLiteral("AgentStatusDeepSeekProfile"), QStringLiteral("auto")).toString(),
                                       QStringLiteral("auto"));
@@ -7662,8 +9221,8 @@ struct ControlCenter::State {
         const auto script = QCoreApplication::applicationDirPath() + QStringLiteral("/agent-status/setup.mjs");
         const auto checkReady = [&] {
             const bool available = process.state() == QProcess::NotRunning && !chosen().isEmpty() &&
-                (!picks.back()->isChecked() || profile->hasAcceptableInput());
-            profileRow->setVisible(picks.back()->isChecked());
+                (!deepSeekPick->isChecked() || profile->hasAcceptableInput());
+            profileRow->setVisible(deepSeekPick->isChecked());
             connectButton->setEnabled(available);
             verify->setEnabled(available);
             copy->setEnabled(available);
@@ -7738,19 +9297,49 @@ struct ControlCenter::State {
                 "into the existing config. Preserve all existing hooks, plugins, and credentials. If Node.js is missing, "
                 "install Node.js before running the commands. "
                 "Restart the selected clients. In Codex, open Settings → Hooks (or /hooks in the CLI) and review the WinLook hooks. "
+                "Cursor reloads its user hooks for the next agent chat. "
                 "Send a short test prompt in each client "
                 "and verify that WinLook receives a fresh signal.").arg(ids, powerShellQuote(script),
-                    powerShellQuote(picks.back()->isChecked() ? profile->text() : QStringLiteral("auto")));
+                    powerShellQuote(deepSeekPick->isChecked() ? profile->text() : QStringLiteral("auto")));
             QApplication::clipboard()->setText(instructions);
             result->setText(QStringLiteral("Setup and verification instructions copied."));
         });
         checkReady();
-        dialog.resize(575, 340);
+        dialog.resize(575, 392);
         dialog.exec();
         QObject::disconnect(&process, nullptr, &dialog, nullptr);
         if (process.state() != QProcess::NotRunning) {
             process.kill();
             process.waitForFinished(1000);
+        }
+    }
+
+    void notifyAgentEndStates()
+    {
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        notifiedAgentEndStates.removeIf([now](QHash<QString, qint64>::iterator entry) { return now - entry.value() > 60000; });
+        for (const auto &session : agentStatus.sessions()) {
+            if ((session.client != QStringLiteral("Codex") && session.client != QStringLiteral("OpenCode")) ||
+                (session.state != QStringLiteral("usage_limit") && session.state != QStringLiteral("error") &&
+                 session.state != QStringLiteral("interrupted")))
+                continue;
+            const auto when = session.finished > 0 ? session.finished : session.updated.toMSecsSinceEpoch();
+            if (when <= 0 || now - when > 60000 || when - now > 10000)
+                continue;
+            const auto fingerprint = session.key + u':' + session.state + u':' + QString::number(when);
+            if (notifiedAgentEndStates.contains(fingerprint))
+                continue;
+            notifiedAgentEndStates.insert(fingerprint, when);
+            if (!agentEndNotificationsReady)
+                continue;
+            PillNotification notice;
+            notice.app = session.client;
+            notice.title = session.state == QStringLiteral("usage_limit") ? QStringLiteral("Usage limit hit") :
+                session.state == QStringLiteral("interrupted") ? QStringLiteral("Run stopped") :
+                    QStringLiteral("Run ended with an error");
+            notice.body = session.state == QStringLiteral("usage_limit") ? QStringLiteral("Check the app for retry timing.") : QString();
+            notice.agentNotice = true;
+            enqueueNotification(std::move(notice));
         }
     }
 
@@ -7822,7 +9411,15 @@ struct ControlCenter::State {
             if (session.replyFailed)
                 copy->addWidget(textLabel(QStringLiteral("OpenCode couldn’t deliver the reply"), 11, theme.subtle));
             line->addLayout(copy, 1);
-            if (!session.token.isEmpty() && option(QStringLiteral("AgentStatusReplies"), false).toBool()) {
+            if (session.state == QStringLiteral("approval") && !session.detail.isEmpty()) {
+                const auto summaryText = session.detail.contains(u'\n')
+                    ? permissionActionName(session.detail.section(u'\n', 0, 0)) : session.detail.simplified().left(120);
+                auto *summary = textLabel(summaryText, 11, theme.subtle);
+                summary->setTextFormat(Qt::PlainText);
+                summary->setWordWrap(true);
+                copy->addWidget(summary);
+            }
+            if (repliesAllowed(session)) {
                 auto *reply = actionButton(session.state == QStringLiteral("approval")
                                            ? QStringLiteral("Review") : QStringLiteral("Answer"), true);
                 line->addWidget(reply);
@@ -8115,6 +9712,277 @@ struct ControlCenter::State {
             return;
         }
         window->showStatus(!result.error.isEmpty() ? result.error : QStringLiteral("No text found in selection"));
+    }
+
+    bool clipboardCaptureEnabled() const
+    {
+        return option(QStringLiteral("KeepClipboardHistory"), false).toBool();
+    }
+
+    static QString clipboardType(const ClipboardHistory::Entry &entry)
+    {
+        if (entry.kind == QStringLiteral("text")) return QStringLiteral("Text");
+        if (entry.kind == QStringLiteral("link")) return QStringLiteral("Link");
+        if (entry.kind == QStringLiteral("files")) return QStringLiteral("Files");
+        if (entry.kind == QStringLiteral("image")) return QStringLiteral("Image");
+        return QStringLiteral("Other content");
+    }
+
+    void showClipboardCopied(const ClipboardHistory::Entry &entry)
+    {
+        if (!clipboardCaptureEnabled() || sessionLocked)
+            return;
+        PillNotification notice;
+        notice.app = QStringLiteral("Clipboard");
+        notice.title = QStringLiteral("Copied %1").arg(clipboardType(entry).toLower());
+        notice.body = entry.source.simplified().left(55);
+        if (notice.body.isEmpty())
+            notice.body = QStringLiteral("Saved to clipboard history");
+        notice.iconAssetPath = asset(theme, entry.kind == QStringLiteral("link")
+            ? QStringLiteral("Bookmark") : QStringLiteral("Ocr"));
+        notice.clipboardNotice = true;
+        enqueueNotification(std::move(notice));
+    }
+
+    void hideClipboardNotices()
+    {
+        notificationQueue.removeIf([](const PendingNotification &item) { return item.content.clipboardNotice; });
+        if (currentNotification.clipboardNotice) {
+            currentNotification = {};
+            notificationDuration.stop();
+            updateCompactStatus();
+        }
+    }
+
+
+    static QStringList clipboardDisplayUrls(const ClipboardHistory::Entry &entry)
+    {
+        QStringList result;
+        for (const auto &url : entry.urls)
+            result.append(url.isLocalFile() ? QDir::toNativeSeparators(url.toLocalFile())
+                                           : url.toDisplayString(QUrl::RemovePassword));
+        return result;
+    }
+
+    QString clipboardMetadata(const ClipboardHistory::Entry &entry) const
+    {
+        return QStringLiteral("%1  \u00b7  %2").arg(entry.source.isEmpty()
+            ? QStringLiteral("Unknown app") : entry.source.simplified(),
+            QLocale().toString(entry.time.toLocalTime(), QLocale::ShortFormat));
+    }
+
+    CrispLabel *clipboardLabel(const QString &value, int size, const QColor &ink)
+    {
+        auto *label = static_cast<CrispLabel *>(textLabel(value, size, ink));
+        label->setTextFormat(Qt::PlainText);
+        label->elideWhenNarrow();
+        auto policy = label->sizePolicy();
+        policy.setHorizontalPolicy(QSizePolicy::Ignored);
+        label->setSizePolicy(policy);
+        return label;
+    }
+
+    void showClipboardDetail(const ClipboardHistory::Entry &entry)
+    {
+        selectedClipboardEntry = entry;
+        clipboardHistoryScroll = preferences->verticalScrollBar()->value();
+        openSettingsPage(SettingsPage::ClipboardDetail, 0);
+    }
+
+    qsizetype selectedClipboardIndex() const
+    {
+        if (!selectedClipboardEntry)
+            return -1;
+        const auto &saved = *selectedClipboardEntry;
+        const auto &entries = clipboardHistory.entries();
+        for (qsizetype i = 0; i < entries.size(); ++i) {
+            const auto &entry = entries.at(i);
+            // New captures can move an item while its details are visible.
+            if (entry.time == saved.time && entry.kind == saved.kind && entry.text == saved.text &&
+                entry.urls == saved.urls && entry.imagePng == saved.imagePng && entry.formats == saved.formats)
+                return i;
+        }
+        return -1;
+    }
+
+    void addClipboardHistoryDetail(QVBoxLayout &cards)
+    {
+        if (!selectedClipboardEntry)
+            return;
+        const auto &entry = *selectedClipboardEntry;
+        auto *body = settingsGroup(&cards, clipboardType(entry), clipboardMetadata(entry), true);
+        if (!entry.imagePng.isEmpty()) {
+            body->addWidget(new ClipboardImagePreview(entry.decodedImage(), theme.quick), 0, Qt::AlignHCenter);
+            auto *size = clipboardLabel(QStringLiteral("Saved image · %1 × %2 px")
+                .arg(entry.imageSize.width()).arg(entry.imageSize.height()), 11, theme.subtle);
+            size->setAlignment(Qt::AlignCenter);
+            body->addWidget(size);
+        }
+        QStringList content;
+        if (!entry.text.isEmpty())
+            content.append(entry.text);
+        const auto urls = clipboardDisplayUrls(entry);
+        if (!urls.isEmpty() && !(urls.size() == 1 && entry.text == urls.constFirst()))
+            content.append(urls.join(u'\n'));
+        if (content.isEmpty() && entry.imagePng.isEmpty())
+            content.append(QStringLiteral("WinLook can’t preview this clipboard format."));
+        if (!content.isEmpty()) {
+            auto *text = clipboardLabel(content.join(QStringLiteral("\n\n")), 12, theme.foreground);
+            text->setObjectName(QStringLiteral("ClipboardHistoryText"));
+            text->setAccessibleName(QStringLiteral("Saved clipboard content"));
+            text->wrapToWidth();
+            body->addWidget(text);
+        }
+        auto *actions = row(nullptr, 6);
+        if (!entry.imagePng.isEmpty() || !entry.text.isEmpty() || !entry.urls.isEmpty()) {
+            auto *copy = actionButton(QStringLiteral("Copy again"));
+            QObject::connect(copy, &QToolButton::clicked, window, [this] {
+                const auto index = selectedClipboardIndex();
+                window->showStatus(index >= 0 && clipboardHistory.copyAgain(index)
+                    ? QStringLiteral("Copied again") : QStringLiteral("This item is no longer available"));
+            });
+            actions->addWidget(copy);
+        }
+        auto *remove = actionButton(QStringLiteral("Delete"));
+        remove->setAccessibleName(QStringLiteral("Delete clipboard item"));
+        QObject::connect(remove, &QToolButton::clicked, window, [this, remove] {
+            const auto index = selectedClipboardIndex();
+            if (index >= 0 && !clipboardHistory.remove(index)) {
+                remove->setText(QStringLiteral("Try again"));
+                return;
+            }
+            returnToParentSettingsPage();
+        });
+        actions->addWidget(remove);
+        actions->addStretch();
+        body->addLayout(actions);
+    }
+
+    void refreshClipboardHistory()
+    {
+        if (settingsPage != SettingsPage::ClipboardHistory || !clipboardRows || !clipboardClear)
+            return;
+        clearLayout(clipboardRows);
+        const auto &entries = clipboardHistory.entries();
+        const int columns = settingsPageColumns();
+        clipboardRows->setColumnStretch(0, 1);
+        clipboardRows->setColumnStretch(1, columns == 2 ? 1 : 0);
+        clipboardClear->setEnabled(!entries.isEmpty());
+        if (entries.isEmpty()) {
+            clipboardRows->addWidget(clipboardLabel(QStringLiteral("Nothing copied yet"), 11, theme.subtle),
+                                     0, 0, 1, columns);
+            return;
+        }
+        for (qsizetype i = 0; i < entries.size(); ++i) {
+            const auto &entry = entries.at(i);
+            const auto type = clipboardType(entry);
+            auto *card = new Surface(theme.quick, 12);
+            auto *body = column(card, QMargins(10, 8, 10, 8), 6);
+            auto *overview = row(nullptr, 9);
+            const auto icon = entry.kind == QStringLiteral("link") ? QStringLiteral("Bookmark") : QStringLiteral("Ocr");
+            if (!entry.imagePng.isEmpty()) {
+                auto *preview = new QLabel;
+                preview->setObjectName(QStringLiteral("ClipboardHistoryImage"));
+                preview->setAccessibleName(QStringLiteral("Copied image preview"));
+                preview->setFixedSize(56, 46);
+                preview->setAlignment(Qt::AlignCenter);
+                const auto dpr = window->devicePixelRatioF();
+                auto thumbnail = QPixmap::fromImage(entry.decodedImage().scaled(
+                    qRound(56 * dpr), qRound(46 * dpr), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                thumbnail.setDevicePixelRatio(dpr);
+                preview->setPixmap(thumbnail);
+                overview->addWidget(preview, 0, Qt::AlignTop);
+            } else {
+                auto *glyph = new QLabel;
+                glyph->setAlignment(Qt::AlignCenter);
+                glyph->setFixedSize(56, 46);
+                const auto dpr = window->devicePixelRatioF();
+                glyph->setPixmap(QIcon(asset(theme, icon)).pixmap(QSize(17, 17), dpr));
+                overview->addWidget(glyph, 0, Qt::AlignTop);
+            }
+            auto *detail = column(nullptr, {}, 2);
+            detail->addWidget(clipboardLabel(type, 12, theme.foreground));
+            detail->addWidget(clipboardLabel(clipboardMetadata(entry), 10, theme.subtle));
+            const auto urls = clipboardDisplayUrls(entry);
+            QString snippet;
+            if (!entry.imagePng.isEmpty())
+                snippet = QStringLiteral("%1 × %2 px").arg(entry.imageSize.width()).arg(entry.imageSize.height());
+            else if (entry.kind == QStringLiteral("files"))
+                snippet = QStringLiteral("%1 %2 · %3").arg(urls.size())
+                    .arg(urls.size() == 1 ? QStringLiteral("file") : QStringLiteral("files"),
+                        urls.isEmpty() ? QString() : urls.constFirst());
+            else if (!entry.text.isEmpty())
+                snippet = entry.text.left(220).simplified() + (entry.text.size() > 220 ? QStringLiteral("\u2026") : QString());
+            else if (!urls.isEmpty())
+                snippet = urls.constFirst();
+            else
+                snippet = entry.formats.isEmpty() ? QStringLiteral("Preview unavailable") : entry.formats.constFirst();
+            auto *preview = clipboardLabel(snippet, 11, theme.foreground);
+            preview->setObjectName(QStringLiteral("ClipboardHistorySnippet"));
+            detail->addWidget(preview);
+            overview->addLayout(detail, 1);
+            body->addLayout(overview);
+            auto *actions = row(nullptr, 5);
+            auto *open = actionButton(QStringLiteral("Details"));
+            open->setAccessibleName(QStringLiteral("View clipboard details"));
+            actions->addWidget(open);
+            QObject::connect(open, &QToolButton::clicked, window, [this, i] {
+                if (i < clipboardHistory.entries().size())
+                    showClipboardDetail(clipboardHistory.entries().at(i));
+            });
+            if (!entry.imagePng.isEmpty() || !entry.text.isEmpty() || !entry.urls.isEmpty()) {
+                auto *copy = actionButton(QStringLiteral("Copy again"));
+                copy->setAccessibleName(QStringLiteral("Copy again"));
+                actions->addWidget(copy);
+                QObject::connect(copy, &QToolButton::clicked, window, [this, i] {
+                    const bool copied = clipboardHistory.copyAgain(i);
+                    window->showStatus(copied ? QStringLiteral("Copied again") : QStringLiteral("This item is no longer available"));
+                });
+            }
+            auto *remove = actionButton(QStringLiteral("Delete"));
+            remove->setAccessibleName(QStringLiteral("Delete clipboard item"));
+            actions->addWidget(remove);
+            QObject::connect(remove, &QToolButton::clicked, window, [this, i, remove] {
+                if (!clipboardHistory.remove(i))
+                    remove->setText(QStringLiteral("Try again"));
+            });
+            actions->addStretch();
+            body->addLayout(actions);
+            clipboardRows->addWidget(card, int(i / columns), int(i % columns));
+        }
+    }
+
+    void addClipboardHistorySettings(QVBoxLayout &cards)
+    {
+        auto *group = settingsGroup(&cards, QStringLiteral("Clipboard history"),
+            QStringLiteral("Saves recent copies on this PC only. Sensitive items marked by their apps are skipped, "
+                           "but unmarked copies can still contain private information. The pill never shows copied content. "
+                           "Turning this off stops recording but keeps saved entries until cleared."), true);
+        group->addWidget(settingsToggle(QStringLiteral("Keep clipboard history"), {}, {},
+            QStringLiteral("EnabledSwitch"), clipboardCaptureEnabled(), [this](bool enabled) {
+                store(QStringLiteral("KeepClipboardHistory"), enabled);
+                clipboardHistory.setEnabled(enabled && !sessionLocked);
+                if (!enabled)
+                    hideClipboardNotices();
+                return true;
+            }));
+        clipboardClear = actionButton(QStringLiteral("Clear clipboard history"));
+        clipboardClear->setAccessibleName(QStringLiteral("Clear clipboard history"));
+        group->addWidget(clipboardClear, 0, Qt::AlignLeft);
+        QObject::connect(clipboardClear, &QToolButton::clicked, window, [this] {
+            if (!clipboardHistory.clear()) {
+                clipboardClear->setText(QStringLiteral("Could not clear. Try again."));
+                return;
+            }
+            clipboardClear->setText(QStringLiteral("Clear clipboard history"));
+            hideClipboardNotices();
+        });
+        clipboardRows = new QGridLayout;
+        clipboardRows->setObjectName(QStringLiteral("ClipboardHistoryGrid"));
+        clipboardRows->setContentsMargins(0, 0, 0, 0);
+        clipboardRows->setSpacing(8);
+        group->addLayout(clipboardRows);
+        refreshClipboardHistory();
     }
 
     void buildScreenToolsSettings(QVBoxLayout *layout)
@@ -8496,7 +10364,6 @@ struct ControlCenter::State {
         sections[ChromeSection] = makeChromePanelCard();
         sections[NetworkSection] = makeNetworkPanelCard();
         sections[PeripheralBatterySection] = makePeripheralBatteryPanelCard();
-        sections[DownloadSection] = pluginEnabled(downloadId) ? downloadCard() : nullptr;
         arrangeModules();
         layout->addWidget(moduleArea);
         layout->addWidget(makeFooter());
@@ -8552,7 +10419,7 @@ struct ControlCenter::State {
 
     QVBoxLayout *settingsGroup(QVBoxLayout *parent, const QString &title, const QString &description, bool wrapText = false)
     {
-        auto *card = new Surface(theme.dark ? QColor("#272729") : theme.card, 20);
+        auto *card = new Surface(theme.card, 20);
         auto *layout = column(card, QMargins(14, 14, 14, 14), 12);
         auto *header = new QVBoxLayout;
         header->setSpacing(3);
@@ -8638,18 +10505,27 @@ struct ControlCenter::State {
     }
 
     QWidget *settingsToggle(const QString &title, const QString &subtitle, const QString &icon,
-                            const QString &switchAsset, bool enabled, std::function<bool(bool)> apply)
+                            const QString &switchAsset, bool enabled, std::function<bool(bool)> apply,
+                            bool wrapLabels = false)
     {
         auto *widget = new QWidget;
-        widget->setFixedHeight(subtitle.isEmpty() ? 24 : 36);
+        if (wrapLabels)
+            widget->setMinimumHeight(subtitle.isEmpty() ? 24 : 36);
+        else
+            widget->setFixedHeight(subtitle.isEmpty() ? 24 : 36);
         auto *layout = row(widget, 10);
         if (!icon.isEmpty())
             layout->addWidget(assetLabel(asset(theme, icon, true)));
         auto *labels = new QVBoxLayout;
         labels->setSpacing(1);
-        labels->addWidget(textLabel(title, 12, theme.foreground, QFont::DemiBold));
+        auto *heading = static_cast<CrispLabel *>(textLabel(title, 12, theme.foreground, QFont::DemiBold));
+        if (wrapLabels)
+            heading->wrapToWidth();
+        labels->addWidget(heading);
         if (!subtitle.isEmpty()) {
-            auto *description = textLabel(subtitle, 10, theme.subtle);
+            auto *description = static_cast<CrispLabel *>(textLabel(subtitle, 10, theme.subtle));
+            if (wrapLabels)
+                description->wrapToWidth();
             description->setObjectName(QStringLiteral("SettingDescription"));
             labels->addWidget(description);
         }
@@ -8977,6 +10853,25 @@ struct ControlCenter::State {
         opening->addWidget(segments(QStringLiteral("Click to open"), QStringLiteral("Hover to open"),
                                     hoverEnabled(), QStringLiteral("OpenOnHover")));
         if (!preview) {
+            auto *appearance = row(nullptr, 8);
+            appearance->addWidget(textLabel(QStringLiteral("Appearance"), 12, theme.foreground, QFont::DemiBold), 1);
+            auto *choice = actionButton(themeMode);
+            choice->setAccessibleName(QStringLiteral("Appearance"));
+            appearance->addWidget(choice);
+            opening->addLayout(appearance);
+            QObject::connect(choice, &QToolButton::clicked, window, [this, choice] {
+                auto *popup = makeSelector(choice, QStringLiteral("Appearance"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(4, 4);
+                for (const auto &mode : appearanceModes) {
+                    popup->addChoice(list, mode, [this, choice, mode] {
+                        choice->setText(mode);
+                        QTimer::singleShot(0, window, [this, mode] { window->setTheme(mode); });
+                    }, mode == themeMode);
+                }
+                popup->open(220, Qt::AlignRight);
+            });
             const auto closeLabels = panelCloseModeLabels();
             auto *closeRow = row(nullptr, 8);
             closeRow->addWidget(textLabel(QStringLiteral("Close control center"), 12, theme.foreground, QFont::DemiBold), 1);
@@ -9051,7 +10946,7 @@ struct ControlCenter::State {
                     applyPillStacking();
                     updatePinnedWindows();
                 }));
-            opening->addWidget(settingsToggle(QStringLiteral("OLED mode"), QStringLiteral("Point at the top-center pill to reveal it"),
+            opening->addWidget(settingsToggle(QStringLiteral("Hide idle pill"), QStringLiteral("Point at the top-center pill to reveal it"),
                 {}, QStringLiteral("EnabledSwitch"), oledMode, [this](bool enabled) {
                     oledMode = enabled;
                     store(QStringLiteral("OledMode"), enabled);
@@ -9220,9 +11115,22 @@ struct ControlCenter::State {
         case SettingsPage::Displays:
             addDisplaySettings(cards);
             break;
+        case SettingsPage::NotificationHistory:
+            addNotificationHistoryPage(cards);
+            break;
+        case SettingsPage::NotificationDetail:
+            addNotificationHistoryDetail(cards);
+            break;
         case SettingsPage::Alerts:
             addWindowsNotificationSettings(cards);
+            addNotificationHistorySettings(cards);
             addBatterySettings(cards);
+            break;
+        case SettingsPage::ClipboardHistory:
+            addClipboardHistorySettings(cards);
+            break;
+        case SettingsPage::ClipboardDetail:
+            addClipboardHistoryDetail(cards);
             break;
         case SettingsPage::Devices:
             addDeviceSettings(cards);
@@ -9913,7 +11821,7 @@ struct ControlCenter::State {
                 old->hide();
                 old->deleteLater();
             }
-            sections[DownloadSection] = installed && enabled ? downloadCard() : nullptr;
+            sections[DownloadSection] = nullptr; // arrangeModules builds visible cards on demand
             arrangeModules();
             place();
         }
@@ -10061,7 +11969,14 @@ struct ControlCenter::State {
 
     void returnToParentSettingsPage()
     {
-        if (settingsPage == SettingsPage::VideoBookmarks)
+        if (settingsPage == SettingsPage::ClipboardDetail) {
+            selectedClipboardEntry.reset();
+            openSettingsPage(SettingsPage::ClipboardHistory, clipboardHistoryScroll);
+        } else if (settingsPage == SettingsPage::NotificationDetail)
+            openSettingsPage(SettingsPage::NotificationHistory, notificationHistoryScroll);
+        else if (settingsPage == SettingsPage::NotificationHistory)
+            openSettingsPage(SettingsPage::Alerts, 0);
+        else if (settingsPage == SettingsPage::VideoBookmarks)
             openSettingsPage(SettingsPage::PluginDetails, 0);
         else if (settingsPage == SettingsPage::PluginDetails)
             openSettingsPage(SettingsPage::Plugins, catalogScroll);
@@ -10192,7 +12107,7 @@ struct ControlCenter::State {
     {
         constexpr int inset = 14;
         constexpr int gap = 10;
-        auto *card = new Surface(theme.dark ? QColor("#272729") : theme.card, 16);
+        auto *card = new Surface(theme.card, 16);
         card->setObjectName(QStringLiteral("TransferHistoryCard"));
         auto *body = row(card, gap);
         body->setContentsMargins(inset, 10, inset, 10);
@@ -10348,7 +12263,7 @@ struct ControlCenter::State {
     static PluginEntry bundledPluginListing(const QString &id)
     {
         if (id == downloadId)
-            return {id, QStringLiteral("YouTube Downloader"), QStringLiteral("Save public videos as MP4 or MP3 with optional yt-dlp and FFmpeg tools."), {}, {}, {}, {}, 0};
+            return {id, QStringLiteral("YouTube Downloader"), QStringLiteral("Save public videos as MP4 or MP3. WinLook installs yt-dlp, FFmpeg, and a JavaScript runtime for you."), {}, {}, {}, {}, 0};
         if (id == QStringLiteral("landrop"))
             return {id, QStringLiteral("LanDrop"), QStringLiteral("Share files from the pill with LanDrop, LocalSend, and compatible Quick Share devices."),
                     {}, {}, {}, {}, 0};
@@ -10478,7 +12393,8 @@ struct ControlCenter::State {
 
     bool pluginActionBusy() const
     {
-        return pluginCatalog.downloading() || converterInstalling || lanDropPlugin.busy() || lanDropChanging || receiveChanging;
+        return pluginCatalog.downloading() || converterInstalling || lanDropPlugin.busy() ||
+            lanDropChanging || receiveChanging || downloaderSetupActive;
     }
 
     void addPluginActivity(QVBoxLayout *card, const QString &id)
@@ -10488,6 +12404,10 @@ struct ControlCenter::State {
         const bool converter = current && id == converterPluginId && converterInstalling;
         const bool downloading = current && (pluginCatalog.downloading() || (converter && pluginDownloadPercent >= 0));
         const bool installing = (lanDropEntry && lanDropPlugin.busy()) || (converter && !downloading);
+        if (id == downloadId && downloaderSetupActive) {
+            addDownloaderProgress(card);
+            return;
+        }
         if (current && !pluginDownloadStatus.isEmpty()) {
             pluginDownloadLabel = textLabel(downloading
                 ? QStringLiteral("Downloading · %1%").arg(pluginDownloadPercent) : pluginDownloadStatus, 12, theme.subtle);
@@ -11236,16 +13156,27 @@ struct ControlCenter::State {
             if (destination.isEmpty())
                 return;
         }
+        const auto tools = plugin.id == downloadId ? downloadToolInstaller().missingTools() : DownloaderPlan{};
+        if (!confirmDownloaderSetup(tools, true))
+            return;
         pluginDownloadId = plugin.id;
         pluginDownloadStatus = QStringLiteral("Downloading from GitHub…");
         pluginDownloadPercent = 0;
         if (launchInstaller)
             pluginStatus.clear();
-        pluginCatalog.download(plugin, [this, launchInstaller, destination, module, id = plugin.id](QString path, QString error) {
+        if (plugin.id == downloadId)
+            setDownloaderProgress(QStringLiteral("YouTube Downloader"), QStringLiteral("Downloading plugin"), 0);
+        pluginCatalog.download(plugin, [this, launchInstaller, destination, module, tools, id = plugin.id](QString path, QString error) {
+            if (id == downloadId)
+                setDownloaderProgress({}, {}, -1);
             if (module && error.isEmpty()) {
                 if (module->install(path)) {
                     pluginDownloadStatus.clear();
+                    if (id == downloadId)
+                        downloaderSetupStatus.clear();
                     applyPluginState(id, true, true);
+                    if (id == downloadId)
+                        startDownloaderSetup(tools);
                     return;
                 }
                 error = QStringLiteral("Couldn’t install the plugin file.");
@@ -11279,6 +13210,8 @@ struct ControlCenter::State {
             refreshSettingsPage();
         }, [this](int percent) {
             pluginDownloadPercent = percent;
+            if (pluginDownloadId == downloadId)
+                setDownloaderProgress(QStringLiteral("YouTube Downloader"), QStringLiteral("Downloading plugin · %1%").arg(percent), percent);
             if (pluginProgressBar)
                 pluginProgressBar->setValue(percent);
             if (pluginDownloadLabel)
@@ -11296,6 +13229,9 @@ struct ControlCenter::State {
             QStandardPaths::writableLocation(QStandardPaths::DownloadLocation), QStringLiteral("WinLook plugin (*.dll)"));
         if (source.isEmpty())
             return;
+        const auto tools = id == downloadId ? downloadToolInstaller().missingTools() : DownloaderPlan{};
+        if (!confirmDownloaderSetup(tools, true))
+            return;
         pluginDownloadId = id;
         if (!plugin->install(source)) {
             pluginDownloadStatus = QStringLiteral("This plugin file doesn’t match this WinLook build or couldn’t be installed.");
@@ -11303,7 +13239,11 @@ struct ControlCenter::State {
             return;
         }
         pluginDownloadStatus.clear();
+        if (id == downloadId)
+            downloaderSetupStatus.clear();
         applyPluginState(id, true, true);
+        if (id == downloadId)
+            startDownloaderSetup(tools);
     }
 
     bool hasPluginSideContent() const
@@ -11506,8 +13446,10 @@ struct ControlCenter::State {
             package->addWidget(actions);
         }
         if (entry.id == downloadId && sideCards) {
-            if (auto *api = downloads())
+            if (auto *api = downloads()) {
+                addDownloaderDependencies(cards);
                 downloadPreferences(sideCards, api);
+            }
             else
                 addPluginDescription(package, QStringLiteral("Could not load the downloader. Reinstall the plugin."));
             return;
@@ -11542,7 +13484,7 @@ struct ControlCenter::State {
             if (entry.id == networkMeterPluginId && enabled)
                 buildNetworkSettings(cards);
             if (entry.id == agentStatusPluginId) {
-                addPluginDescription(package, QStringLiteral("Connect your clients using the included local adapters. "
+                addPluginDescription(package, QStringLiteral("Connect your clients, including Cursor, using the included local adapters. "
                     "WinLook receives active session states and pending OpenCode requests."));
                 auto *setup = actionButton(QStringLiteral("Open adapter folder"));
                 package->addWidget(setup, 0, Qt::AlignLeft);
@@ -11557,6 +13499,17 @@ struct ControlCenter::State {
                         QStringLiteral("EnabledSwitch"), option(QStringLiteral("AgentStatusReplies"), false).toBool(),
                         [this](bool checked) {
                             store(QStringLiteral("AgentStatusReplies"), checked);
+                            updateCompactStatus();
+                            refreshAgentCard();
+                            return true;
+                        }));
+                    package->addWidget(settingsToggle(QStringLiteral("Allow Codex and Claude Code replies"),
+                        QStringLiteral("Wait up to 15 seconds for a decision in the pill"), {},
+                        QStringLiteral("EnabledSwitch"), option(QStringLiteral("AgentHookReplies"), false).toBool(),
+                        [this](bool checked) {
+                            store(QStringLiteral("AgentHookReplies"), checked);
+                            agentStatus.enableHookReplies(checked);
+                            updateCompactStatus();
                             refreshAgentCard();
                             return true;
                         }));
@@ -11750,9 +13703,18 @@ struct ControlCenter::State {
         }, 5000);
     }
 
+    bool hasHistoryGrid() const
+    {
+        return settingsPage == SettingsPage::ClipboardHistory || settingsPage == SettingsPage::NotificationHistory;
+    }
+
     int settingsPageColumns() const
     {
         if (onboarding == Onboarding::Preview)
+            return 1;
+        if (hasHistoryGrid())
+            return qMin(2, availableSettingsColumns());
+        if (settingsPage == SettingsPage::NotificationDetail || settingsPage == SettingsPage::ClipboardDetail)
             return 1;
         if (settingsPage == SettingsPage::Plugins || settingsPage == SettingsPage::Widgets ||
             settingsPage == SettingsPage::WidgetDetails ||
@@ -11835,12 +13797,20 @@ struct ControlCenter::State {
                 [this](const auto &destination) { return destination.page == settingsPage; });
             if (category != settingsDestinations.cend())
                 layout->addWidget(settingsPageHeading(QString::fromLatin1(category->title)));
+            else if (settingsPage == SettingsPage::NotificationHistory)
+                layout->addWidget(settingsPageHeading(QStringLiteral("Notification history")));
+            else if (settingsPage == SettingsPage::NotificationDetail)
+                layout->addWidget(settingsPageHeading(QStringLiteral("Notification")));
+            else if (settingsPage == SettingsPage::ClipboardDetail)
+                layout->addWidget(settingsPageHeading(QStringLiteral("Clipboard details")));
             buildUpdateCard(layout, settingsUpdate);
             addCategorySettings(cards);
         }
         settingsVisualColumns = settingsPageColumns();
-        if (cards.count() > 0)
-            layout->addWidget(settingsCardGrid(cards, settingsVisualColumns));
+        if (cards.count() > 0) {
+            // The history card itself spans the page. Its entries form the responsive grid.
+            layout->addWidget(settingsCardGrid(cards, hasHistoryGrid() ? 1 : settingsVisualColumns));
+        }
         layout->addStretch();
         preferences->setWidget(content);
         content->installEventFilter(window);
@@ -12052,6 +14022,7 @@ struct ControlCenter::State {
         }
         forEachPill([this](PillWidgets &pill) {
             pill.miniMeter->setPlaying(playback.playing);
+            pill.musicBars->setPlaying(playback.playing);
             pill.miniMeter->setArtworkPalette(coverPalette);
             pill.miniArt->setArt(artwork);
         });
@@ -12083,7 +14054,7 @@ struct ControlCenter::State {
         play->setPlayGlyph(!playing);
         play->setAccessibleName(playing ? QStringLiteral("Pause") : QStringLiteral("Play"));
         play->setToolTip(play->accessibleName());
-        next->setEnabled(playback.next);
+        next->setEnabled(browserTrack.next || !browserTrack.queue.isEmpty() || playback.next);
         updateTime();
     }
 
@@ -12096,12 +14067,17 @@ struct ControlCenter::State {
     {
         const bool needWaveform = timelineDuration() > 0 && waveformPeaks.isEmpty();
         bool needMeter = false;
-        if (playback.playing && windowsAnimationsEnabled()) {
-            needMeter = panel && meterVisible(playingMeter);
-            forEachPill([&](PillWidgets &pill) {
-                needMeter = needMeter || meterVisible(pill.miniMeter);
-            });
-        }
+        const bool animate = playback.playing && !sessionLocked && windowsAnimationsEnabled();
+        needMeter = animate && panel && meterVisible(playingMeter);
+        forEachPill([&](PillWidgets &pill) {
+            for (auto *meter : {pill.miniMeter, pill.musicBars}) {
+                if (!meter)
+                    continue;
+                const bool visible = animate && meterVisible(meter);
+                meter->watchCompactWave(visible);
+                needMeter |= visible;
+            }
+        });
         const auto source = !sessionLocked && window->isVisible() && playback.playing && (needWaveform || needMeter)
             ? playback.sourceId : QString();
         if (meterSource == source)
@@ -12194,22 +14170,47 @@ struct ControlCenter::State {
         const bool falling = onboarding == Onboarding::Falling;
         const bool welcome = (onboarding == Onboarding::Welcome || falling) && welcomeUnobstructed();
         const bool hasIncoming = !incomingOffer.isEmpty();
-        const bool hasTransfer = !activeTransfer.isEmpty();
+        const bool hasTransfer = !activeTransfer.isEmpty() &&
+            !(reviewedRequest && agentStatus.sessions().contains(*reviewedRequest));
         const bool receipt = showTransferReceipt();
         const auto receiptTitle = QStringLiteral("Transfer completed");
         const bool updateAlert = !hasIncoming && !hasTransfer && !updateStatus.isEmpty();
         const bool offerInstall = updateAlert && updateOffered && installUpdate && installUpdate->isVisible();
-        const bool updatedWelcome = pillShowsUpdatedWelcome();
+        const bool setup = !downloaderPillTitle.isEmpty() && !hasIncoming && !hasTransfer && !receipt &&
+            !updateAlert && !welcome && !sessionLocked;
+        const bool media = !setup && !mediaTitle.isEmpty() && !hasIncoming && !hasTransfer && !receipt &&
+            !updateAlert && !welcome && !sessionLocked;
+        mediaReceiptVisible = media && !mediaPath.isEmpty();
+        const bool mediaChanged = std::exchange(mediaBanner, media || setup) != (media || setup);
+        const bool mediaProgress = media && mediaDownloading;
+        const bool updatedWelcome = !setup && !media && pillShowsUpdatedWelcome();
         const bool continueWelcome = updatedWelcome && !hoverEnabled();
         const bool updating = updateAlert && updateDownloadPercent >= 0;
-        const bool offerCancelUpdate = updating && cancelUpdateDownload && cancelUpdateDownload->isVisible();
-        const bool wakeGreeting = wakeDuration.isActive() && welcomeUnobstructed();
-        const bool alert = updateAlert || updatedWelcome || receipt || (!transientStatus.isEmpty() && !hasTransfer);
-        const bool transfer = hasTransfer;
-        const bool canCancel = transfer && canCancelActiveTransfer();
-        const bool focus = !welcome && focusClock.isValid();
-        const bool canShowNotification = view == View::Compact && window->isVisible() &&
-            !sessionLocked && !hasIncoming && !transfer && !alert && !welcome && !wakeGreeting &&
+        const bool offerCancelUpdate = mediaProgress || (setup && downloaderSetupActive) ||
+            (updating && cancelUpdateDownload && cancelUpdateDownload->isVisible());
+        const bool wakeGreeting = !setup && !media && wakeDuration.isActive() && welcomeUnobstructed();
+        const bool alert = media || setup || updateAlert || updatedWelcome || receipt || (!transientStatus.isEmpty() && !hasTransfer);
+
+        auto agents = agentStatus.sessions();
+        // Quota is shown once by the notice queue, not pinned as a compact activity.
+        // Keep the terminal entry in Agent Status so the user can inspect it.
+        agents.removeIf([](const AgentSession &session) {
+            return session.client == QStringLiteral("Codex") && session.state == QStringLiteral("usage_limit");
+        });
+        if (reviewedRequest) {
+            const auto index = agents.indexOf(*reviewedRequest);
+            if (index < 0 || sessionLocked) {
+                reviewedRequest.reset();
+                confirmingScope = false;
+            } else if (index > 0) {
+                agents.move(index, 0);
+            }
+        }
+        const bool needsDecision = !agents.isEmpty() && agents.front().state == QStringLiteral("approval") &&
+            !agents.front().detail.isEmpty();
+        const bool focus = !welcome && focusClock.isValid() && !needsDecision;
+        const bool canShowNotification = !needsDecision && view == View::Compact && window->isVisible() &&
+            !sessionLocked && !hasIncoming && !hasTransfer && !alert && !welcome && !wakeGreeting &&
             notificationCanReachDisplay();
         if (!canShowNotification && !currentNotification.app.isEmpty()) {
             currentNotification = {};
@@ -12241,31 +14242,55 @@ struct ControlCenter::State {
         }
         const bool animateNotification = notificationVisibilityChanged && view == View::Compact && window->isVisible() &&
             reveal.state() != QAbstractAnimation::Running && !hasIncoming && !sessionLocked && windowsAnimationsEnabled();
-        const auto closingImage = animateNotification && !showNotification ? primaryPill.miniNotification->grab() : QPixmap{};
+        const auto closingImage = animateNotification && !showNotification ? PillWidgets::captureContent(primaryPill.miniNotification) : QPixmap{};
         const auto *screen = display ? display.data() : QGuiApplication::primaryScreen();
         const auto notificationWidth = screen ? qMax(80, screen->availableGeometry().width() - padding * 2) : 460;
-        const auto &agents = agentStatus.sessions();
-        const bool showAgent = !sessionLocked && !agents.isEmpty() && !showNotification && !wakeGreeting &&
-            !welcome && !alert && !transfer && !focus && (!playback.playing ||
-                agents.front().started > 0 || agents.front().client == QStringLiteral("Codex") ||
-                agents.front().client == QStringLiteral("DeepSeek Harness") ||
-                agents.front().state == QStringLiteral("approval") || agents.front().state == QStringLiteral("question"));
-        const bool showMusic = !showAgent && !showNotification && !wakeGreeting && !welcome && !alert && !transfer && !focus && playback.playing;
+        const bool activities = !sessionLocked && !hasIncoming && !showNotification && !wakeGreeting &&
+            !welcome && !alert;
+        const bool agentActive = activities && !agents.isEmpty();
+        const bool permission = agentActive && !hasTransfer && needsDecision;
+        const bool musicActive = activities && playback.playing && !permission;
+        const bool focusActive = activities && focus;
+        const bool noticeWithMusic = showNotification && playback.playing && notificationWidth >= 320;
+        const bool noticeWithFocus = showNotification && focus &&
+            notificationWidth >= 320 + (noticeWithMusic ? satelliteStride : 0);
+        const int noticeBadges = int(noticeWithMusic) + int(noticeWithFocus);
+        const int bannerWidth = noticeBadges ? qMin(480, notificationWidth) - noticeBadges * satelliteStride : notificationWidth;
+        const int satellites = noticeBadges ? noticeBadges :
+            qMax(0, int(agentActive) + int(musicActive) + int(hasTransfer) + int(focusActive) - 1);
+        if (!satellites || (preferredActivity == Activity::Transfer && !hasTransfer) ||
+            (preferredActivity == Activity::Focus && !focusActive) ||
+            (preferredActivity == Activity::Music && !musicActive) ||
+            (preferredActivity == Activity::Agent && !agentActive))
+            preferredActivity = Activity::Automatic;
+        auto primary = preferredActivity;
+        if (primary == Activity::Automatic)
+            primary = hasTransfer ? Activity::Transfer : musicActive ? Activity::Music :
+                      agentActive ? Activity::Agent : focusActive ? Activity::Focus : Activity::Automatic;
+        if (noticeBadges)
+            primary = Activity::Notice;
+        const bool transfer = hasTransfer && primary == Activity::Transfer;
+        const bool showAgent = agentActive && primary == Activity::Agent;
+        const bool showMusic = musicActive && primary == Activity::Music;
+        const bool showFocus = focusActive && primary == Activity::Focus;
+        const auto countdown = focus ? focusCountdown(focusRemaining()) : QString{};
+        const bool canCancel = transfer && canCancelActiveTransfer();
+        const bool waiting = transfer && activeTransfer.value(QStringLiteral("status")) == QStringLiteral("awaiting_accept");
         compactAgent.reset();
         if (showAgent && !hasIncoming && (!hoverEnabled() || (agents.front().state != QStringLiteral("approval") &&
             agents.front().state != QStringLiteral("question"))))
             compactAgent = agents.front();
         using LyricState = DesktopLyrics::LookupFeedback;
-        const bool showLyrics = showMusic && !hasIncoming && lyricsFeedback != LyricState::Idle;
+        const bool showLyrics = showMusic && !satellites && !hasIncoming && lyricsFeedback != LyricState::Idle;
         const bool searchingLyrics = lyricsFeedback == LyricState::Searching;
         const auto lyricsLabel = searchingLyrics ? QStringLiteral("Searching for lyrics…")
             : lyricsFeedback == LyricState::Found ? QStringLiteral("Lyrics found · Placing on desktop…")
             : lyricsFeedback == LyricState::Missing ? QStringLiteral("No timed lyrics found")
             : QStringLiteral("Lyrics search couldn’t finish");
         QSize size = hasIncoming ? incomingPill : wakeGreeting ? wakePill : welcome ? welcomePill
-            : alert ? alertPill : transfer ? playingPill
-            : showNotification ? primaryPill.miniNotification->setNotification(currentNotification, notificationRevision, notificationWidth)
-            : showAgent ? agentPill : focus ? focusPill : showLyrics ? lyricsStatusPill
+            : alert ? alertPill : transfer ? QSize(288, 52)
+            : showNotification ? primaryPill.miniNotification->setNotification(currentNotification, notificationRevision, bannerWidth)
+            : showAgent ? agentPill : showFocus ? focusPill : showLyrics ? lyricsStatusPill
             : showMusic ? playingPill : idlePill;
         QString headline, detail;
         int percent = 0;
@@ -12281,6 +14306,12 @@ struct ControlCenter::State {
         } else if (updatedWelcome) {
             headline = updatedWelcomeTitle();
             detail = hoverEnabled() ? QStringLiteral("Hover to see what’s new") : QString();
+        } else if (media) {
+            headline = mediaTitle;
+            detail = mediaDetail;
+        } else if (setup) {
+            headline = downloaderPillTitle;
+            detail = downloaderPillDetail;
         } else if (alert) {
             headline = updateAlert ? updateStatus : transientStatus;
             if (updating)
@@ -12309,15 +14340,17 @@ struct ControlCenter::State {
             const auto &session = agents.front();
             const bool hasChatDetails = session.started > 0 || session.client == QStringLiteral("Codex");
             const auto title = session.title.isEmpty() && hasChatDetails ? session.project : session.title;
-            const bool openCodeTitle = session.client == QStringLiteral("OpenCode") && !title.isEmpty();
-            headline = title.isEmpty() ? session.client : openCodeTitle ? title : QStringLiteral("%1 · %2").arg(session.client, title);
+            const bool clientInDetail = (satellites || session.client == QStringLiteral("OpenCode")) && !title.isEmpty();
+            headline = title.isEmpty() ? session.client : clientInDetail ? title : QStringLiteral("%1 · %2").arg(session.client, title);
             detail = agentSessionStatus(session);
-            if (openCodeTitle)
+            if (satellites && !session.activity.isEmpty())
+                detail.chop(session.activity.size() + 3);
+            if (clientInDetail)
                 detail.prepend(session.client + QStringLiteral(" · "));
             if (!session.preview.isEmpty())
                 detail += QStringLiteral(" · ") + session.preview.simplified();
-        } else if (focus) {
-            headline = timeText(focusRemaining() + 999);
+        } else if (showFocus) {
+            headline = countdown;
             detail = QStringLiteral("Focus timer");
         } else if (showMusic) {
             const auto track = match ? *match : browser ? browser->matching(playback) : BrowserTrack{};
@@ -12339,14 +14372,74 @@ struct ControlCenter::State {
         if (settingsReceipt)
             settingsReceipt->setVisible(receipt);
         QStringList agentReplyLines;
-        if (showAgent && !hasIncoming && !agents.front().preview.isEmpty()) {
-            constexpr int textMargins = 31;
-            const auto *label = primaryPill.miniArtist;
-            size.setWidth(qMin(notificationWidth, qBound(agentPill.width(),
-                label->fontMetrics().horizontalAdvance(detail) + textMargins, 480)));
-            agentReplyLines = previewLines(detail, label->font(), size.width() - textMargins, 2);
+        QString permissionText, actionName;
+        int contentHeight = 0, viewportHeight = 0;
+        bool reviewRequired = false;
+        const bool reviewing = reviewedRequest.has_value();
+        if (permission) {
+            const auto &request = agents.front();
+            size.setWidth(qMin(reviewing ? 480 : 456, notificationWidth));
+            const auto &rawRequest = request.detail;
+            const int split = rawRequest.indexOf(u'\n');
+            const auto kind = rawRequest.left(split);
+            if (split > 0)
+                actionName = permissionActionName(kind);
+            permissionText = split > 0 ? rawRequest.mid(split + 1) : rawRequest;
+            const auto font = primaryPill.permissionText->font();
+            const int available = size.width() - 56;
+            reviewRequired = !reviewing && (permissionText.contains(u'\n') ||
+                QFontMetrics(font).horizontalAdvance(permissionText) > available ||
+                rawRequest.contains(u'\r') || QFontMetrics(font).horizontalAdvance(actionName) > available);
+            if (reviewing) {
+                // Keep the complete paths and arguments in the scrollable review.
+                permissionText = rawRequest;
+                if (split > 0) {
+                    const auto args = rawRequest.mid(split + 1);
+                    permissionText = QStringLiteral("Tool  \u00b7  ") + kind + QStringLiteral("\n\n") + args;
+                    if (kind == QStringLiteral("external_directory")) {
+                        const int line = args.indexOf(u'\n');
+                        permissionText = QStringLiteral("Folder\n") + args.left(line);
+                        if (line >= 0) {
+                            const auto rest = args.mid(line + 1);
+                            const bool morePaths = rest.startsWith(u'/') || rest.startsWith(u'\\') ||
+                                (rest.size() > 1 && rest.at(1) == u':');
+                            permissionText += (morePaths ? QStringLiteral("\n\nRequest details\n")
+                                                        : QStringLiteral("\n\nCommand\n")) + rest;
+                        }
+                    }
+                }
+                if (confirmingScope) {
+                    actionName = QStringLiteral("Allow future requests in this project?");
+                    permissionText = QStringLiteral("OpenCode can reuse this permission for matching requests.\n\nPatterns\n")
+                        + request.alwaysScope + QStringLiteral("\n\nCurrent request\n") + rawRequest;
+                }
+            } else if (reviewRequired) {
+                const auto first = permissionText.section(u'\n', 0, 0);
+                permissionText = QFontMetrics(font).elidedText(first, Qt::ElideMiddle, available - 2);
+            }
+            auto *measure = primaryPill.permissionText;
+            measure->setText(permissionText);
+            contentHeight = qMax(measure->fontMetrics().height(), measure->heightForWidth(available)) + 2;
+            const int limit = screen ? qBound(80, screen->availableGeometry().height() - 190, 280) : 240;
+            viewportHeight = qMin(contentHeight, limit);
+            const int heading = primaryPill.permissionTitle->fontMetrics().height() + 6 +
+                (actionName.isEmpty() ? 0 : primaryPill.permissionAction->fontMetrics().height() + 6);
+            const int actions = (reviewing || reviewRequired || repliesAllowed(request))
+                ? primaryPill.once->sizeHint().height() + 6 : 0;
+            size.setHeight(24 + heading + viewportHeight + actions);
+        } else if (noticeBadges) {
+            size.rwidth() += noticeBadges * satelliteStride;
+        } else if (satellites) {
+            size = QSize(satellites == 1 ? 288 : 176 + satellites * satelliteStride, 52);
+        } else if (showAgent && !hasIncoming && !agents.front().preview.isEmpty()) {
+            size = QSize(432, 82);
+            constexpr int textMargins = 44;
+            const auto font = islandFont(12);
+            size.setWidth(qMin(notificationWidth, qBound(size.width(),
+                QFontMetrics(font).horizontalAdvance(detail) + textMargins, 480)));
+            agentReplyLines = previewLines(detail, font, size.width() - textMargins, 2);
             if (agentReplyLines.size() > 1)
-                size.rheight() += label->fontMetrics().height() + 1;
+                size.rheight() += QFontMetrics(font).height() + 1;
         }
         const bool showNetwork = networkMeter.isEnabled() && !sessionLocked && !hasIncoming &&
             !showNotification && !welcome && !wakeGreeting && !alert && !transfer && !showMusic && !showAgent && !focus;
@@ -12371,11 +14464,66 @@ struct ControlCenter::State {
         } else if (showPeripherals) {
             size = primaryPill.miniPeripherals->setDevices(connectedPeripherals, peripheralBattery.lowThreshold(), notificationWidth);
         }
-        const int textWidth = size.width() - (showMusic ? 120 : transfer || receipt ? 65 : 31)
-            - (canCancel ? 70 : 0) - (offerInstall || continueWelcome ? 122 : 0)
+        const int primaryWidth = size.width() - satellites * satelliteStride;
+        const int inset = showAgent || showFocus ? (satellites ? 17 : 22) : 16;
+        const int textWidth = primaryWidth - (showMusic ? (satellites ? 70 : 121) :
+            (transfer && !satellites) || receipt ? 65 : 2 * inset)
+            - (canCancel ? (satellites ? 36 : 70) : 0) - (offerInstall || continueWelcome ? 122 : 0)
             - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
+        const bool splitChanged = satellites != primaryPill.satellites ||
+            (satellites && notificationVisibilityChanged);
+        const bool animateSplit = splitChanged && !hasIncoming && !falling && !sessionLocked &&
+            view == View::Compact && window->isVisible() && compactSize.isValid() &&
+            reveal.state() != QAbstractAnimation::Running && shortcutDrop.state() != QAbstractAnimation::Running &&
+            windowsAnimationsEnabled();
         const auto holdPrompt = !hoverEnabled() ? compactContext().prompt : QString{};
         forEachPill([&](PillWidgets &pill) {
+            if (splitChanged || size != compactSize || animateNotification)
+                pill.resetSplit();
+            if (animateSplit && showNotification && notificationVisibilityChanged && pill.mainSlot->isVisible())
+                pill.motion.previousContent = PillWidgets::captureContent(pill.mainSlot);
+            if (animateSplit && pill.satellites)
+                pill.motion.before = pill.captureBadges();
+            const auto oldPrimary = pill.primary;
+            const bool switching = satellites && pill.satellites == satellites && oldPrimary != primary &&
+                oldPrimary != Activity::Notice && primary != Activity::Notice;
+            const int oldWidth = pill.mainSlot->width();
+            if (pill.satellites != satellites || oldPrimary != primary) {
+                for (auto *button : {pill.transferBadge, pill.agentBadge, pill.musicBadge, pill.focusBadge})
+                    button->resetSpan();
+                auto *strip = static_cast<QHBoxLayout *>(pill.compact->layout());
+                strip->removeWidget(pill.mainSlot);
+                // Transfer, agent and music retain their left-to-right order even as their widths swap.
+                strip->insertWidget(primary == Activity::Notice ? 0 : int(primary) - 1, pill.mainSlot, 1);
+                pill.primary = primary;
+                pill.satellites = satellites;
+            }
+            pill.agentBadge->setVisible(agentActive && !showAgent);
+            if (agentActive && !showAgent) {
+                const auto client = agents.front().client;
+                const auto shortName = client == QStringLiteral("DeepSeek Harness") ? QStringLiteral("DeepSeek") : client;
+                pill.agentBadge->setCaption(shortName, shortName.size() > 6 ? 9 : 11);
+                pill.agentBadge->setToolTip(QStringLiteral("Open %1").arg(client));
+            }
+            pill.transferBadge->setVisible(hasTransfer && !transfer);
+            pill.musicBadge->setVisible(noticeWithMusic || (musicActive && !showMusic));
+            const bool smallFocus = noticeWithFocus || (focusActive && !showFocus);
+            if (smallFocus && pill.focusBadge->text() != countdown) {
+                pill.focusBadge->setText(countdown);
+                pill.focusBadge->setCaption(countdown, countdown.size() > 5 ? 10 : 12);
+            }
+            pill.focusBadge->setVisible(smallFocus);
+            pill.musicBadge->canPromote = pill.focusBadge->canPromote = !noticeBadges;
+            if (switching) {
+                auto *old = oldPrimary == Activity::Focus ? pill.focusBadge :
+                            oldPrimary == Activity::Music ? pill.musicBadge :
+                            oldPrimary == Activity::Agent ? pill.agentBadge : pill.transferBadge;
+                if (!old->isHidden())
+                    old->settle(oldWidth);
+            }
+            pill.miniHeader->layout()->setContentsMargins(inset, 0, inset, 0);
+            pill.miniTitle->setFont(islandFont(satellites || transfer ? 12 : 14, QFont::DemiBold));
+            pill.miniArtist->setFont(islandFont(satellites || transfer ? 11 : 12));
             pill.compact->setAccessibleName(receipt ? QStringLiteral("Transfer completed. Open file location")
                 : showNotification ? QStringLiteral("%1. %2. %3 %4").arg(
                     currentNotification.app, currentNotification.title, currentNotification.body,
@@ -12389,7 +14537,38 @@ struct ControlCenter::State {
                 : QStringLiteral("Open control center"));
             pill.compact->setAccessibleDescription(holdPrompt.isEmpty() ? QString{}
                 : QStringLiteral("Tap to expand. %1.").arg(holdPrompt));
-            pill.miniHeader->setVisible(!showNotification && !showNetwork && !showPeripherals);
+            pill.miniHeader->setVisible(!permission && !showNotification && !showNetwork && !showPeripherals);
+            pill.permission->setVisible(permission);
+            if (permission) {
+                const auto &request = agents.front();
+                const bool resetScroll = pill.request != request || pill.back->isHidden() == reviewing ||
+                    pill.confirm->isHidden() == confirmingScope;
+                if (resetScroll)
+                    for (auto *button : {pill.once, pill.always, pill.deny, pill.review, pill.back, pill.confirm})
+                        button->setDown(false);
+                pill.request = request;
+                const bool reply = repliesAllowed(request);
+                const auto title = request.client + (reply ? QStringLiteral(" \u00b7 Permission needed")
+                                                          : QStringLiteral(" \u00b7 Respond in the app")) +
+                    (request.project.isEmpty() ? QString{} : QStringLiteral(" \u00b7 ") + request.project);
+                fitText(pill.permissionTitle, title, size.width() - 48);
+                pill.permissionAction->setVisible(!actionName.isEmpty());
+                fitText(pill.permissionAction, actionName, size.width() - 48);
+                pill.permissionText->setText(permissionText);
+                pill.permissionText->setFixedSize(size.width() - 56, contentHeight);
+                pill.permissionScroll->setFixedHeight(viewportHeight);
+                if (resetScroll) pill.permissionScroll->verticalScrollBar()->setValue(0);
+                pill.permission->setFixedHeight(size.height());
+                pill.once->setVisible(reply && !reviewRequired && !confirmingScope);
+                pill.always->setVisible(reply && !reviewRequired && !confirmingScope && !request.alwaysScope.isEmpty());
+                pill.deny->setVisible(reply && !confirmingScope);
+                pill.review->setVisible(reviewRequired);
+                pill.back->setVisible(reviewing);
+                pill.confirm->setVisible(reply && confirmingScope);
+                pill.compact->setAccessibleName(title + QStringLiteral(". ") + request.detail);
+            } else {
+                pill.request = {};
+            }
             pill.miniNetwork->setVisible(showNetwork);
             if (showNetwork) {
                 pill.miniNetwork->setFixedHeight(size.height());
@@ -12403,9 +14582,10 @@ struct ControlCenter::State {
             }
             pill.miniNotification->setVisible(showNotification);
             if (showNotification)
-                pill.miniNotification->setNotification(currentNotification, notificationRevision, notificationWidth);
+                pill.miniNotification->setNotification(currentNotification, notificationRevision, bannerWidth);
             const auto alignment = welcome || wakeGreeting ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter;
             pill.miniTitle->setAlignment(alignment);
+            pill.miniArtist->highlightWorking(showAgent && !satellites && theme.dark);
             pill.miniArtist->setAlignment(alignment);
             fitText(pill.miniTitle, headline, textWidth);
             const bool wrapReply = agentReplyLines.size() > 1;
@@ -12420,19 +14600,23 @@ struct ControlCenter::State {
             pill.miniTitle->setVisible(!headline.isEmpty());
             pill.miniArtist->setVisible(!detail.isEmpty());
             // Keep the music row centered within its original height while the background grows below it.
-            pill.miniHeader->setMinimumHeight(showMusic ? playingPill.height() : 0);
-            pill.miniHeader->setMaximumHeight(showMusic ? playingPill.height() : QWIDGETSIZE_MAX);
+            pill.miniHeader->setFixedHeight(showLyrics ? playingPill.height() : size.height());
+            const int artSize = satellites ? 28 : 36;
+            pill.miniArt->setFixedSize(artSize, artSize);
             pill.miniArt->setVisible(showMusic);
-            pill.miniTransferIcon->setVisible(transfer || receipt);
-            pill.miniMeter->setVisible(showMusic);
+            pill.miniTransferIcon->setVisible((transfer && !satellites) || receipt);
+            pill.miniMeter->setVisible(showMusic && !satellites);
             pill.miniLyrics->setVisible(showLyrics);
             pill.miniLyricsProgress->setVisible(showLyrics && searchingLyrics);
             if (showLyrics)
                 fitText(pill.miniLyricsStatus, lyricsLabel, size.width() - (searchingLyrics ? 96 : 32));
-            pill.miniProgress->setVisible(updating || transfer || (focus && !wakeGreeting && !receipt));
+            pill.miniProgress->setVisible(mediaProgress || setup || updating || (transfer && !waiting) || showFocus);
             pill.miniCancelUpdate->setVisible(offerCancelUpdate);
-            if (offerCancelUpdate)
-                pill.miniCancelUpdate->setEnabled(cancelUpdateDownload->isEnabled());
+            if (offerCancelUpdate) {
+                pill.miniCancelUpdate->setAccessibleName(mediaProgress ? QStringLiteral("Cancel video download") : setup ? QStringLiteral("Cancel YouTube Downloader setup")
+                                                                : QStringLiteral("Cancel update download"));
+                pill.miniCancelUpdate->setEnabled(mediaProgress || setup || cancelUpdateDownload->isEnabled());
+            }
             const auto actionText = continueWelcome ? QStringLiteral("Continue") : QStringLiteral("Install update");
             if (pill.miniInstallUpdate->text() != actionText)
                 pill.miniInstallUpdate->setText(actionText);
@@ -12441,10 +14625,20 @@ struct ControlCenter::State {
                 pill.miniInstallUpdate->setEnabled(continueWelcome || installUpdate->isEnabled());
                 pill.miniInstallUpdate->setToolTip(continueWelcome ? QStringLiteral("See what’s new") : installUpdate->toolTip());
             }
+            if (canCancel && pill.miniCancelTransfer->width() != (satellites ? 26 : 60)) {
+                pill.miniCancelTransfer->setFixedWidth(satellites ? 26 : 60);
+                pill.miniCancelTransfer->setCaption(satellites ? QStringLiteral("×") : QStringLiteral("Cancel"));
+            }
             pill.miniCancelTransfer->setVisible(canCancel);
             pill.miniCancelTransfer->setEnabled(!canCancel || cancelingTransfer !=
                 activeTransfer.value(QStringLiteral("transferId")).toString());
-            if (updating) {
+            if (setup || mediaProgress) {
+                const int value = setup ? downloaderPillPercent : mediaPercent;
+                pill.miniProgress->setAccessibleName(setup ? QStringLiteral("YouTube Downloader setup progress")
+                                                           : QStringLiteral("Video download progress"));
+                pill.miniProgress->setRange(0, value < 0 ? 0 : 100);
+                pill.miniProgress->setValue(qMax(0, value));
+            } else if (updating) {
                 pill.miniProgress->setAccessibleName(QStringLiteral("Update download progress"));
                 pill.miniProgress->setRange(0, 100);
                 pill.miniProgress->setValue(updateDownloadPercent);
@@ -12452,12 +14646,16 @@ struct ControlCenter::State {
                 pill.miniProgress->setAccessibleName(detail);
                 pill.miniProgress->setRange(0, 100);
                 pill.miniProgress->setValue(percent);
-            } else if (focus) {
+            } else if (showFocus) {
                 pill.miniProgress->setAccessibleName(QStringLiteral("Focus timer progress"));
                 pill.miniProgress->setRange(0, focusDuration / 1000);
                 pill.miniProgress->setValue(static_cast<int>((focusDuration - focusRemaining()) / 1000));
             }
             pill.incomingCard->setVisible(hasIncoming);
+            if (switching || satellites != 0) {
+                pill.compact->layout()->activate();
+                pill.compact->window()->update(pill.compact->geometry());
+            }
         });
         for (auto *mirror : std::as_const(monitorPills)) {
             mirror->controls.compact->setVisible(!hasIncoming && !notificationClosing &&
@@ -12471,8 +14669,8 @@ struct ControlCenter::State {
                  shortcutDrop.state() != QAbstractAnimation::Running)
             primaryPill.compact->show();
         syncAudioMeter();
-        if (compactSize == size && !animateNotification) {
-            if (notificationVisibilityChanged) {
+        if (compactSize == size && !animateNotification && !animateSplit) {
+            if (notificationVisibilityChanged || mediaChanged) {
                 applyCapturePreference();
                 applyPillVisibility();
             }
@@ -12495,20 +14693,30 @@ struct ControlCenter::State {
             positionChildren();
         else
             positionCompact();
-        if (view == View::Compact && !falling && window->isVisible() && from.isValid() && (from != size || animateNotification) &&
+        if (animateSplit) {
+            forEachPill([&](PillWidgets &pill) {
+                if (satellites)
+                    pill.motion.after = pill.captureBadges();
+            });
+        }
+        if (view == View::Compact && !falling && window->isVisible() && from.isValid() && (from != size || animateNotification || animateSplit) &&
             reveal.state() != QAbstractAnimation::Running && windowsAnimationsEnabled()) {
             notificationResizeFrom = from;
             notificationResizeTo = size;
-            compactResize.setDuration(!animateNotification ? 235 : !notificationClosing ? 360 :
+            compactResize.setDuration(!animateNotification ? (animateSplit ? 320 : 235) : !notificationClosing ? 360 :
                 notificationCollapseMs + (notificationRetracting ? notificationRetractMs : 0));
             compactResize.setEasingCurve(animateNotification ? QEasingCurve::Linear : QEasingCurve::OutCubic);
-            compactResize.setStartValue(animateNotification ? QVariant(0.0) : QVariant(from));
-            compactResize.setEndValue(animateNotification ? QVariant(1.0) : QVariant(size));
+            const bool continuous = animateNotification || animateSplit;
+            compactResize.setStartValue(continuous ? QVariant(0.0) : QVariant(from));
+            compactResize.setEndValue(continuous ? QVariant(1.0) : QVariant(size));
             compactResize.start();
             if (animateNotification)
                 applyNotificationOpacity();
         }
-        if (notificationVisibilityChanged) {
+        if (view == View::Compact && reveal.state() != QAbstractAnimation::Running &&
+            (size.height() > lyricsStatusPill.height() || from.height() > lyricsStatusPill.height()))
+            sizeWindow(false);
+        if (notificationVisibilityChanged || mediaChanged) {
             applyCapturePreference();
             applyPillVisibility();
         }
@@ -12542,8 +14750,9 @@ struct ControlCenter::State {
         const qreal time = notificationResizeProgress();
         if (!notificationClosing) {
             forEachPill([time](PillWidgets &pill) {
-                static_cast<QGraphicsOpacityEffect *>(pill.miniNotification->graphicsEffect())
-                    ->setOpacity(easeReveal((time - .15) / .85));
+                auto *effect = static_cast<QGraphicsOpacityEffect *>(pill.miniNotification->graphicsEffect());
+                effect->setEnabled(true);
+                effect->setOpacity(easeReveal((time - .15) / .85));
             });
         } else {
             const auto retract = notificationRetractProgress();
@@ -12566,7 +14775,9 @@ struct ControlCenter::State {
         notificationRetracting = false;
         closingNotification = {};
         forEachPill([](PillWidgets &pill) {
-            static_cast<QGraphicsOpacityEffect *>(pill.miniNotification->graphicsEffect())->setOpacity(1);
+            auto *effect = static_cast<QGraphicsOpacityEffect *>(pill.miniNotification->graphicsEffect());
+            effect->setOpacity(1);
+            effect->setEnabled(false);
         });
         setPageVisibility(view);
         for (auto *mirror : std::as_const(monitorPills)) {
@@ -12810,6 +15021,19 @@ struct ControlCenter::State {
         elapsed = total = nullptr;
         moduleArea = nullptr;
         moduleGrid = nullptr;
+        moduleRows = {};
+        sections = {};
+        quickLayout = nullptr;
+        connections = {};
+        displayLevels = nullptr;
+        displayLayout = nullptr;
+        playingMeter = nullptr;
+        albumArt = nullptr;
+        sourceLabel = musicLyrics = nullptr;
+        trackTitle = trackArtist = nullptr;
+        previous = play = next = queue = nullptr;
+        battery = nullptr;
+        batteryGroup = nullptr;
         networkDetails = nullptr;
         packedPanelColumns = packingCapacity = 0;
         transferCard = nullptr;
@@ -12881,7 +15105,7 @@ struct ControlCenter::State {
         switch (target) {
         case View::Compact: return compactSize.width();
         case View::Share: return shareWidth;
-        case View::Convert: return shareWidth;
+        case View::Convert: return converterWidth;
         case View::Settings: return settingsWidth(settingsVisualColumns);
         case View::Panel: return panelWidthForColumns(qMax(1, packedPanelColumns));
         }
@@ -12921,7 +15145,7 @@ struct ControlCenter::State {
         if (sharePanel)
             sharePanel->setGeometry((window->width() - shareWidth) / 2, pageTop, shareWidth, shareHeight);
         if (convertPanel)
-            convertPanel->setGeometry((window->width() - shareWidth) / 2, pageTop, shareWidth, heightFor(View::Convert));
+            convertPanel->setGeometry((window->width() - converterWidth) / 2, pageTop, converterWidth, heightFor(View::Convert));
         const int width = viewWidth(view);
         const int height = view == View::Compact ? compactSize.height()
             : bannerHeight + heightFor(view);
@@ -13069,7 +15293,11 @@ struct ControlCenter::State {
         const int settingsCapacity = qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
         const int contentWidth = std::max({480, settingsWidth(settingsCapacity),
                                           panelWidthForColumns(availablePanelColumns())});
-        const int height = expanded ? qMin(1100, qMax(160, available.height() - 12)) : 200 + 2 * padding;
+        // A compact layered window still pays for every transparent pixel.
+        // Keep the horizontal anchor stable and reserve taller space only while needed.
+        const int compactHeight = std::max({lyricsStatusPill.height(), compactSize.height(),
+            compactResize.state() == QAbstractAnimation::Running ? notificationResizeFrom.height() : 0});
+        const int height = expanded ? qMin(1100, qMax(160, available.height() - 12)) : compactHeight + 2 * padding;
         const auto size = QSize(contentWidth + 2 * padding, height).boundedTo(available.size());
         const QRect bounds(available.left() + (available.width() - size.width()) / 2,
                            available.top() + 12 - padding, size.width(), size.height());
@@ -13151,6 +15379,10 @@ struct ControlCenter::State {
             }
             if (view == View::Compact && compactResize.state() == QAbstractAnimation::Running) {
                 QSizeF size = compactResize.currentValue().toSize();
+                if (!notificationResize && primaryPill.motion.active()) {
+                    const auto t = compactResize.currentValue().toReal();
+                    size = QSizeF(notificationResizeFrom) * (1 - t) + QSizeF(notificationResizeTo) * t;
+                }
                 if (notificationResize) {
                     const qreal time = notificationResizeProgress();
                     const qreal height = notificationClosing ? springCloseEase(time) : springOpenEase(time);
@@ -13191,7 +15423,17 @@ struct ControlCenter::State {
         } else {
             primaryPill.incomingCard->clearMask();
         }
-        if (view == View::Compact && compactResize.state() == QAbstractAnimation::Running) {
+        if (view == View::Compact && primaryPill.motion.active() &&
+            compactResize.state() == QAbstractAnimation::Running) {
+            const auto time = notificationResize ? notificationResizeProgress() :
+                qreal(compactResize.currentTime()) / qMax(1, compactResize.duration());
+            const auto box = paintedShell();
+            primaryPill.advanceSplit(box, time);
+            for (auto *mirror : std::as_const(monitorPills)) {
+                const auto centered = QRectF((mirror->width() - box.width()) / 2, padding, box.width(), box.height());
+                mirror->controls.advanceSplit(centered, time);
+            }
+        } else if (view == View::Compact && compactResize.state() == QAbstractAnimation::Running) {
             const auto clip = paintedShell().toAlignedRect().translated(-primaryPill.compact->pos()).intersected(primaryPill.compact->rect());
             primaryPill.compact->setMask(clip);
         } else {
@@ -13239,6 +15481,15 @@ struct ControlCenter::State {
 
     void beginPageFade()
     {
+        // Paint the frozen page in the shell pass. Updating a scroll area's mask and
+        // graphics effect on every frame invalidates its entire backing store.
+        if (revealContent == View::Panel && panel && !panel->size().isEmpty()) {
+            panelFrame = panel->grab();
+            if (!panelFrame.isNull()) {
+                panel->setMask(QRegion(-2, -2, 1, 1));
+                return;
+            }
+        }
         for (auto *widget : revealWidgets()) {
             if (!widget || widget->size().isEmpty())
                 continue;
@@ -13261,6 +15512,12 @@ struct ControlCenter::State {
 
     void finishPageFade()
     {
+        if (!panelFrame.isNull()) {
+            panelFrame = {};
+            revealEdges = {};
+            if (panel)
+                panel->clearMask();
+        }
         for (auto *widget : revealWidgets()) {
             if (widget && widget->graphicsEffect())
                 widget->setGraphicsEffect(nullptr);
@@ -13300,9 +15557,11 @@ struct ControlCenter::State {
 
     void clipRevealedContent()
     {
-        const int fullHeight = revealClosing ? heightFor(revealContent) : heightFor(view);
-        const int pageTop = padding + (incomingOffer.isEmpty() ? 0 : incomingPill.height());
-        clipPage(revealContent, paintedShell(), pageTop + qRound(fullHeight * revealedOpacity()));
+        if (panelFrame.isNull()) {
+            const int fullHeight = revealClosing ? heightFor(revealContent) : heightFor(view);
+            const int pageTop = padding + (incomingOffer.isEmpty() ? 0 : incomingPill.height());
+            clipPage(revealContent, paintedShell(), pageTop + qRound(fullHeight * revealedOpacity()));
+        }
         if (revealClosing)
             primaryPill.compact->setVisible(reveal.currentValue().toReal() >= 0.98 && incomingOffer.isEmpty());
     }
@@ -13317,6 +15576,7 @@ struct ControlCenter::State {
         layoutResize.stop();
         reveal.stop();
         finishPageFade();
+        forEachPill([](PillWidgets &pill) { pill.resetSplit(); });
         compactResize.stop();
         finishNotificationResize();
         clipCompact();
@@ -13327,6 +15587,9 @@ struct ControlCenter::State {
         revealStartOpacity = previousOpacity;
         setPageVisibility(revealClosing ? prior : view);
         positionChildren(false);
+        // Capture the live page with updates enabled. No event loop runs until the
+        // masked transition is ready, so the live page cannot flash here.
+        window->setUpdatesEnabled(updatesWereEnabled);
         const int duration = revealClosing ? 320 : 360;
         if (animated)
             beginPageFade();
@@ -13349,7 +15612,6 @@ struct ControlCenter::State {
             sizeWindow(false);
         if (!animated && view != View::Convert)
             discardConverter();
-        window->setUpdatesEnabled(updatesWereEnabled);
         applyPillVisibility();
         window->update(revealDamage);
         if (dismissOnLeave()) {
@@ -13489,9 +15751,12 @@ ControlCenter::ControlCenter(QSettings &settings)
         else if (!hasClock)
             state->agentClock.stop();
         state->refreshAgentCard();
+        state->notifyAgentEndStates();
         state->updateCompactStatus();
     };
     state->agentStatus.setEnabled(state->pluginEnabled(agentStatusPluginId));
+    state->agentEndNotificationsReady = true;
+    state->agentStatus.enableHookReplies(state->option(QStringLiteral("AgentHookReplies"), false).toBool());
     state->networkTimer.setInterval(1000);
     state->networkTimer.setTimerType(Qt::CoarseTimer);
     connect(&state->networkTimer, &QTimer::timeout, this, [this] {
@@ -13607,6 +15872,7 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
         }
         if (event.message == WM_WTSSESSION_CHANGE && event.wParam == WTS_SESSION_UNLOCK) {
             state->sessionLocked = false;
+            state->clipboardHistory.setEnabled(state->clipboardCaptureEnabled());
             if (state->usbSubscription)
                 state->scanUsbDevices();
             state->syncAudioMeter();
@@ -13615,6 +15881,7 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
             state->wakeDelay.start();
         } else if (event.message == WM_POWERBROADCAST && event.wParam == PBT_APMRESUMESUSPEND) {
             if (!state->sessionLocked) {
+                state->clipboardHistory.setEnabled(state->clipboardCaptureEnabled());
                 if (state->windowsNotificationsEnabled())
                     state->windowsNotifications.setEnabled(true);
                 state->wakeDelay.start();
@@ -13623,6 +15890,8 @@ bool ControlCenter::nativeEvent(const QByteArray &eventType, void *message, qint
                    (event.message == WM_POWERBROADCAST && event.wParam == PBT_APMSUSPEND)) {
             if (event.message == WM_WTSSESSION_CHANGE)
                 state->sessionLocked = true;
+            state->clipboardHistory.setEnabled(false);
+            state->hideClipboardNotices();
             state->syncAudioMeter();
             if (state->windowsNotificationsEnabled())
                 state->windowsNotifications.setEnabled(false);
@@ -13692,6 +15961,7 @@ void ControlCenter::setTheme(const QString &theme)
     state->themeMode = theme;
     state->store(QStringLiteral("Theme"), theme);
     state->applyTheme();
+    emit themeChanged(theme);
 }
 
 void ControlCenter::attachBrowserBridge(BrowserBridge *bridge)
@@ -13758,6 +16028,8 @@ void ControlCenter::setAudioPeak(float peak)
         state->forEachPill([peak](PillWidgets &pill) {
             if (State::meterVisible(pill.miniMeter))
                 pill.miniMeter->setPeak(peak);
+            if (State::meterVisible(pill.musicBars))
+                pill.musicBars->setPeak(peak);
         });
     if (state->panel && State::meterVisible(state->panel)) {
         if (animate)
@@ -13809,6 +16081,28 @@ void ControlCenter::showStatus(const QString &message)
 }
 
 #ifdef WINLOOK_TEST_FIXTURE
+void ControlCenter::simulateVideoDownloadForTest(const QString &path)
+{
+    if (path.isEmpty()) {
+        auto mock = std::make_unique<YouTubeDownloader>(state->settings);
+        state->engine = std::move(mock);
+        state->watchMediaDownloads();
+        state->showMediaProgress({true, false, 42, {}, {}, QStringLiteral("Test video"), QStringLiteral("Downloading")});
+    } else {
+        static_cast<YouTubeDownloader *>(state->engine.get())->recordCompletedForTest(
+            {QStringLiteral("Test video"), path, QStringLiteral("https://www.youtube.com/watch?v=bGbA7drzv1U"),
+             MediaDownloadFormat::VideoMp4, QDateTime::currentMSecsSinceEpoch()});
+    }
+}
+
+void ControlCenter::setDownloaderSetupForTest(int percent)
+{
+    state->downloaderSetupActive = true;
+    state->downloaderSetupTotal = 3;
+    state->downloaderSetupQueue = {YouTubeDownloader::Tool::Ffmpeg, YouTubeDownloader::Tool::Deno};
+    state->updateDownloaderStep(QStringLiteral("Checking FFmpeg"), percent);
+}
+
 void ControlCenter::showWindowsNotificationForTest(WindowsNotification item)
 {
     state->windowsNotifications.received(std::move(item));
@@ -14147,6 +16441,37 @@ void ControlCenter::tick() { state->updateTime(); }
 
 bool ControlCenter::isExpanded() const { return isVisible() && state->view != View::Compact; }
 
+void ControlCenter::releaseIdlePanel()
+{
+    if (!state->panel || state->view != View::Compact || state->reveal.state() == QAbstractAnimation::Running ||
+        state->volume.awaiting >= 0 || isEditingBrightness())
+        return;
+    // Pinned controls live outside the panel but share its widgets and callbacks.
+    for (const auto &tile : std::as_const(state->tiles))
+        if (tile.shell)
+            return;
+    state->discardPanel();
+}
+
+bool ControlCenter::releaseIdleResources()
+{
+    if (state->view != View::Compact || state->selector || QApplication::activeModalWidget() ||
+        state->reveal.state() == QAbstractAnimation::Running || state->pluginActionBusy() ||
+        (state->engine && (state->engine->downloading() || state->engine->toolBusy())) ||
+        (state->downloaderInstaller && state->downloaderInstaller->toolBusy()))
+        return false;
+
+    // Pinned panels can retain controls that capture the API. Only drop the
+    // objects after the last panel and its deferred widget deletes are gone.
+    if (state->engine)
+        state->engine->releaseIdleResources();
+    if (!state->panel && !state->preferences && !state->panelDownloadLink) {
+        state->engine.reset();
+        state->downloaderInstaller.reset();
+    }
+    return state->activeTransfer.isEmpty() && state->incomingOffer.isEmpty();
+}
+
 bool ControlCenter::isEditingBrightness() const
 {
     return std::any_of(state->brightnessRows.cbegin(), state->brightnessRows.cend(),
@@ -14180,8 +16505,30 @@ void ControlCenter::paintEvent(QPaintEvent *event)
         (state->reveal.state() == QAbstractAnimation::Running && state->revealContent == View::Settings);
     const auto highlight = state->view == View::Compact || state->dragOver ? state->dropHighlight.currentValue().toReal() : 0;
     const auto box = state->paintedShell();
-    paintIsland(p, event->rect(), box, state->theme, highlight,
-                state->shellElevation.currentValue().toReal(), !settingsShell);
+    const bool compact = state->view == View::Compact && state->reveal.state() != QAbstractAnimation::Running;
+    const bool island = compact || state->view == View::Share || state->view == View::Convert;
+    if (!state->panelFrame.isNull() && box.width() >= 68 && box.height() >= 68 && highlight == 0)
+        state->drawPanelShell(p, box, event->rect());
+    else
+        paintIsland(p, event->rect(), box, island ? islandTheme(state->theme) : state->theme, highlight,
+                state->shellElevation.currentValue().toReal(), !settingsShell, nullptr, 1,
+                compact && !state->dragOver && !state->notificationClosing && state->primaryPill.satellites
+                    ? state->primaryPill.compact->layout() : nullptr,
+                compact && !state->dragOver ? &state->primaryPill.motion : nullptr);
+    if (!state->panelFrame.isNull() && state->panel) {
+        const auto alpha = state->revealedOpacity();
+        const auto area = state->panel->geometry();
+        QPainterPath clip;
+        const auto radius = qMin(shellRadius, box.height() / 2);
+        clip.addRoundedRect(box, radius, radius);
+        p.save();
+        p.setClipRegion(QRegion(clip.toFillPolygon().toPolygon()), Qt::IntersectClip);
+        p.setClipRect(QRect(area.topLeft(), QSize(area.width(), qRound(area.height() * alpha))), Qt::IntersectClip);
+        p.setOpacity(alpha);
+        const auto origin = pixelAligned(p, QPointF(area.topLeft()) - QPointF(0, 6 * (1 - alpha)));
+        p.drawPixmap(origin, state->panelFrame);
+        p.restore();
+    }
     if (state->notificationClosing && !state->closingNotification.isNull()) {
         QPainterPath clip;
         const auto radius = qMin(shellRadius, box.height() / 2);
@@ -14189,7 +16536,9 @@ void ControlCenter::paintEvent(QPaintEvent *event)
         p.setClipPath(clip, Qt::IntersectClip);
         p.setOpacity(1 - state->easeReveal(state->notificationResizeProgress() / .72));
         const auto width = state->closingNotification.deviceIndependentSize().width();
-        p.drawPixmap(QPointF(box.center().x() - width / 2, box.top()), state->closingNotification);
+        const auto body = state->primaryPill.motion.active() ? state->primaryPill.motion.body : box;
+        p.setClipRect(body, Qt::IntersectClip);
+        p.drawPixmap(pixelAligned(p, QPointF(body.center().x() - width / 2, box.top())), state->closingNotification);
     }
 }
 

@@ -24,3 +24,22 @@ CMakeUserPresets.json
 *.user
 Thumbs.db
 Desktop.ini
+
+# Local archives and distribution copies
+/WinLook Archive/
+/Share/
+/releases/
+/backups/
+/WinLook-before-*
+/WinLook*.zip
+/WinLook*.zip.sha256
+
+# Alternate build trees and local dependencies
+/build-*/
+/cmake-build-*/
+node_modules/
+
+# Local Liquid Glass experiment
+/WinLook-Experimental/
+/WinLookGlass/
+/WinLook-Experimental*.zip

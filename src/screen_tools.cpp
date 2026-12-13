@@ -27,9 +27,20 @@ enum class CaptureMode { Eyedropper, InstantOcr };
 struct ScreenCapture {
     QPointer<QScreen> screen;
     QRect geometry;
-    QPixmap pixmap;
     QImage image;
 };
+
+QList<ScreenCapture> captureScreens()
+{
+    // Paint and sample the same pixels. OCR converts only the selected region.
+    QList<ScreenCapture> captures;
+    for (auto *screen : QGuiApplication::screens()) {
+        auto image = screen->grabWindow(0).toImage();
+        if (!image.isNull())
+            captures.append({screen, screen->geometry(), std::move(image)});
+    }
+    return captures;
+}
 
 class CaptureOverlay final : public QWidget {
 public:
@@ -190,7 +201,7 @@ protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter painter(this);
-        painter.drawPixmap(rect(), capture.pixmap);
+        painter.drawImage(rect(), capture.image);
         if (mode == CaptureMode::Eyedropper)
             paintEyedropper(painter);
         else
@@ -464,17 +475,7 @@ void ScreenTools::startEyedropper(const Palette &palette, bool lowercaseHex)
     state->closeOverlays();
     state->lowercaseHex = lowercaseHex;
 
-    const auto screens = QGuiApplication::screens();
-    QList<ScreenCapture> captures;
-    captures.reserve(screens.size());
-    for (auto *screen : screens) {
-        if (!screen)
-            continue;
-        const QPixmap pixmap = screen->grabWindow(0);
-        if (pixmap.isNull())
-            continue;
-        captures.append({screen, screen->geometry(), pixmap, pixmap.toImage().convertToFormat(QImage::Format_ARGB32)});
-    }
+    auto captures = captureScreens();
     if (captures.isEmpty()) {
         emit canceled();
         return;
@@ -523,17 +524,7 @@ void ScreenTools::startInstantOcr(const Palette &palette, const QString &languag
     state->closeOverlays();
     state->ocrLanguage = languageTag;
 
-    const auto screens = QGuiApplication::screens();
-    QList<ScreenCapture> captures;
-    captures.reserve(screens.size());
-    for (auto *screen : screens) {
-        if (!screen)
-            continue;
-        const QPixmap pixmap = screen->grabWindow(0);
-        if (pixmap.isNull())
-            continue;
-        captures.append({screen, screen->geometry(), pixmap, pixmap.toImage().convertToFormat(QImage::Format_ARGB32)});
-    }
+    auto captures = captureScreens();
     if (captures.isEmpty()) {
         emit canceled();
         return;

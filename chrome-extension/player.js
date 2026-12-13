@@ -4,6 +4,8 @@
   let running = false;
   let failed = false;
   let confirmation = null;
+  let lastPlayerId = "";
+  let previousPlayerId = ""; // One in-memory fallback for same-tab YouTube navigation.
   let waveformJob = null;
 
   function analyzeSource(video, track) {
@@ -132,7 +134,9 @@
     }
     const current = candidates.findIndex(item => item.id === currentId);
     // YouTube Music can expose a play queue without keeping the active row in the DOM.
-    return candidates.slice(current + 1, current + 31).filter(item => item.id !== currentId);
+    return { before: current > 0 ? candidates[current - 1]?.control : null,
+      after: current >= 0 ? candidates[current + 1]?.control : null,
+      queue: candidates.slice(current + 1, current + 31).filter(item => item.id !== currentId) };
   }
 
   function available(scope, selectors) {
@@ -168,7 +172,7 @@
     return pressed(button) ? 2 : 0;
   }
 
-  function transport(video) {
+  function transport(video, before, after) {
     const bar = document.querySelector(music ? "ytmusic-player-bar" : "#movie_player");
     const queue = music ? bar : document.querySelector("ytd-playlist-panel-renderer");
     const shuffle = available(queue, "#shuffle, #shuffle-button, .shuffle, .shuffle-button, " +
@@ -176,8 +180,10 @@
     const repeat = available(queue, "#repeat, #loop-button, .repeat, .repeat-button, " +
       "button[aria-label^='Repeat' i], button[aria-label^='Loop playlist' i]");
     const previous = available(bar, music ? ".previous-button, #previous-button, button[aria-label^='Previous' i]"
-      : ".ytp-prev-button");
-    return { video, shuffle, repeat, previous, seek: Number.isFinite(video.duration) && video.seekable.length > 0,
+      : ".ytp-prev-button") ?? before;
+    const next = available(bar, music ? ".next-button, #next-button, button[aria-label^='Next' i]"
+      : ".ytp-next-button") ?? after;
+    return { video, shuffle, repeat, previous, next, seek: Number.isFinite(video.duration) && video.seekable.length > 0,
       repeatMode: repeat ? repeatState(repeat) : video.loop ? 1 : 0 };
   }
 
@@ -198,8 +204,12 @@
         confirmation = null;
       }
     }
-    const queue = queueFor(id);
-    const controls = transport(video);
+    if (id !== lastPlayerId) {
+      previousPlayerId = lastPlayerId;
+      lastPlayerId = id;
+    }
+    const { queue, before, after } = queueFor(id);
+    const controls = transport(video, before, after);
     const metadata = navigator.mediaSession?.metadata;
     return {
       snapshot: { id, title, playing: !video.paused && !video.ended, canSetPlaying: true, favorite: like?.favorite ?? null,
@@ -208,7 +218,7 @@
         durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0,
         positionMs: Math.round(video.currentTime * 1000),
         shuffle: pressed(controls.shuffle), repeatMode: controls.repeatMode,
-        seek: controls.seek, previous: Boolean(controls.previous),
+        seek: controls.seek, previous: Boolean(controls.previous || previousPlayerId), next: Boolean(controls.next),
         queue: queue.map(({ id: itemId, title: itemTitle }) => ({ id: itemId, title: itemTitle })),
         commandFailed: failed },
       queue,
@@ -256,10 +266,15 @@
         const item = current.queue.find(entry => entry.id === command.id);
         if (item?.control?.isConnected) item.control.click();
         else failed = true;
+      } else if (command.action === "next") {
+        if (current.controls.next?.isConnected) current.controls.next.click();
+        else failed = true;
       } else if (command.action === "previous") {
         const { video, previous, seek } = current.controls;
-        if (video.currentTime < 5 && previous) previous.click();
-        else if (seek) video.currentTime = video.seekable.start(0);
+        if (seek && video.currentTime - video.seekable.start(0) >= 5) video.currentTime = video.seekable.start(0);
+        else if (previous?.isConnected) previous.click();
+        else if (previousPlayerId) location.assign("/watch?v=" + previousPlayerId);
+        else if (seek && video.currentTime > video.seekable.start(0)) video.currentTime = video.seekable.start(0);
         else failed = true;
       } else if (command.action === "shuffle") {
         if (current.controls.shuffle) current.controls.shuffle.click();
@@ -270,7 +285,7 @@
         else video.loop = !video.loop;
       }
     } catch {
-      // The browser can unload a content script while the tab navigates.
+      failed = true;
     } finally {
       running = false;
     }

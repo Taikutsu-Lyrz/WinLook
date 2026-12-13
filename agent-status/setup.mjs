@@ -125,6 +125,60 @@ function openCodeSetup() {
     return "Plugin configured. Restart OpenCode and open a session.";
 }
 
+function cursorSetup() {
+    const root = process.env.CURSOR_CONFIG_DIR || path.join(home, ".cursor");
+    const file = path.join(root, "hooks.json");
+    const hookFile = path.join(adapter, "hook.cjs");
+    if (hookFile.includes('"'))
+        throw new Error("The Cursor hook command cannot be quoted safely.");
+    // Cursor passes the command through another shell on Windows, which strips
+    // nested quotes. Keep a single quoted argument and an unquoted Node.js path.
+    let node = process.execPath;
+    if (/\s/.test(node)) {
+        const short = spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
+            ["/d", "/c", "for %I in (\"" + node + "\") do @echo %~sI"],
+            { encoding: "utf8", windowsHide: true, timeout: 5000, windowsVerbatimArguments: true });
+        node = short.status === 0 ? short.stdout.trim() : "";
+        if (!node || /\s/.test(node) || !fs.existsSync(node)) node = "node";
+    }
+    const command = node + ' "' + hookFile + '" cursor';
+    const events = ["sessionStart", "sessionEnd", "beforeSubmitPrompt", "preToolUse", "postToolUse",
+        "postToolUseFailure", "afterAgentThought", "afterAgentResponse", "stop"];
+    const ours = hook => typeof hook?.command === "string" &&
+        hook.command.toLowerCase().includes(hookFile.toLowerCase()) &&
+        /(?:^|\s)cursor"?$/.test(hook.command.trim());
+    const config = fs.existsSync(file) ? readConfig(file) : { version: 1, hooks: {} };
+    if (config.version != null && typeof config.version !== "number")
+        throw new Error("The existing Cursor hooks file has an unexpected version.");
+    config.version ??= 1;
+    if (mode === "connect") {
+        if (config.hooks != null && (typeof config.hooks !== "object" || Array.isArray(config.hooks)))
+            throw new Error("The existing Cursor hooks configuration has an unexpected format.");
+        config.hooks ??= {};
+        let changed = false;
+        for (const event of events) {
+            config.hooks[event] ??= [];
+            if (!Array.isArray(config.hooks[event]))
+                throw new Error("The existing " + event + " hooks need a manual merge.");
+            const index = config.hooks[event].findIndex(ours);
+            if (index >= 0) {
+                if (config.hooks[event][index].command !== command) {
+                    config.hooks[event][index] = { ...config.hooks[event][index], command };
+                    changed = true;
+                }
+            } else {
+                config.hooks[event].push({ command });
+                changed = true;
+            }
+        }
+        if (changed) replace(file, JSON.stringify(config, null, 2) + "\n");
+    }
+    const saved = readConfig(file);
+    if (!events.every(event => Array.isArray(saved.hooks?.[event]) && saved.hooks[event].some(ours)))
+        throw new Error("The WinLook Cursor hooks are missing from " + file);
+    return "Hooks saved. Cursor reloads them automatically. Open an agent chat to send a signal.";
+}
+
 function deepSeekSetup() {
     if (!/^[a-zA-Z0-9_-]{1,48}$/.test(profile)) throw new Error("Enter a valid DeepSeek profile name.");
     const profiles = path.join(process.env.DSH_HOME || path.join(home, ".dsh"), "profiles");
@@ -151,9 +205,9 @@ function deepSeekSetup() {
     return "Bundle configured for DeepSeek profile " + selectedProfile + ". Waiting for a live signal.";
 }
 
-const setups = { codex: hookSetup, claude: hookSetup, opencode: openCodeSetup, deepseek: deepSeekSetup };
+const setups = { codex: hookSetup, claude: hookSetup, opencode: openCodeSetup, cursor: cursorSetup, deepseek: deepSeekSetup };
 if (!["connect", "verify"].includes(mode) || !selected.every(client => Object.hasOwn(setups, client))) {
-    process.stderr.write("Use setup.mjs connect|verify codex,claude,opencode,deepseek [DeepSeek profile]\n");
+    process.stderr.write("Use setup.mjs connect|verify codex,claude,opencode,cursor,deepseek [DeepSeek profile]\n");
     process.exitCode = 2;
 } else {
     const results = selected.map(client => {
