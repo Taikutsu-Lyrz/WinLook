@@ -219,9 +219,17 @@ process.stdin.on("end", () => {
         if (client && state === "closed") publish(client, event.session_id, event.cwd, state);
         else if (client && state) {
             const previous = previousStatus(client, event.session_id);
+            const details = client === "Codex" ? codexStatus(event, state, previous) : {};
+            // Codex also submits short-lived background prompts with only a cwd.
+            // Wait for chat identity, tool use or an actual request for attention.
+            if (client === "Codex" && !previous.state && !details.title && !details.transcript &&
+                (name === "UserPromptSubmit" || state === "interrupted" || state === "done")) {
+                connected(client);
+                return;
+            }
             const processId = previous.processId ?? (state === "working" ? harnessProcess(client) : undefined);
             const report = () => publish(client, event.session_id, event.cwd, state, {
-                ...(client === "Codex" ? codexStatus(event, state, previous) : {}),
+                ...details,
                 processId, windowsTerminal: Boolean(process.env.WT_SESSION),
             });
             if (name !== "PermissionRequest" || isQuestion || !requestDecision(client, event, report)) report();

@@ -303,6 +303,11 @@ WindowsNotifications::Access WindowsNotifications::access() const
     return state->status;
 }
 
+void WindowsNotifications::queueWithAppIcon(const QString &appId, WindowsNotification notice)
+{
+    state->queueToast(winrt::hstring(appId.toStdWString()), nullptr, std::move(notice));
+}
+
 bool WindowsNotifications::openSender(const QString &appId)
 {
     if (appId.isEmpty() || appId.size() > 1024 || appId.contains(QChar::Null))

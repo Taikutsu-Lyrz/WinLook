@@ -21,6 +21,7 @@ public:
     ~WindowsNotifications();
     void setEnabled(bool enabled, bool prompt = false);
     Access access() const;
+    void queueWithAppIcon(const QString &appId, WindowsNotification notice);
     static bool openSender(const QString &appId);
 #ifdef WINLOOK_TEST_FIXTURE
     static QImage appIconForTest(const QString &appId);

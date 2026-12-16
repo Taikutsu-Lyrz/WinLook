@@ -34,7 +34,7 @@ In click-to-open mode, tap the compact pill to expand Control center. Hold it to
 | --- | --- |
 | **Always visible** | The compact pill stays on screen. |
 | **Shortcut · Auto-hide** | The compact pill hides after eight seconds when first revealed or after you collapse the panel. |
-| **Shortcut · Toggle** | Press the shortcut again to hide the compact pill. If you expand and collapse the panel, the compact pill hides after eight seconds. |
+| **Shortcut · Toggle** | Press the shortcut again to hide the pill, including when Control center is open. Collapsing with the arrow leaves the compact pill visible until you press the shortcut. |
 
 The shortcut modes keep the panel visible while it is expanded. The shortcut can also bring the pill above fullscreen apps on the selected displays. **Window and sound** lets you hide the pill on the main screen when an app goes fullscreen or exclude it from screenshots and recordings made with compatible Windows capture tools.
 
@@ -48,7 +48,7 @@ When an update is available, choose **Install update** in the pill or under **Al
 
 Turn on **Show Windows notifications in the pill** under **All settings → More settings → Alerts** to show new Windows app notifications. The pill expands to fit the text and collapses after a few seconds. If the shortcut had hidden the pill, it retracts after the banner collapses when animations are enabled. WinLook keeps the preview in memory and leaves the original notification in Windows Notification Center.
 
-In the same settings card, **Show when the pill is hidden** allows banners in shortcut modes. **Show in fullscreen** lets banners appear even when fullscreen normally hides the pill. **Include in screenshots and recordings** allows the notification banner to be captured when the pill itself is excluded. It applies to Windows capture tools that honor the pill’s exclusion setting.
+In the same settings card, **Always show notification banners** temporarily raises banners above other windows in all three visibility modes, including fullscreen. When the banner ends, WinLook restores your usual visibility and stacking settings. Capture preferences still apply. With this override off, **Show when the pill is hidden** allows banners in shortcut modes. **Show in fullscreen** lets banners appear even when fullscreen normally hides the pill. **Include in screenshots and recordings** allows the notification banner to be captured when the pill itself is excluded. It applies to Windows capture tools that honor the pill’s exclusion setting.
 
 To silence the bottom-right banners, choose **Set up Do not disturb** and turn it on in Windows. Alarms, calls, reminders, and priority apps follow your Windows notification settings.
 

@@ -510,6 +510,30 @@ enum class Activity { Automatic, Transfer, Agent, Music, Focus, Notice };
 constexpr int satelliteWidth = 56;
 constexpr int satelliteStride = satelliteWidth + 8;
 
+void paintIslandShadow(QPainter &p, const QRect &damage, const QRectF &box, const Theme &theme,
+                       qreal elevation, qreal shadowOpacity, bool silhouette = false)
+{
+    if (shadowOpacity <= 0)
+        return;
+    const auto radius = qMin(shellRadius, qMin(box.width(), box.height()) / 2);
+    // The opaque shell covers the shadows inside it. Blend only near its edges.
+    const auto interior = box.toAlignedRect().adjusted(2, 2, -2, -2);
+    const int corner = qCeil(radius);
+    auto shadowClip = QRegion(damage).subtracted(QRegion(interior.adjusted(corner, 0, -corner, 0)));
+    shadowClip -= QRegion(interior.adjusted(0, corner, 0, -corner));
+    p.save();
+    if (!silhouette)
+        p.setClipRegion(shadowClip, Qt::IntersectClip);
+    const auto shadowOffset = 2.0 + 3.0 * elevation;
+    for (int layer = 9; layer >= 1; layer -= 2) {
+        const qreal spread = layer * (0.85 + 0.15 * elevation);
+        const int alpha = qRound(((theme.dark ? 7 : 5) + 3 * elevation) * shadowOpacity);
+        roundRect(p, box.adjusted(-spread, -spread + shadowOffset, spread, spread + shadowOffset),
+                  QColor(0, 0, 0, alpha), radius + spread);
+    }
+    p.restore();
+}
+
 // Captured only while the compact shell is splitting or joining. The large
 // activity stays live and interactive; the moving icons use their native DPI.
 struct IslandMotion {
@@ -545,8 +569,9 @@ struct IslandMotion {
         }
     }
 
-    void paint(QPainter &p, const Theme &theme) const
+    void paint(QPainter &p, const Theme &theme, const QRect &damage, qreal elevation, qreal opacity) const
     {
+        paintIslandShadow(p, damage, body, theme, elevation, opacity);
         QPainterPath shape;
         const auto radius = qMin(shellRadius, body.height() / 2);
         shape.addRoundedRect(body.adjusted(.5, .5, -.5, -.5), radius, radius);
@@ -566,6 +591,7 @@ struct IslandMotion {
                 edge += direction * satelliteStride * amount;
                 const QPointF center(edge - direction * w / 2, body.center().y());
                 const QRectF bubble(center.x() - w / 2, center.y() - h / 2, w, h);
+                paintIslandShadow(p, damage, bubble, theme, elevation, opacity * amount);
                 QPainterPath cap;
                 cap.addRoundedRect(bubble.adjusted(.5, .5, -.5, -.5), h / 2, h / 2);
                 shape = shape.united(cap);
@@ -628,7 +654,7 @@ void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Them
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
     p.setRenderHint(QPainter::Antialiasing);
     if (motion && motion->active()) {
-        motion->paint(p, theme);
+        motion->paint(p, theme, damage, elevation, shadow ? shadowOpacity : 0);
         return;
     }
     if (parts && parts->parentWidget()->width() == qRound(box.width())) {
@@ -642,29 +668,15 @@ void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Them
             const auto slot = item->widget()->geometry();
             const auto height = slot.width() == satelliteWidth ? qMin(52., box.height()) : box.height();
             const QRectF part(box.left() + slot.left(), box.center().y() - height / 2, slot.width(), height);
+            if (shadow)
+                paintIslandShadow(p, damage, part, theme, elevation, shadowOpacity);
             roundRect(p, part, theme.shell, qMin(shellRadius, qMin(part.height(), part.width()) / 2), theme.outline);
         }
         return;
     }
     const qreal radius = qMin(shellRadius, box.height() / 2.0);
-    if (shadow) {
-        // The opaque shell covers the shadows inside it. Blend only near its edges.
-        const auto interior = box.toAlignedRect().adjusted(2, 2, -2, -2);
-        const int corner = qCeil(radius);
-        auto shadowClip = QRegion(damage).subtracted(QRegion(interior.adjusted(corner, 0, -corner, 0)));
-        shadowClip -= QRegion(interior.adjusted(0, corner, 0, -corner));
-        p.save();
-        if (!silhouette)
-            p.setClipRegion(shadowClip, Qt::IntersectClip);
-        const auto shadowOffset = 2.0 + 3.0 * elevation;
-        for (int layer = 9; layer >= 1; layer -= 2) {
-            const qreal spread = layer * (0.85 + 0.15 * elevation);
-            const int alpha = qRound(((theme.dark ? 7 : 5) + 3 * elevation) * shadowOpacity);
-            roundRect(p, box.adjusted(-spread, -spread + shadowOffset, spread, spread + shadowOffset),
-                      QColor(0, 0, 0, alpha), radius + spread);
-        }
-        p.restore();
-    }
+    if (shadow)
+        paintIslandShadow(p, damage, box, theme, elevation, shadowOpacity, silhouette != nullptr);
     const auto fill = hover <= 0 ? theme.shell : theme.dark ? theme.shell.lighter(100 + qRound(35 * hover))
                                                            : theme.shell.darker(100 + qRound(5 * hover));
     const auto outline = theme.dark ? theme.outline.lighter(100 + qRound(4 * elevation))
@@ -4309,6 +4321,8 @@ struct ControlCenter::State {
         QDeadlineTimer expires;
     };
     WindowsNotifications windowsNotifications;
+    // Agent alerts must work independently of Windows toast access and its queue.
+    WindowsNotifications agentIcons;
     QQueue<PendingNotification> notificationQueue;
     PillNotification currentNotification;
     QTimer notificationDuration;
@@ -4394,6 +4408,8 @@ struct ControlCenter::State {
     QKeySequence registeredShortcut;
     HWND shortcutReceiver = nullptr;
     bool shortcutSession = false;
+    bool hideAfterShortcutCollapse = false;
+    bool notificationOnTop = false;
     bool openedViaShortcut = false;
     bool activatedInCurrentView = false;
     QElapsedTimer viewOpenedAt;
@@ -4630,6 +4646,11 @@ struct ControlCenter::State {
             currentNotification = {};
             updateCompactStatus();
         });
+        agentIcons.received = [this](WindowsNotification notification) {
+            PillNotification notice{std::move(notification), -1, {}};
+            notice.agentNotice = true;
+            enqueueNotification(std::move(notice));
+        };
         windowsNotifications.received = [this](WindowsNotification notification) {
             enqueueNotification({std::move(notification), -1, {}});
         };
@@ -4864,8 +4885,7 @@ struct ControlCenter::State {
             if (view == View::Compact)
                 sizeWindow(false);
             clipCompact();
-            if (view == View::Compact && shortcutSession)
-                shortcutIdle.start();
+            finishShortcutCollapse();
             setPageVisibility(view);
             finishPageFade();
             applyPillVisibility();
@@ -5418,6 +5438,9 @@ struct ControlCenter::State {
                     return true;
                 }));
         };
+        addVisibility(QStringLiteral("Always show notification banners"),
+            QStringLiteral("Show above other windows, even when hidden or in fullscreen"),
+            QStringLiteral("AlwaysShowNotificationBanners"), false);
         addVisibility(QStringLiteral("Show when the pill is hidden"),
             QStringLiteral("Reveals the pill in shortcut modes"),
             QStringLiteral("NotifyWhenPillHidden"), true);
@@ -5545,6 +5568,11 @@ struct ControlCenter::State {
         return shortcutRegistered && pillVisibility() != PillVisibility::Always;
     }
 
+    bool alwaysShowBanners() const
+    {
+        return option(QStringLiteral("AlwaysShowNotificationBanners"), false).toBool();
+    }
+
     bool pillHidden(QScreen *screen, bool mirror, bool forNotification) const
     {
         const bool animatingShortcut = shortcutDrop.state() == QAbstractAnimation::Running;
@@ -5560,7 +5588,7 @@ struct ControlCenter::State {
 
     bool notificationCanReachDisplay() const
     {
-        return !pillHidden(display, false, true) ||
+        return alwaysShowBanners() || !pillHidden(display, false, true) ||
             std::any_of(monitorPills.keyBegin(), monitorPills.keyEnd(),
                 [this](QScreen *screen) { return !pillHidden(screen, true, true); });
     }
@@ -5580,10 +5608,13 @@ struct ControlCenter::State {
             pill->setAttribute(Qt::WA_TransparentForMouseEvents, hidden);
             pill->setWindowOpacity(opacity);
         };
-        const bool banner = notificationShowing || notificationClosing || mediaBanner;
-        setHidden(window, screenCapturePending || pillHidden(display, false, banner));
+        const bool banner = notificationShowing || notificationClosing;
+        const bool raiseBanner = banner && alwaysShowBanners() && !sessionLocked;
+        if (std::exchange(notificationOnTop, raiseBanner) != raiseBanner)
+            applyPillStacking();
+        setHidden(window, screenCapturePending || (!raiseBanner && pillHidden(display, false, banner || mediaBanner)));
         for (auto it = monitorPills.cbegin(); it != monitorPills.cend(); ++it)
-            setHidden(it.value(), screenCapturePending || pillHidden(it.key(), true, banner));
+            setHidden(it.value(), screenCapturePending || (!raiseBanner && pillHidden(it.key(), true, banner || mediaBanner)));
         syncAudioMeter();
     }
 
@@ -5621,8 +5652,21 @@ struct ControlCenter::State {
         }
     }
 
+    void finishShortcutCollapse()
+    {
+        if (view != View::Compact || !shortcutSession)
+            return;
+        if (std::exchange(hideAfterShortcutCollapse, false)) {
+            stopShortcutSession();
+            applyPillVisibility();
+        } else if (pillVisibility() != PillVisibility::ShortcutToggle) {
+            shortcutIdle.start();
+        }
+    }
+
     void stopShortcutSession()
     {
+        hideAfterShortcutCollapse = false;
         const bool wasActive = shortcutSession;
         shortcutSession = false;
         shortcutIdle.stop();
@@ -5632,7 +5676,7 @@ struct ControlCenter::State {
 
     void applyPillStacking()
     {
-        const bool topmost = shortcutSession || alwaysOnTop();
+        const bool topmost = notificationOnTop || shortcutSession || alwaysOnTop();
         if (window->internalWinId())
             setWindowAlwaysOnTop(window->internalWinId(), topmost);
         for (auto *mirror : std::as_const(monitorPills))
@@ -5686,12 +5730,12 @@ struct ControlCenter::State {
         const auto mode = pillVisibility();
         const bool openPanel = option(QStringLiteral("ShortcutOpensControlCenter"), false).toBool();
         if (view != View::Compact) {
-            changeView(View::Compact);
+            changeView(View::Compact, false, true);
             return;
         }
         const bool retracting = shortcutDrop.state() == QAbstractAnimation::Running &&
             shortcutDrop.direction() == QAbstractAnimation::Backward;
-        if (!openPanel && mode == PillVisibility::ShortcutToggle && shortcutSession && !retracting) {
+        if (mode == PillVisibility::ShortcutToggle && shortcutSession && !retracting) {
             hideShortcutPill();
             return;
         }
@@ -9332,14 +9376,16 @@ struct ControlCenter::State {
             notifiedAgentEndStates.insert(fingerprint, when);
             if (!agentEndNotificationsReady)
                 continue;
-            PillNotification notice;
+            WindowsNotification notice;
             notice.app = session.client;
             notice.title = session.state == QStringLiteral("usage_limit") ? QStringLiteral("Usage limit hit") :
                 session.state == QStringLiteral("interrupted") ? QStringLiteral("Run stopped") :
                     QStringLiteral("Run ended with an error");
             notice.body = session.state == QStringLiteral("usage_limit") ? QStringLiteral("Check the app for retry timing.") : QString();
-            notice.agentNotice = true;
-            enqueueNotification(std::move(notice));
+            if (session.client == QStringLiteral("Codex"))
+                agentIcons.queueWithAppIcon(QStringLiteral("OpenAI.Codex_2p2nqsd0c76g0!App"), std::move(notice));
+            else
+                agentIcons.received(std::move(notice));
         }
     }
 
@@ -10821,7 +10867,7 @@ struct ControlCenter::State {
                 ? QStringLiteral("The pill stays visible.")
                 : visibility == PillVisibility::ShortcutAutoHide
                     ? QStringLiteral("The pill hides after 8 seconds in compact view.")
-                    : QStringLiteral("The shortcut toggles visibility. After collapsing, the pill hides in 8 seconds."));
+                    : QStringLiteral("Press the shortcut again to hide the pill or close Control center."));
         };
         updateHint();
         QObject::connect(mode, &QToolButton::clicked, window, [this, mode, updateHint] {
@@ -15276,7 +15322,7 @@ struct ControlCenter::State {
         for (auto *mirror : std::as_const(monitorPills)) {
             if (!mirror->isVisible()) {
                 mirror->show();
-                setWindowAlwaysOnTop(mirror->winId(), shortcutSession || alwaysOnTop());
+                setWindowAlwaysOnTop(mirror->winId(), notificationOnTop || shortcutSession || alwaysOnTop());
                 if (pillCaptureExcluded())
                     setPillCaptureExcluded(mirror->winId(), true);
             }
@@ -15687,8 +15733,8 @@ struct ControlCenter::State {
         activatedInCurrentView = false;
         viewOpenedAt.start();
         shortcutIdle.stop();
-        if (target == View::Compact && shortcutSession && (!window->isVisible() || !windowsAnimationsEnabled()))
-            shortcutIdle.start();
+        hideAfterShortcutCollapse = fromShortcut && target == View::Compact &&
+            pillVisibility() == PillVisibility::ShortcutToggle;
         hoverOpened = onHover;
         if (target == View::Compact || target == View::Share || onHover)
             clickOpened = false;
@@ -15697,6 +15743,8 @@ struct ControlCenter::State {
             selector->close();
         prepareView();
         showLiveView(prior, previousShell, previousOpacity);
+        if (reveal.state() != QAbstractAnimation::Running)
+            finishShortcutCollapse();
     }
 };
 

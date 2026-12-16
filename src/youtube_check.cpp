@@ -1411,6 +1411,8 @@ int main(int argc, char **argv)
         check(waitUntil([&] { return banner->isVisible() &&
             banner->accessibleName().contains(QStringLiteral("Usage limit hit")); }, 100),
             "show the Codex usage-limit notification");
+        if (qEnvironmentVariableIsSet("WINLOOK_PILL_SNAPSHOTS"))
+            banner->findChild<QLabel *>(QStringLiteral("NotificationAppIcon"))->pixmap().save(QStringLiteral("CodexNotice.png"));
         check(waitUntil([&] { return !banner->isVisible(); }, 140), "let the quota banner dismiss normally");
         check(!hasPillText(QStringLiteral("Reviewing results")) && !hasPillText(QStringLiteral("Sample task")) &&
               !hasPillText(QStringLiteral("Usage limit hit")), "unbind Codex from the compact pill after the banner");
@@ -1927,6 +1929,27 @@ int main(int argc, char **argv)
             }
             check(pill.windowOpacity() == 0 && mirror->windowOpacity() == 0,
                   "toggle and auto-hide return both selected pills to hidden");
+        }
+        settings.setValue(QStringLiteral("Island/ShortcutOpensControlCenter"), true);
+        for (int mode : {2, 1}) {
+            settings.setValue(QStringLiteral("Island/PillVisibility"), mode);
+            pill.sendGlobalShortcutForTest();
+            settle();
+            check(pill.isExpanded(), "direct shortcut opens Control center");
+            pill.sendGlobalShortcutForTest();
+            settle();
+            check(!pill.isExpanded(), "second shortcut collapses Control center");
+            const int expected = mode == 2 ? 0 : 1;
+            check(pill.windowOpacity() == expected && mirror->windowOpacity() == expected,
+                  "toggle hides immediately and timed mode stays visible on both displays");
+            if (mode == 1) {
+                for (int i = 0; i < 14; ++i)
+                    settle();
+                check(pill.windowOpacity() == 1, "auto-hide waits for the full compact interval");
+                for (int i = 0; i < 4; ++i)
+                    settle();
+                check(pill.windowOpacity() == 0 && mirror->windowOpacity() == 0, "auto-hide ends after eight seconds");
+            }
         }
         std::puts("Compact surface, two-monitor audio routing, and global shortcuts passed.");
         return 0;
@@ -2814,6 +2837,36 @@ int main(int argc, char **argv)
         std::puts("Clipboard settings, opt-in, snippets, detail view, source, thumbnails, safe pill, delete and clear passed.");
         return 0;
     }
+    if (app.arguments().value(1) == QStringLiteral("--banner-override")) {
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("override.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Island/OnboardingComplete"), true);
+        settings.setValue(QStringLiteral("Island/AlwaysOnTop"), false);
+        settings.setValue(QStringLiteral("Island/NotifyWhenPillHidden"), false);
+        settings.setValue(QStringLiteral("Island/NotifyInFullscreen"), false);
+        settings.setValue(QStringLiteral("Island/ExcludePillFromCapture"), true);
+        settings.setValue(QStringLiteral("Island/AlwaysShowNotificationBanners"), true);
+        for (int mode : {0, 1, 2}) {
+            settings.setValue(QStringLiteral("Island/PillVisibility"), mode);
+            ControlCenter island(settings);
+            island.show();
+            island.setPrimaryFullscreenForTest(true);
+            app.processEvents();
+            check(island.windowOpacity() == 0, "fullscreen initially hides the pill");
+            island.showWindowsNotificationForTest({QStringLiteral("Messenger"), QStringLiteral("Hello"), {}, {}});
+            auto *banner = island.findChild<QWidget *>(QStringLiteral("WindowsNotificationBanner"));
+            check(banner && banner->isVisible() && island.windowOpacity() == 1, "override reveals notifications in every mode");
+            check(island.notificationCaptureExcludedForTest(), "override preserves capture exclusion");
+            QEventLoop loop;
+            QTimer::singleShot(5400, &loop, &QEventLoop::quit);
+            loop.exec();
+            check(!banner->isVisible() && island.windowOpacity() == 0, "restore fullscreen hiding after the alert");
+            island.setPrimaryFullscreenForTest(false);
+            check(island.windowOpacity() == (mode == 0 ? 1 : 0), "restore normal visibility after fullscreen");
+        }
+        std::puts("Notification override passed for all three modes.");
+        return 0;
+    }
     if (app.arguments().value(1) == QStringLiteral("--notification-visibility")) {
         const auto wait = [](int ms) {
             QEventLoop loop;
@@ -3507,10 +3560,17 @@ int main(int argc, char **argv)
               "the control center footer has no commands or history buttons");
         check(panel.pressPillShortcut(), "collapse the expanded panel with the shortcut");
         wait(450);
-        check(!panel.isExpanded() && panel.windowOpacity() > 0, "keep the compact pill visible after collapsing");
+        check(!panel.isExpanded() && panel.windowOpacity() == 0,
+              "the toggle shortcut closes and hides the expanded panel immediately");
+        panel.pressPillShortcut();
+        wait(440);
+        click(QStringLiteral("Open control center"));
+        click(QStringLiteral("Collapse island"));
         wait(8250);
-        check(panel.windowOpacity() == 0 && panel.shortcutDropDirectionForTest() == 0,
-              "hide the pill after the 8-second delay and retraction");
+        check(panel.windowOpacity() == 1, "manual collapse in toggle mode never starts the auto-hide timer");
+        panel.pressPillShortcut();
+        wait(440);
+        check(panel.windowOpacity() == 0, "the shortcut hides the manually collapsed pill");
         panel.pressPillShortcut();
         wait(440);
         check(panel.pressPillShortcut(), "toggle off the compact pill with a second press");

@@ -38,6 +38,11 @@ try {
         assert.equal(result.status, 0, result.stderr);
         return status.previousStatus("Codex", codexId);
     };
+    // A folder-only background prompt must not replace the real chat in the pill.
+    for (const event of ["UserPromptSubmit", "Interrupt", "Stop", "SessionEnd"])
+        assert.deepEqual(put(event), {});
+    assert.equal(put("PreToolUse", { tool_name: "shell" }).state, "working");
+    assert.equal(put("Stop").state, "done");
     const transcript_path = path.join(sandbox, "fixture.jsonl");
     item = put("UserPromptSubmit", { transcript_path });
     assert.equal(item.transcript, transcript_path);
