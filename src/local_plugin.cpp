@@ -26,8 +26,8 @@ QByteArray sha256(const QByteArray &bytes)
 }
 }
 
-LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest, bool resident)
-    : name(name), digest(digest), resident(resident)
+LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest, const QString &version, bool resident)
+    : name(name), digest(digest), version(version), resident(resident)
 {
     if (resident)
         QFile::remove(path() + QStringLiteral(".retired"));
@@ -35,37 +35,37 @@ LocalPlugin::LocalPlugin(const QString &name, const QByteArray &digest, bool res
 
 LocalPlugin &LocalPlugin::downloader()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookDownloader.dll"), WINLOOK_DOWNLOADER_DIGEST, true);
+    static LocalPlugin plugin(QStringLiteral("WinLookDownloader.dll"), WINLOOK_DOWNLOADER_DIGEST, QStringLiteral("1.1"), true);
     return plugin;
 }
 
 LocalPlugin &LocalPlugin::networkMeter()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookNetworkMeter.dll"), WINLOOK_NETWORK_DIGEST);
+    static LocalPlugin plugin(QStringLiteral("WinLookNetworkMeter.dll"), WINLOOK_NETWORK_DIGEST, QStringLiteral("1.0"));
     return plugin;
 }
 
 LocalPlugin &LocalPlugin::videoBookmarks()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookVideoBookmarks.dll"), WINLOOK_BOOKMARKS_DIGEST);
+    static LocalPlugin plugin(QStringLiteral("WinLookVideoBookmarks.dll"), WINLOOK_BOOKMARKS_DIGEST, QStringLiteral("1.0"));
     return plugin;
 }
 
 LocalPlugin &LocalPlugin::screenTools()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookScreenTools.dll"), WINLOOK_SCREEN_TOOLS_DIGEST, true);
+    static LocalPlugin plugin(QStringLiteral("WinLookScreenTools.dll"), WINLOOK_SCREEN_TOOLS_DIGEST, QStringLiteral("1.0"), true);
     return plugin;
 }
 
 LocalPlugin &LocalPlugin::peripheralBattery()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookPeripheralBattery.dll"), WINLOOK_PERIPHERAL_DIGEST, true);
+    static LocalPlugin plugin(QStringLiteral("WinLookPeripheralBattery.dll"), WINLOOK_PERIPHERAL_DIGEST, QStringLiteral("1.1"), true);
     return plugin;
 }
 
 LocalPlugin &LocalPlugin::desktopWidgets()
 {
-    static LocalPlugin plugin(QStringLiteral("WinLookDesktopWidgets.dll"), WINLOOK_WIDGETS_DIGEST, true);
+    static LocalPlugin plugin(QStringLiteral("WinLookDesktopWidgets.dll"), WINLOOK_WIDGETS_DIGEST, QStringLiteral("1.0"), true);
     return plugin;
 }
 

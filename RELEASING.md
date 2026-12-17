@@ -17,3 +17,9 @@ Publish Screen Tools, Peripheral Battery, and Desktop Widgets as separate DLLs w
 3. Tag the WinLook source revision and create a GitHub Release for that tag. For a tag such as `v0.2.1`, build WinLook and Inno Setup with version `0.2.1` and attach `WinLook_0.2.1_x64-setup.exe` and its `.sha256` file. The updater uses GitHub’s asset digest and the filename must match the tag version. Include the [third-party notices](THIRD_PARTY.md) and links to the matching dependency sources in the release notes.
 
 Build release artifacts from the public source commit. Publish the optional `WinLookConverter.exe` as a separate asset so the base installer stays free of conversion engines.
+
+## Plugin versions
+
+The optional catalog field `winlookVersion` is the minimum WinLook version for the download. Use a numeric version such as `0.2.14`. An absent field keeps older catalogs compatible. The app still requires a matching native DLL name and SHA-256 digest.
+
+When changing a pinned native DLL, update its package version beside the corresponding digest in `src/local_plugin.cpp` and the offline expectations in `src/plugin_catalog_check.cpp`. Installed cards use that local metadata so that a catalog refresh cannot relabel a previously installed file.

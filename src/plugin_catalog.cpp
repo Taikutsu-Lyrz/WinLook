@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
+#include <QVersionNumber>
 #include <utility>
 
 namespace {
@@ -34,7 +35,9 @@ QNetworkRequest githubRequest(const QUrl &url)
     return request;
 }
 
-QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
+}
+
+QList<PluginEntry> PluginCatalog::parsePlugins(const QByteArray &manifest, const QString &tag,
                                 const QHash<QString, qint64> &assets)
 {
     static const QRegularExpression idPattern(QStringLiteral("^[a-z][a-z0-9-]{0,39}$"));
@@ -75,10 +78,23 @@ QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
             (!validDownload && !bundledComponent && !externalConverter))
             continue;
         seen.insert(id);
-        entries.append({id, name, description, version, asset, tag, checksum.toLower().toLatin1(), size});
+        PluginEntry entry{id, name, description, version, asset, tag, checksum.toLower().toLatin1(), size};
+        if (row.contains(QStringLiteral("winlookVersion"))) {
+            entry.winlookVersion = row.value(QStringLiteral("winlookVersion")).toString();
+            static const QRegularExpression format(QStringLiteral(R"(\A[0-9]{1,8}(?:\.[0-9]{1,8}){1,2}\z)"));
+            if (!format.match(entry.winlookVersion).hasMatch()) {
+                entry.winlookVersion.clear();
+                entry.compatibilityIssue = QStringLiteral("Invalid WinLook version requirement");
+            } else if (QVersionNumber::fromString(entry.winlookVersion).normalized() >
+                       QVersionNumber::fromString(QStringLiteral(WINLOOK_VERSION)).normalized()) {
+                entry.compatibilityIssue = QStringLiteral("Requires WinLook %1 or later").arg(entry.winlookVersion);
+            }
+            if (!entry.compatibilityIssue.isEmpty())
+                entry.asset.clear();
+        }
+        entries.append(std::move(entry));
     }
     return entries;
-}
 }
 
 void PluginCatalog::fetch(const QUrl &url, qint64 limit, Response callback)
@@ -161,6 +177,10 @@ void PluginCatalog::finishRefresh(QList<PluginEntry> entries, QString error)
 void PluginCatalog::download(const PluginEntry &plugin, std::function<void(QString, QString)> finished,
                              std::function<void(int)> progress)
 {
+    if (!plugin.compatibilityIssue.isEmpty()) {
+        finished({}, plugin.compatibilityIssue);
+        return;
+    }
     if (downloadingArchive || plugin.asset.isEmpty())
         return;
     if (plugin.size <= 0) {

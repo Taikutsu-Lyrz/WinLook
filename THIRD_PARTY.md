@@ -29,3 +29,7 @@ WinLook downloads the command-line tools only on request. Their upstream license
 ## Inter
 
 [Inter](https://github.com/rsms/inter) by the Inter Project Authors is distributed under the [SIL Open Font License 1.1](assets/Inter-OFL.txt).
+
+## Agent Status icons
+
+Codex, Claude Code, OpenCode, Cursor and DeepSeek marks are adapted for light and dark themes from [Lobe Icons](https://github.com/lobehub/lobe-icons), @lobehub/icons-static-svg 1.107.0. Copyright 2023 LobeHub. [MIT license](agent-status/icons/LICENSE.txt). Brand marks belong to their respective owners.

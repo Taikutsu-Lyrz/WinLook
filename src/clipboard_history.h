@@ -51,4 +51,3 @@ private:
     bool tracking = false;
     bool restoring = false;
 };
-

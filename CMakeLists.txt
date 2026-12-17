@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinLook VERSION 0.2.14 LANGUAGES C CXX)
+project(WinLook VERSION 0.2.15 LANGUAGES C CXX)
 
 set(WINLOOK_UPDATE_REPOSITORY "Taikutsu-Lyrz/WinLook" CACHE STRING "GitHub owner/repository for WinLook update checks")
 set(WINLOOK_UPDATE_SIGNER_SHA256 "" CACHE STRING "SHA-256 fingerprint of the WinLook installer signing certificate")
@@ -98,7 +98,7 @@ add_custom_command(OUTPUT "${plugin_digests}"
     VERBATIM)
 set(winlook_entry src/main.cpp)
 if(WINLOOK_TEST_FIXTURE)
-    set(winlook_entry src/youtube_check.cpp)
+    set(winlook_entry src/youtube_check.cpp src/plugin_catalog_check.cpp)
 endif()
 qt_add_executable(WinLook WIN32
     ${winlook_entry}
@@ -136,6 +136,8 @@ qt_add_executable(WinLook WIN32
     src/landrop_bridge.h
     src/landrop_plugin.cpp
     src/landrop_plugin.h
+    src/plugin_listings.cpp
+    src/plugin_listings.h
     src/plugin_catalog.cpp
     src/plugin_catalog.h
     src/file_converter.cpp

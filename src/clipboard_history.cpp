@@ -526,4 +526,3 @@ void ClipboardHistory::load()
         items.append(std::move(item));
     }
 }
-

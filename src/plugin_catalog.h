@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
@@ -13,6 +14,8 @@ struct PluginEntry
     QString id, name, description, version, asset, release;
     QByteArray checksum;
     qint64 size = 0;
+    QString winlookVersion;
+    QString compatibilityIssue;
 };
 
 class PluginCatalog final : public QObject
@@ -24,6 +27,8 @@ public:
     const QString &error() const { return lastError; }
     bool loading() const { return refreshing; }
     bool downloading() const { return downloadingArchive; }
+    static QList<PluginEntry> parsePlugins(const QByteArray &manifest, const QString &tag,
+                                          const QHash<QString, qint64> &assets);
     void refresh();
     void download(const PluginEntry &plugin, std::function<void(QString path, QString error)> finished,
                   std::function<void(int percent)> progress = {});

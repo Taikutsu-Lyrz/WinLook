@@ -15,7 +15,7 @@
 #include "file_converter.h"
 #include "landrop_bridge.h"
 #include "landrop_plugin.h"
-#include "plugin_catalog.h"
+#include "plugin_listings.h"
 #include "slider_drag_sound.h"
 #include "motion.h"
 #include "startup.h"
@@ -133,12 +133,6 @@ constexpr QSize lyricsStatusPill(playingPill.width(), playingPill.height() + lyr
 constexpr QSize focusPill(200, 54);
 constexpr QSize alertPill(388, 74);
 constexpr QSize agentPill = playingPill;
-const auto agentStatusPluginId = QStringLiteral("agent-status");
-const auto videoBookmarksPluginId = QStringLiteral("video-bookmarks");
-const auto networkMeterPluginId = QStringLiteral("network-meter");
-const auto screenToolsPluginId = QStringLiteral("screen-tools");
-const auto peripheralBatteryPluginId = QStringLiteral("peripheral-battery");
-const auto desktopWidgetsPluginId = QStringLiteral("desktop-widgets");
 constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 324;
 constexpr int converterWidth = 392;
@@ -153,8 +147,6 @@ constexpr int panelSideMargin = 25;
 enum class View { Compact, Panel, Settings, Share, Convert };
 enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
-const auto downloadId = QStringLiteral("youtube-downloader");
-const auto converterPluginId = QStringLiteral("file-converter");
 enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails, ClipboardHistory, ClipboardDetail, NotificationHistory, NotificationDetail };
 enum class PanelCloseMode { MinimizeButton, ClickOutside, LeaveWindow };
 struct SettingsDestination {
@@ -466,6 +458,23 @@ QPixmap designPixmap(const QString &path, qreal dpr, QSize logicalSize = {})
     return image;
 }
 
+QString agentLogo(const QString &client, const Theme &theme)
+{
+    static const QHash<QString, QString> marks{
+        {QStringLiteral("Codex"), QStringLiteral("codex")},
+        {QStringLiteral("Claude Code"), QStringLiteral("claudecode")},
+        {QStringLiteral("OpenCode"), QStringLiteral("opencode")},
+        {QStringLiteral("DeepSeek Harness"), QStringLiteral("deepseek")},
+        {QStringLiteral("Cursor"), QStringLiteral("cursor")},
+    };
+    const auto mark = marks.value(client);
+    if (mark.isEmpty())
+        return {};
+    const auto path = QCoreApplication::applicationDirPath() + QStringLiteral("/agent-status/icons/")
+        + mark + (theme.dark ? QStringLiteral("-dark.svg") : QStringLiteral("-light.svg"));
+    return designPixmap(path, 1).isNull() ? QString{} : path;
+}
+
 void drawAsset(QPainter &painter, const QString &path, const QPointF &center)
 {
     const auto image = designPixmap(path, painter.device()->devicePixelRatioF());
@@ -653,7 +662,7 @@ void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Them
     p.fillRect(damage, Qt::transparent);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
     p.setRenderHint(QPainter::Antialiasing);
-    if (motion && motion->active()) {
+    if (motion && motion->active() && !motion->body.isEmpty()) {
         motion->paint(p, theme, damage, elevation, shadow ? shadowOpacity : 0);
         return;
     }
@@ -668,8 +677,17 @@ void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Them
             const auto slot = item->widget()->geometry();
             const auto height = slot.width() == satelliteWidth ? qMin(52., box.height()) : box.height();
             const QRectF part(box.left() + slot.left(), box.center().y() - height / 2, slot.width(), height);
-            if (shadow)
-                paintIslandShadow(p, damage, part, theme, elevation, shadowOpacity);
+            if (shadow) {
+                // Share the gap between neighbors without stacking both shadows in it.
+                auto clip = damage;
+                const int halfGap = parts->spacing() / 2;
+                if (slot.left() > 0)
+                    clip.setLeft(qMax(clip.left(), qRound(part.left()) - halfGap));
+                if (slot.right() < parts->parentWidget()->width() - 1)
+                    clip.setRight(qMin(clip.right(), qRound(part.right()) + halfGap - 1));
+                if (!clip.isEmpty())
+                    paintIslandShadow(p, clip, part, theme, elevation, shadowOpacity);
+            }
             roundRect(p, part, theme.shell, qMin(shellRadius, qMin(part.height(), part.width()) / 2), theme.outline);
         }
         return;
@@ -1883,7 +1901,9 @@ public:
         body->setText(wrapped.join(u'\n'));
         body->setVisible(!wrapped.isEmpty());
         body->setFixedHeight(bodyHeight + 1);
-        const auto logo = visibleLogo(item.icon);
+        auto logo = visibleLogo(item.icon);
+        if (logo.isNull() && item.agentNotice)
+            logo = designPixmap(agentLogo(item.app, theme), scale, QSize(iconSide, iconSide)).toImage();
         if (!item.usbPath.isEmpty()) {
             art->setPixmap(designPixmap(usbIconAsset(theme, item.usbIcon), scale, QSize(42, 42)));
         } else if (!item.iconAssetPath.isEmpty()) {
@@ -6167,6 +6187,11 @@ struct ControlCenter::State {
                     const auto &session = sessions.front();
                     const auto client = session.client == QStringLiteral("DeepSeek Harness") ? QStringLiteral("DeepSeek") : session.client;
                     if (!big) {
+                        const auto logo = agentLogo(session.client, compactTheme);
+                        if (!logo.isEmpty()) {
+                            drawAsset(p, logo, area.center());
+                            return;
+                        }
                         p.setFont(islandFont(client.size() > 6 ? 9 : 11, QFont::DemiBold));
                         drawCrispText(p, area, Qt::AlignCenter, client, compactTheme.foreground);
                         return;
@@ -11820,23 +11845,6 @@ struct ControlCenter::State {
         return id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId;
     }
 
-    static LocalPlugin *optionalPlugin(const QString &id)
-    {
-        if (id == downloadId)
-            return &LocalPlugin::downloader();
-        if (id == videoBookmarksPluginId)
-            return &LocalPlugin::videoBookmarks();
-        if (id == networkMeterPluginId)
-            return &LocalPlugin::networkMeter();
-        if (id == screenToolsPluginId)
-            return &LocalPlugin::screenTools();
-        if (id == peripheralBatteryPluginId)
-            return &LocalPlugin::peripheralBattery();
-        if (id == desktopWidgetsPluginId)
-            return &LocalPlugin::desktopWidgets();
-        return nullptr;
-    }
-
     bool managedPlugin(const QString &id) const
     {
         return id == QStringLiteral("landrop") || id == QStringLiteral("desktop-lyrics") ||
@@ -12306,56 +12314,6 @@ struct ControlCenter::State {
         openSettingsPage(SettingsPage::WidgetDetails, 0);
     }
 
-    static PluginEntry bundledPluginListing(const QString &id)
-    {
-        if (id == downloadId)
-            return {id, QStringLiteral("YouTube Downloader"), QStringLiteral("Save public videos as MP4 or MP3. WinLook installs yt-dlp, FFmpeg, and a JavaScript runtime for you."), {}, {}, {}, {}, 0};
-        if (id == QStringLiteral("landrop"))
-            return {id, QStringLiteral("LanDrop"), QStringLiteral("Share files from the pill with LanDrop, LocalSend, and compatible Quick Share devices."),
-                    {}, {}, {}, {}, 0};
-        if (id == QStringLiteral("desktop-lyrics"))
-            return {id, QStringLiteral("Desktop Lyrics"), QStringLiteral("Show synced lyrics on your desktop and adjust their style, placement, monitor, and timing."),
-                    {}, {}, {}, {}, 0};
-        if (id == QStringLiteral("chrome-companion"))
-            return {id, QStringLiteral("Chrome companion"), QStringLiteral("Add YouTube and YouTube Music metadata and playback controls to WinLook."),
-                    {}, {}, {}, {}, 0};
-        if (id == agentStatusPluginId)
-            return {id, QStringLiteral("Agent Status"), QStringLiteral("See coding agent activity and requests for attention in the pill."),
-                    {}, {}, {}, {}, 0};
-        if (id == videoBookmarksPluginId)
-            return {id, QStringLiteral("Video Bookmarks"), QStringLiteral("Save your spot in videos, articles, and PDFs."),
-                    {}, {}, {}, {}, 0};
-        if (id == networkMeterPluginId)
-            return {id, QStringLiteral("Network Meter"), QStringLiteral("Show live traffic and session totals for one Windows network adapter."),
-                    {}, {}, {}, {}, 0};
-        if (id == desktopWidgetsPluginId)
-            return {id, QStringLiteral("Desktop Widgets"), QStringLiteral("Add a system monitor and clock to the desktop, with a battery widget for supported peripherals."),
-                    {}, {}, {}, {}, 0};
-        if (id == converterPluginId)
-            return {id, QStringLiteral("File Converter"), QStringLiteral("Convert images, documents, and other files offline with a connected converter."),
-                    {}, {}, {}, {}, 0};
-        if (id == screenToolsPluginId)
-            return {id, QStringLiteral("Screen Tools"), QStringLiteral("Pick any pixel on screen to copy its #HEX color, or drag-select a region to copy text offline with Windows OCR."),
-                    {}, {}, {}, {}, 0};
-        if (id == peripheralBatteryPluginId)
-            return {id, QStringLiteral("Peripheral Battery"), QStringLiteral("Show battery percentage, charging status, and low-battery alerts for wireless peripherals."),
-                    {}, {}, {}, {}, 0};
-        return {id, QStringLiteral("Plugin"), {}, {}, {}, {}, {}, 0};
-    }
-
-    PluginEntry pluginEntry(const QString &id) const
-    {
-        for (const auto &entry : pluginCatalog.entries()) {
-            if (entry.id != id)
-                continue;
-            const auto *plugin = optionalPlugin(id);
-            if (!plugin || (entry.asset == plugin->fileName() && plugin->matchesChecksum(entry.checksum)))
-                return entry;
-            break;
-        }
-        return bundledPluginListing(id);
-    }
-
     QWidget *settingsPageHeading(const QString &title)
     {
         auto *header = new QWidget;
@@ -12523,16 +12481,17 @@ struct ControlCenter::State {
     {
         if (id == QStringLiteral("landrop"))
             return LanDropBridge::installedVersion();
-        if (optionalPlugin(id))
-            return QStringLiteral("1.0");
-        if (id == QStringLiteral("desktop-lyrics") || id == agentStatusPluginId ||
-            id == screenToolsPluginId || id == peripheralBatteryPluginId)
+        if (const auto *module = optionalPlugin(id))
+            return module->packageVersion();
+        if (id == QStringLiteral("desktop-lyrics"))
             return QStringLiteral(WINLOOK_VERSION);
         if (id == converterPluginId)
             return !FileConverter::lightweightExecutable().isEmpty() ? QStringLiteral("Image converter installed")
                 : !fileeExecutable().isEmpty() ? QStringLiteral("Filee connected")
                 : !nativeConverterExecutable().isEmpty() ? QStringLiteral("WinLook converter connected") : QStringLiteral("Connect a converter");
-        QFile manifest(QCoreApplication::applicationDirPath() + QStringLiteral("/chrome-extension/manifest.json"));
+        const auto manifestPath = id == agentStatusPluginId ? QStringLiteral("/agent-status/package.json")
+                                                          : QStringLiteral("/chrome-extension/manifest.json");
+        QFile manifest(QCoreApplication::applicationDirPath() + manifestPath);
         return manifest.open(QIODevice::ReadOnly)
             ? QJsonDocument::fromJson(manifest.read(64 * 1024)).object().value(QStringLiteral("version")).toString()
             : QString{};
@@ -12562,7 +12521,7 @@ struct ControlCenter::State {
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
                                networkMeterPluginId, screenToolsPluginId, peripheralBatteryPluginId, desktopWidgetsPluginId, downloadId}) {
-            entries.append(pluginInstalled(id) ? bundledPluginListing(id) : pluginEntry(id));
+            entries.append(pluginInstalled(id) ? bundledPluginListing(id) : catalogListing(pluginCatalog, id));
         }
         for (const auto &entry : pluginCatalog.entries()) {
             if (!managedPlugin(entry.id))
@@ -12607,10 +12566,11 @@ struct ControlCenter::State {
         for (const auto &entry : entries) {
             const bool isInstalled = pluginInstalled(entry.id);
             auto status = isInstalled ? installedPluginVersion(entry.id)
+                : !entry.compatibilityIssue.isEmpty() ? entry.compatibilityIssue
                 : bundledPlugin(entry.id) ? QStringLiteral("Bundled")
-                : optionalPlugin(entry.id) ? QStringLiteral("Separate plugin file") : entry.version;
+                : optionalPlugin(entry.id) && entry.asset.isEmpty() ? QStringLiteral("Separate plugin file") : entry.version;
             if (isInstalled && !pluginEnabled(entry.id))
-                status = QStringLiteral("Disabled");
+                status = optionalPlugin(entry.id) ? QStringLiteral("Disabled · %1").arg(status) : QStringLiteral("Disabled");
             auto *card = settingsGroup(isInstalled ? installedCards : availableCards, entry.name, status);
             addPluginDescription(card, entry.description);
             addPluginActivity(card, entry.id);
@@ -13429,7 +13389,7 @@ struct ControlCenter::State {
 
     void buildPluginDetails(QVBoxLayout *layout)
     {
-        const auto entry = pluginEntry(selectedPlugin);
+        const auto entry = catalogListing(pluginCatalog, selectedPlugin);
         layout->addWidget(settingsPageHeading(entry.name));
         auto *details = new QWidget;
         const int count = settingsPageColumns();
@@ -13453,8 +13413,16 @@ struct ControlCenter::State {
             columns->addWidget(side, 1);
         }
         layout->addWidget(details);
-        auto *package = settingsGroup(cards, QStringLiteral("Plugin package"),
-            entry.version.isEmpty() ? QString{} : QStringLiteral("Catalog version %1").arg(entry.version));
+        QStringList versions;
+        if (pluginInstalled(entry.id) && optionalPlugin(entry.id))
+            versions.append(QStringLiteral("Installed version %1").arg(installedPluginVersion(entry.id)));
+        if (!entry.version.isEmpty())
+            versions.append(QStringLiteral("Catalog version %1").arg(entry.version));
+        auto *package = settingsGroup(cards, QStringLiteral("Plugin package"), versions.join(QStringLiteral(" · ")));
+        if (!entry.compatibilityIssue.isEmpty())
+            addPluginDescription(package, entry.compatibilityIssue);
+        else if (!entry.winlookVersion.isEmpty())
+            addPluginDescription(package, QStringLiteral("Requires WinLook %1 or later").arg(entry.winlookVersion));
         addPluginDescription(package, entry.description);
         const bool landDropEntry = entry.id == QStringLiteral("landrop");
         const bool installed = pluginInstalled(entry.id);
@@ -14516,6 +14484,11 @@ struct ControlCenter::State {
             (transfer && !satellites) || receipt ? 65 : 2 * inset)
             - (canCancel ? (satellites ? 36 : 70) : 0) - (offerInstall || continueWelcome ? 122 : 0)
             - (offerCancelUpdate ? primaryPill.miniCancelUpdate->sizeHint().width() + 10 : 0);
+        // Read the live geometry before resetSplit clears the motion that tells
+        // paintedShell to interpret the animation value as progress instead of QSize.
+        const auto liveShell = paintedShell();
+        const auto from = view == View::Compact ? liveShell.size().toSize() : compactSize;
+        const auto oldBounds = liveShell.toAlignedRect();
         const bool splitChanged = satellites != primaryPill.satellites ||
             (satellites && notificationVisibilityChanged);
         const bool animateSplit = splitChanged && !hasIncoming && !falling && !sessionLocked &&
@@ -14548,7 +14521,9 @@ struct ControlCenter::State {
             if (agentActive && !showAgent) {
                 const auto client = agents.front().client;
                 const auto shortName = client == QStringLiteral("DeepSeek Harness") ? QStringLiteral("DeepSeek") : client;
-                pill.agentBadge->setCaption(shortName, shortName.size() > 6 ? 9 : 11);
+                const auto logo = agentLogo(client, theme);
+                pill.agentBadge->setIconAsset(logo);
+                pill.agentBadge->setCaption(logo.isEmpty() ? shortName : QString{}, shortName.size() > 6 ? 9 : 11);
                 pill.agentBadge->setToolTip(QStringLiteral("Open %1").arg(client));
             }
             pill.transferBadge->setVisible(hasTransfer && !transfer);
@@ -14722,8 +14697,6 @@ struct ControlCenter::State {
             }
             return;
         }
-        const auto from = view == View::Compact ? paintedShell().size().toSize() : compactSize;
-        const auto oldBounds = paintedShell().toAlignedRect();
         const bool incomingLayoutChanged = (compactSize == incomingPill) != hasIncoming;
         compactResize.stop();
         finishNotificationResize();
@@ -14758,6 +14731,8 @@ struct ControlCenter::State {
             compactResize.start();
             if (animateNotification)
                 applyNotificationOpacity();
+        } else if (animateSplit) {
+            forEachPill([](PillWidgets &pill) { pill.resetSplit(); });
         }
         if (view == View::Compact && reveal.state() != QAbstractAnimation::Running &&
             (size.height() > lyricsStatusPill.height() || from.height() > lyricsStatusPill.height()))

@@ -14,6 +14,7 @@ public:
 
     QString path() const;
     QString fileName() const { return name; }
+    QString packageVersion() const { return version; }
     bool matchesChecksum(const QByteArray &checksum) const { return checksum == digest; }
     bool installed() const;
     bool install(const QString &source);
@@ -21,9 +22,10 @@ public:
     QFunctionPointer resolve(const char *symbol);
 
 private:
-    LocalPlugin(const QString &name, const QByteArray &digest, bool resident = false);
+    LocalPlugin(const QString &name, const QByteArray &digest, const QString &version, bool resident = false);
     const QString name;
     const QByteArray digest;
+    const QString version;
     const bool resident;
     mutable QRecursiveMutex mutex;
     void *module = nullptr;

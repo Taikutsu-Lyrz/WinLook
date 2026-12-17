@@ -29,6 +29,10 @@ foreach ($scale in @('1', '1.5')) {
     if ($fixture.ExitCode) { throw "Update controls failed at scale $scale" }
 }
 $env:QT_SCALE_FACTOR = '1'
+$log = 'build/fixture/plugin-catalog-metadata'
+$fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--plugin-catalog-metadata' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+Get-Content "$log.log", "$log.err"
+if ($fixture.ExitCode) { throw 'Plugin version and compatibility verification failed' }
 $log = 'build/fixture/agent-status'
 $fixture = Start-Process build/fixture/Release/WinLook.exe -ArgumentList '--agent-status' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
 Get-Content "$log.log", "$log.err"
@@ -59,7 +63,7 @@ $helper = Join-Path $PWD 'build/deps/LanDrop'
 
 $publishedPlugins = Join-Path $PWD 'build/deps/published-plugins'
 New-Item -ItemType Directory -Path $publishedPlugins -Force | Out-Null
-$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.10'
+$pluginBase = 'https://github.com/Taikutsu-Lyrz/WinLook-Plugins/releases/download/v0.2.12'
 $digests = [ordered]@{
     'WinLookDownloader.dll' = 'e364c7573ed21529de38c4727224845e5f85f33828e465a224f7b7654cf72acf'
     'WinLookVideoBookmarks.dll' = '962a1593c7fce72044e4f04221286f00639e5d2edb397b0570cded5a94c9e6b8'
@@ -116,7 +120,7 @@ if ($result.ExitCode) {
 }
 foreach ($file in @('WinLook.exe', 'Qt6Widgets.dll', 'platforms/qwindows.dll',
                     'chrome-extension/manifest.json', 'agent-status/setup.mjs', 'agent-status/status.cjs',
-                    'agent-status/hook.cjs', 'agent-status/opencode.mjs', 'agent-status/deepseek.mjs', 'LanDrop/landrop-desktop.exe',
+                    'agent-status/icons/codex-dark.svg', 'agent-status/icons/LICENSE.txt', 'agent-status/hook.cjs', 'agent-status/opencode.mjs', 'agent-status/deepseek.mjs', 'LanDrop/landrop-desktop.exe',
                     'LanDrop/quick-share/python.exe')) {
     if (!(Test-Path -LiteralPath "$target/$file")) { throw "Setup did not install $file" }
 }
